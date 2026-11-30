@@ -40,11 +40,11 @@ herdr_spaces:
 ---
 ```
 
-A space without its own matching note named `Pooling: something` then joins that project. Task notes linking to that project join the same group. Unclaimed `X: y` names group under `X`; other unmatched spaces appear under Tasks. `herdr_openspec` and the existing Jira `link` are retained as registry metadata. GitHub pull request URLs in `herdr_links` are also shown as chips, even if the branch is not checked out.
+A space without its own matching note named `Pooling: something` then joins that project. Notes linking to that project join the same group. Unclaimed `X: y` names group under `X`; other unmatched spaces appear under Tasks. `herdr_openspec` and the existing Jira `link` are retained as registry metadata. GitHub pull request URLs in `herdr_links` are also shown as chips, even if the branch is not checked out.
 
-Right-click a project or workstream for actions to create, rename, link, open a note, or close a space. The `+` button chooses a project or creates an ungrouped task. Linking moves the space association from any other registry note. Note edits preserve unrelated frontmatter and body content and use stale-safe writes.
+Use `+` to name a space directly: `FAFO: herdr-mods` creates the FAFO group, while a plain name goes under Tasks. Right-click a project to prefill its prefix, or a workstream to rename, move, link, open its note, or close it. Moves are stored per space in Herdr, without changing notes, and override note- and name-based grouping. The note picker searches filenames and folder paths throughout the vault; linking is optional. Linking or moving can suggest a rename, but only renames with confirmation. Linking moves the space association from any other registry note. Note edits preserve unrelated frontmatter and body content and use stale-safe writes.
 
-Bind `workstreams.new`, `workstreams.rename`, and `workstreams.link` in `keys.json` (e.g. `"cmd-shift-n": "workstreams.new"` under `global`) to create a workstream, rename the current space, or link it to a note. The new-workstream picker preselects the current space's project when it has a project note.
+Bind `workstreams.new`, `workstreams.rename`, and `workstreams.link` in `keys.json` (e.g. `"cmd-shift-n": "workstreams.new"` under `global`) to create a workstream, rename the current space, or link it to a note.
 
 The mod watches the registry directories and also rescans them once a minute. Git is queried for each pane's current branch and GitHub origin, including SSH aliases resolved through that machine's SSH config. Per repository, the most recent 40 open and 30 merged PRs are cached for 90 seconds; only open PRs include review and check details. A transient GitHub 5xx is retried once. Explicitly linked PRs outside those results remain clickable without a status. Unresolved review threads whose last comment came from someone else mark a PR ✍️; the tooltip gives the count. The badge counts distinct PRs needing a response or changes plus blocked orchestrators. If the thread query fails, the last known thread counts remain in place.
 
@@ -52,7 +52,7 @@ For an OMP agent that reports its session file, glance text comes from the first
 
 ## Props
 
-`registryDirs` is an array of local directory paths, passed on the layout block's mod content. `~` and `~/` are expanded. The default is `~/Obsidian/Tech-2/Datadog/Projects` and `~/Obsidian/Tech-2/Datadog/Tasks`.
+`registryDirs` is an array of local directory paths, passed on the layout block's mod content. `~` and `~/` are expanded. By default it scans the whole `~/Obsidian/Tech-2` vault, excluding dot-folders such as `.obsidian` and `.trash`.
 
 `vaultRoot` is the local Obsidian vault path (default `~/Obsidian/Tech-2`, with `~` expanded), and `vaultName` is its Obsidian name (default `Tech-2`). They are used when opening a note.
 

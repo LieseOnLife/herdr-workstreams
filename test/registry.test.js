@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { editPrefix, editSpaces, parseNote } from "../mods/workstreams/registry.js";
+import { editPrefix, editSpaces, groupSpaces, parseNote, suggestedSpaceName } from "../mods/workstreams/registry.js";
 
 test("adds a space without changing other frontmatter or the body", () => {
   const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';
@@ -35,4 +35,57 @@ test("converts inline lists, preserving their trailing comment", () => {
 test("rejects incomplete frontmatter and preserves prefix comments", () => {
   assert.throws(() => editSpaces('---\ntitle: test\n', { add: 'x' }), /Incomplete frontmatter/);
   assert.equal(editPrefix('---\nherdr_prefix: old # keep\n---\nbody', 'new'), '---\nherdr_prefix: "new" # keep\n---\nbody');
+});
+
+test("parses and edits zero-indented block lists without moving following fields", () => {
+  const original = '---\nherdr_spaces:\n- old # keep\n- other\ntype: project-index\n---\nbody\n';
+  assert.deepEqual(parseNote('n.md', original).spaces, ['old', 'other']);
+  const changed = editSpaces(original, { from: 'old', to: 'new' });
+  assert.equal(changed, '---\nherdr_spaces:\n- "new" # keep\n- other\ntype: project-index\n---\nbody\n');
+  assert.equal(editSpaces(changed, { add: 'third' }), '---\nherdr_spaces:\n- "new" # keep\n- other\n- "third"\ntype: project-index\n---\nbody\n');
+});
+
+test("rejects block scalars, continuations and incomplete inline lists", () => {
+  assert.throws(() => editPrefix('---\nherdr_prefix: |\n  old\n---\n', 'new'), /Cannot edit multiline herdr_prefix/);
+  assert.throws(() => editPrefix('---\nherdr_prefix: old\n  continuation\n---\n', 'new'), /Cannot edit multiline herdr_prefix/);
+  assert.throws(() => editSpaces('---\nherdr_spaces: [a,\n  b]\n---\n', { add: 'c' }), /Cannot edit multiline inline herdr_spaces/);
+  assert.throws(() => editSpaces('---\nherdr_spaces: ["a]b",\n  c]\n---\n', { add: 'd' }), /Cannot edit multiline inline herdr_spaces/);
+  assert.throws(() => editSpaces('---\nherdr_spaces: >\n  old\n---\n', { add: 'new' }), /Cannot edit a block scalar/);
+});
+
+test("preserves comments after apostrophes in plain YAML scalars", () => {
+  const original = "---\nherdr_spaces:\n  - Saje's work # explain\nherdr_prefix: Saje's group # comment\n---\n";
+  assert.equal(editSpaces(original, { from: "Saje's work", to: 'next' }), '---\nherdr_spaces:\n  - "next" # explain\nherdr_prefix: Saje\'s group # comment\n---\n');
+  assert.equal(editPrefix(original, 'next'), '---\nherdr_spaces:\n  - Saje\'s work # explain\nherdr_prefix: "next" # comment\n---\n');
+});
+
+test("groups arbitrary linked notes and strips emoji-free project prefixes", () => {
+  const project = parseNote('/project.md', '---\ntype: project-index\n---\n', true);
+  const linked = parseNote('/task.md', '---\nproject: "[[🎱 Project]]"\nherdr_spaces:\n  - "Project: work"\n---\n');
+  project.file = '🎱 Project';
+  const groups = groupSpaces([{ id: '1', name: 'Project: work' }, { id: '2', name: 'MAZE: one' }, { id: '3', name: 'misc' }], [project, linked]);
+  assert.equal(groups.find(group => group.name === '🎱 Project').items[0].label, 'work');
+  assert.equal(groups.find(group => group.name === 'MAZE').items[0].label, 'one');
+  assert.equal(groups.find(group => group.tasks).items[0].label, 'misc');
+});
+
+test("suggests a project prefix without silently renaming", () => {
+  const project = { type: 'project-index', file: '🎱 Pooling Project', prefix: 'Pooling' };
+  const task = { project: '[[🎱 Pooling Project|alias]]' };
+  assert.equal(suggestedSpaceName('fallback', task, [project]), 'Pooling: fallback');
+  assert.equal(suggestedSpaceName('Other: fallback', task, [project]), 'Pooling: fallback');
+  assert.equal(suggestedSpaceName('Pooling: fallback', task, [project]), null);
+  assert.equal(suggestedSpaceName('fallback', project, []), 'Pooling: fallback');
+  assert.equal(suggestedSpaceName('fallback', { ...project, prefix: null }, []), 'Pooling Project: fallback');
+  assert.equal(suggestedSpaceName('fallback', task, []), null);
+});
+
+test("explicit grouping overrides take precedence, including Tasks and own project", () => {
+  const note = parseNote('/linked.md', '---\nproject: "[[Original]]"\nherdr_spaces: ["Old: first", "Old: second", "solo"]\n---\n');
+  const spaces = [{ id: '1', name: 'Old: first' }, { id: '2', name: 'Old: second' }, { id: '3', name: 'solo' }];
+  const groups = groupSpaces(spaces, [note], { '1': 'Moved', '2': null, '3': 'solo' });
+  assert.equal(groups.find(group => group.name === 'Moved').items[0].moved, true);
+  assert.equal(groups.find(group => group.tasks).items[0].space.id, '2');
+  assert.equal(groups.find(group => group.name === 'solo').items[0].space.id, '3');
+  assert.equal(groupSpaces(spaces, [note]).find(group => group.name === 'Original').items.length, 3);
 });

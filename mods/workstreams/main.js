@@ -1,9 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, nextCommand, openOverlay, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { groupSpaces, parseNote } from "./registry.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
-import { WorkstreamDialog } from "./interactions.js";
+import { registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -144,7 +144,7 @@ export default class Workstreams extends View {
       for (const [owner, user] of Object.entries(accounts)) this.ghAccounts.set(owner.toLowerCase(), typeof user === "string" ? user : "");
     }
     const configured = props()?.registryDirs;
-    this.dirs = (Array.isArray(configured) ? configured : [`${home()}/Obsidian/Tech-2/Datadog/Projects`, `${home()}/Obsidian/Tech-2/Datadog/Tasks`])
+    this.dirs = (Array.isArray(configured) ? configured : [`${home()}/Obsidian/Tech-2`])
       .filter(path => typeof path === "string" && path.length)
       .map(path => path === "~" ? home() : path.startsWith("~/") ? home() + path.slice(1) : path);
     const root = typeof props()?.vaultRoot === "string" ? props().vaultRoot : `${home()}/Obsidian/Tech-2`;
@@ -192,7 +192,7 @@ export default class Workstreams extends View {
   }
 
   async close() {
-    if (this.dialog) return;
+    if (this.dialog) { this.dialog.dispose(); return; }
     for (const pending of this.watchers.values()) pending.cancel();
     this.watchers.clear();
   }
@@ -204,12 +204,7 @@ export default class Workstreams extends View {
     this.registryDue = 0;
     cx.spawn(async cx => {
       try {
-        let result, nul = true;
-        try { result = await exec("rg", ["-l", "-0", "-g", "*.md", "^herdr_(spaces|prefix):|^type:.*project-index", "--", ...this.dirs], { timeout: 30000 }); }
-        catch { nul = false; result = await exec("grep", ["-Erl", "-e", "^herdr_(spaces|prefix):|^type:.*project-index", "--", ...this.dirs], { timeout: 30000 }); }
-        // A missing directory can make rg exit 2 even when other directories have matches.
-        const paths = result.stdout.split(nul ? "\0" : "\n").filter(path => /\.md$/i.test(path)).sort();
-        const notes = [], unique = [...new Set(paths)];
+        const unique = await registryPaths(this.dirs), notes = [];
         let next = 0;
         await Promise.all(Array.from({ length: Math.min(6, unique.length) }, async () => {
           while (next < unique.length) {
@@ -377,15 +372,18 @@ export default class Workstreams extends View {
   }
   openDialog(menu, details = {}) {
     const popup = ["project", "space", "tasks"].includes(menu);
-    const menuRows = menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 4 : 3;
-    openOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 240, height: menuRows * 31 + 10 } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
-      props: { dialog: true, menu, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
+    const menuRows = menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 5 : 4;
+    const groups = groupSpaces(spaces(), this.notes, shared("workstreams.projects") ?? {});
+    const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
+    const currentProject = groups.find(group => group.items.some(item => item.space.id === details.space?.id));
+    showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 240, height: menuRows * 31 + 10 } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
+      props: { dialog: true, menu, notes: this.notes, projects, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
   }
 
   command(command) {
     const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
-    const group = groupSpaces(all, this.notes).find(group => group.items.some(item => item.space.id === current?.id));
-    if (command === "new") this.openDialog("new-picker", { preselect: group && !group.tasks ? group.name : null });
+    const group = groupSpaces(all, this.notes, shared("workstreams.projects") ?? {}).find(group => group.items.some(item => item.space.id === current?.id));
+    if (command === "new") this.openDialog("new");
     else if (current) {
       const item = group?.items.find(item => item.space.id === current.id);
       this.openDialog(command, { space: current, note: item?.note ?? null });
@@ -415,7 +413,7 @@ export default class Workstreams extends View {
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: space.id }))
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("space", { space, note: item.note }); })
-      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).tooltip(space.name).child(item.label))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).tooltip(`${space.name}${item.moved ? " · moved" : ""}`).child(item.label))
       .child(this.status(t, state));
   }
 
@@ -503,14 +501,23 @@ export default class Workstreams extends View {
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
     const folded = new Set(Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []);
-    const groups = groupSpaces(ss, this.notes);
+    const stored = shared("workstreams.projects");
+    const overrides = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+    const layouts = machines();
+    if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
+      const ids = new Set(ss.map(space => space.id));
+      const entries = Object.entries(overrides).filter(([id]) => ids.has(id));
+      if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
+    }
+    const groups = groupSpaces(ss, this.notes, overrides);
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     const displayed = [];
     const rows = [];
     const visible = !checking() && window()?.visible;
     for (const group of groups) {
-      const isFolded = folded.has(group.tasks ? "\u0000tasks" : group.name);
-      if (!rail) rows.push(this.projectRow(group, isFolded, t));
+      const solo = !group.tasks && group.items.length === 1 && group.items[0].space.name === group.name;
+      const isFolded = !solo && folded.has(group.tasks ? "\u0000tasks" : group.name);
+      if (!rail && !solo) rows.push(this.projectRow(group, isFolded, t));
       for (const item of group.items) {
         const tabs = new Set((item.space.tabs ?? []).map(tab => tab.id));
         const keys = new Set(ps.filter(pane => pane.terminal && pane.cwd && tabs.has(pane.tab)).map(pane => keyFor(item.space.machine, pane.cwd)));
@@ -527,7 +534,7 @@ export default class Workstreams extends View {
           const state = statusOf(members);
           rows.push(h_flex().justify_center().flex_none().child(h_flex().id(`space-${item.space.id}`).w(32).h(28).items_center().justify_center().rounded(6).cursor_pointer()
             .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
-            .tooltip(`${group.name} · ${item.space.name}${state ? ` · ${state}` : ""}`)
+            .tooltip(`${group.name} · ${item.space.name}${state ? ` · ${state}` : ""}${item.moved ? " · moved" : ""}`)
             .on_click(() => run("space.select", { id: item.space.id }))
             .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("space", { space: item.space, note: item.note }); })
             .child(div().text_color(t.muted).child(String(item.space.index)))
@@ -565,7 +572,7 @@ export default class Workstreams extends View {
         .when(!rail, el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Workstreams")))
         .when(rail, el => el.justify_center())
         .child(button("github", rail ? "P" : "PRs", "Open GitHub pull requests", () => run("mod.open", { name: "github" })))
-        .child(button("new-space", "+", "New workstream", () => this.openDialog("new-picker"))))
+        .child(button("new-space", "+", "New workstream", () => this.openDialog("new"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows));
   }
 
