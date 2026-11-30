@@ -581,7 +581,7 @@ export class WorkstreamDialog {
     const t = theme();
     const list = this.view === "menu" ? this.menuItems() : this.view === "picker" ? this.filtered() : [];
     this.at = Math.max(0, Math.min(this.at, list.length - 1));
-    const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" ? "New project" : "New workstream") : this.pickKind === "pr-space" ? "Move to workstream" : this.pickKind === "move" || this.pickKind === "pr-project" ? "Move to project" : "Link to Obsidian note";
+    const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" ? "New project" : "New workstream") : this.pickKind === "pr-space" ? "Move to workstream" : this.pickKind === "move" || this.pickKind === "pr-project" ? "Move to project" : this.pickKind === "note" && this.p.note ? "Change linked note" : "Link to Obsidian note";
     const button = (id, label, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
       .bg(t.raised).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).on_click(action).child(label);
     const row = (item, i) => h_flex().id(`workstreams-choice-${i}`).h(31).px(8).gap(8).items_center().rounded(7).cursor_pointer()

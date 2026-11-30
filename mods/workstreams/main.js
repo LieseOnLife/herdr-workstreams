@@ -2,6 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
+import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
@@ -80,50 +81,6 @@ function find(node, id) {
   return null;
 }
 
-// The plain screen loses the user-prompt styling. Accept a recap only when it is
-// the final nonblank conversation line before OMP's input box; anything later
-// could be a new prompt or tool output, so it makes the old recap ambiguous.
-function screenGlance(screen) {
-  const lines = screen.split(/\r?\n/);
-  let borders = 0;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!/^\s*─{8,}/.test(lines[i])) continue;
-    if (++borders !== 2) continue;
-    for (let j = i - 1; j >= 0; j--) {
-      if (!lines[j].trim()) continue;
-      const match = lines[j].match(/^\s*※\s*recap:\s*(.+)$/i);
-      return match ? match[1].trim().slice(0, 140) : "";
-    }
-  }
-  return "";
-}
-
-function sessionGlance(jsonl) {
-  const lines = jsonl.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    let entry;
-    try { entry = JSON.parse(lines[i]); } catch { continue; }
-    if (entry.type !== "message") continue;
-    const message = entry.message;
-    if (message?.role === "user") return "";
-    if (message?.role !== "assistant") continue;
-    const content = message.content;
-    if (typeof content === "string") return content.split(/\r?\n/, 1)[0].trim().slice(0, 140);
-    if (!Array.isArray(content)) continue;
-    for (let j = content.length - 1; j >= 0; j--) {
-      if (content[j]?.type === "text" && typeof content[j].text === "string")
-        return content[j].text.split(/\r?\n/, 1)[0].trim().slice(0, 140);
-    }
-  }
-  return "";
-}
-
-function sessionPath(terminal) {
-  const report = terminal?.report;
-  return [report?.agent_session_path, report?.agent_session?.path, terminal?.agent_session_path,
-    terminal?.agent_session?.path, report?.agent_session, terminal?.agent_session]
-    .find(path => typeof path === "string" && path.startsWith("/") && path.endsWith(".jsonl")) ?? null;
-}
 
 function statusOf(list) {
   return list.reduce((best, a) => (RANK[a.status] ?? 0) > (RANK[best] ?? 0) ? a.status : best, null);
@@ -378,12 +335,18 @@ export default class Workstreams extends View {
   }
 
   requestGlance(agent, terminal, machine) {
+    if (publishedGlance(terminal) !== null) {
+      delete this.glances[agent.address];
+      return;
+    }
     const path = sessionPath(terminal);
     let state = this.glances[agent.address];
     if (!state || state.status !== agent.status || state.path !== path)
       state = this.glances[agent.address] = { status: agent.status, path, at: 0, line: "" };
     if (Date.now() - state.at < GLANCE_INTERVAL) return;
     this.enqueue(`read:${agent.address}`, async () => {
+      const current = terminals().find(item => item.address === agent.address);
+      if (publishedGlance(current) !== null) return false;
       let line = "";
       try {
         const result = path ? await exec("tail", ["-n", "200", path], { on: machine, timeout: 10000 })
@@ -458,7 +421,7 @@ export default class Workstreams extends View {
 
   agentRow(agent, terminal, t) {
     const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
-    const line = this.glances[agent.address]?.line;
+    const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
     return v_flex().id(`agent-${agent.address}`).pl(28).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
       .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
       .on_click(() => run("agent.focus", { terminal: agent.address }))

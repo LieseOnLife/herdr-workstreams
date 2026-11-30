@@ -107,6 +107,15 @@ test("linked and unlinked workstreams offer the correct note actions", () => {
   assert.deepEqual(unlinked.map(item => item.label), ["Rename…", "Move to project…", "Link to Obsidian note…", "Close…"]);
 });
 
+test("new projects keep their emoji and moves suggest that emoji in the prefix", () => {
+  const state = fixture();
+  const dialog = { space, alive: () => true, confirm(view) { this.view = view; }, close() {} };
+  WorkstreamDialog.prototype.moveTo.call(dialog, { name: "🧪 FAFO", note: null }, false, { notify() {} });
+  assert.deepEqual(state.shared["workstreams.projects"], { s1: "🧪 FAFO" });
+  assert.equal(dialog.pendingMove, "🧪 FAFO: old");
+  assert.equal(dialog.view, "move-confirm");
+});
+
 test("note picker marks and preselects the linked note", async () => {
   fixture();
   const scrolled = [];
