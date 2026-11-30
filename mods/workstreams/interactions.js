@@ -85,7 +85,7 @@ async function pathsIn(dirs, pattern, alive = active, strict = false) {
     if (!fallback || !pattern) { for (const path of found) paths.add(path); continue; }
     for (let i = 0; i < found.length; i += 128) {
       let matches;
-      try { matches = await exec("grep", ["-l", "-Z", "-E", "-e", pattern, "--", ...found.slice(i, i + 128)], { timeout: 30000 }); }
+      try { matches = await exec("grep", ["-l", "--null", "-E", "-e", pattern, "--", ...found.slice(i, i + 128)], { timeout: 30000 }); }
       catch (error) { ensureActive(alive); if (strict) throw error; continue; }
       ensureActive(alive);
       if (matches.code > 1) { if (strict) throw new Error((matches.stderr || "Could not scan notes").trim()); continue; }
