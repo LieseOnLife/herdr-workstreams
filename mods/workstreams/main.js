@@ -11,8 +11,18 @@ const GLANCE_INTERVAL = 30000;
 const RANK = { idle: 1, working: 2, done: 3, blocked: 4 };
 const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
 const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
-// Keep the token in this shell's environment, not in process arguments or a file.
-// Both queries and their one 5xx retry reuse it.
+// Tokens stay in the subprocess environment, not in arguments or files.
+const FETCH_LOGIN = String.raw`
+set +x
+unset GH_DEBUG GITHUB_TOKEN
+export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
+if [ -n "$1" ]; then
+  unset GH_TOKEN
+  GH_TOKEN="$(gh auth token --user "$1")" || exit $?
+  export GH_TOKEN
+fi
+gh api user -q .login
+`;
 const FETCH_PULLS = String.raw`
 set +x
 unset GH_DEBUG GITHUB_TOKEN
@@ -38,9 +48,10 @@ query() {
   printf '%s' "$result"
 }
 failed=0
-open=$(query open 40 "$open_fields") || { open='[]'; failed=1; }
-merged=$(query merged 30 "$merged_fields") || { merged='[]'; failed=1; }
-printf '[%s,%s]\n' "$open" "$merged"
+open=$(query open 40 "$open_fields") || { open=null; failed=1; }
+merged=$(query merged 30 "$merged_fields") || { merged=null; failed=1; }
+threads=$(gh api graphql -f 'query=query($q:String!){search(query:$q,type:ISSUE,first:40){nodes{... on PullRequest{number reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login}}}}}}}}}' -f "q=repo:$repo is:pr is:open author:@me" 2>"$errfile") || { cat "$errfile" >&2; threads=null; failed=1; }
+printf '[%s,%s,%s]\n' "$open" "$merged" "$threads"
 exit "$failed"
 `;
 const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_ddog", LieseOnLife: "LieseOnLife" };
@@ -56,15 +67,49 @@ function find(node, id) {
   return null;
 }
 
-// OMP draws its input and tools in the same screen as the answer. Only its explicit
-// recap is unambiguous; do not mistake a prompt, footer, command or tool output for a message.
-function glance(screen) {
+// The plain screen loses the user-prompt styling. Accept a recap only when it is
+// the final nonblank conversation line before OMP's input box; anything later
+// could be a new prompt or tool output, so it makes the old recap ambiguous.
+function screenGlance(screen) {
   const lines = screen.split(/\r?\n/);
+  let borders = 0;
   for (let i = lines.length - 1; i >= 0; i--) {
-    const match = lines[i].match(/^\s*※\s*recap:\s*(.+)$/i);
-    if (match) return match[1].trim().slice(0, 140);
+    if (!/^\s*─{8,}/.test(lines[i])) continue;
+    if (++borders !== 2) continue;
+    for (let j = i - 1; j >= 0; j--) {
+      if (!lines[j].trim()) continue;
+      const match = lines[j].match(/^\s*※\s*recap:\s*(.+)$/i);
+      return match ? match[1].trim().slice(0, 140) : "";
+    }
   }
   return "";
+}
+
+function sessionGlance(jsonl) {
+  const lines = jsonl.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let entry;
+    try { entry = JSON.parse(lines[i]); } catch { continue; }
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message?.role === "user") return "";
+    if (message?.role !== "assistant") continue;
+    const content = message.content;
+    if (typeof content === "string") return content.split(/\r?\n/, 1)[0].trim().slice(0, 140);
+    if (!Array.isArray(content)) continue;
+    for (let j = content.length - 1; j >= 0; j--) {
+      if (content[j]?.type === "text" && typeof content[j].text === "string")
+        return content[j].text.split(/\r?\n/, 1)[0].trim().slice(0, 140);
+    }
+  }
+  return "";
+}
+
+function sessionPath(terminal) {
+  const report = terminal?.report;
+  return [report?.agent_session_path, report?.agent_session?.path, terminal?.agent_session_path,
+    terminal?.agent_session?.path, report?.agent_session, terminal?.agent_session]
+    .find(path => typeof path === "string" && path.startsWith("/") && path.endsWith(".jsonl")) ?? null;
 }
 
 function statusOf(list) {
@@ -78,6 +123,7 @@ export default class Workstreams extends View {
     this.paneBranches = new Map();
     this.placeVersions = new Map();
     this.repos = {};
+    this.ghLogins = new Map();
     this.sshHosts = new Map();
     this.glances = {};
     this.jobs = [];
@@ -241,36 +287,70 @@ export default class Workstreams extends View {
     });
   }
 
+  async loginFor(account) {
+    const key = account.toLowerCase();
+    if (!this.ghLogins.has(key)) {
+      const pending = exec("sh", ["-c", FETCH_LOGIN, "workstreams-login", account], { timeout: 30000 })
+        .then(result => {
+          const login = result.stdout.trim();
+          if (result.code !== 0 || !/^[a-z0-9-]+$/i.test(login)) throw new Error((result.stderr || "GitHub login unavailable").trim());
+          return login.toLowerCase();
+        });
+      this.ghLogins.set(key, pending);
+      pending.catch(() => { if (this.ghLogins.get(key) === pending) this.ghLogins.delete(key); });
+    }
+    return await this.ghLogins.get(key);
+  }
+
   requestRepo(repo) {
     const key = repoKey(repo), now = Date.now();
     if (now - (this.repos[key]?.at ?? 0) < PR_INTERVAL) return;
     this.enqueue(`gh:${key}`, async () => {
       const previous = this.repos[key];
-      const record = { at: Date.now(), pulls: previous?.pulls ?? [], error: null };
+      const record = { at: Date.now(), pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null };
       try {
         const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
+        let login = null;
+        try { login = await this.loginFor(account); }
+        catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
         const result = await exec("sh", ["-c", FETCH_PULLS, "workstreams-gh", account, repo, OPEN_FIELDS, MERGED_FIELDS], { timeout: 60000 });
         if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
-        else {
-          const lists = JSON.parse(result.stdout);
-          record.pulls = [...lists[0], ...lists[1]];
+        if (result.stdout.trim()) {
+          const [open, merged, response] = JSON.parse(result.stdout);
+          if (Array.isArray(open) && Array.isArray(merged)) record.pulls = [...open, ...merged];
+          const nodes = response?.data?.search?.nodes;
+          if (login && !response?.errors?.length && Array.isArray(nodes)) {
+            const threads = { ...record.threads };
+            for (const pr of nodes) {
+              if (!Number.isInteger(pr?.number) || !Array.isArray(pr.reviewThreads?.nodes)) continue;
+              threads[pr.number] = pr.reviewThreads.nodes.filter(thread => {
+                const last = thread.comments?.nodes?.[0];
+                return !thread.isResolved && last && last.author?.login?.toLowerCase() !== login;
+              }).length;
+            }
+            record.threads = threads;
+          } else if (login && result.code === 0) record.error = "GitHub review threads unavailable";
         }
       } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
       this.repos[key] = record;
-      return previous?.error !== record.error || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls);
+      return previous?.error !== record.error || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
+        || JSON.stringify(previous?.threads ?? {}) !== JSON.stringify(record.threads);
     });
   }
 
-  requestGlance(agent) {
+  requestGlance(agent, terminal, machine) {
+    const path = sessionPath(terminal);
     let state = this.glances[agent.address];
-    if (!state || state.status !== agent.status) state = this.glances[agent.address] = { status: agent.status, at: 0, line: state?.line ?? "" };
+    if (!state || state.status !== agent.status || state.path !== path)
+      state = this.glances[agent.address] = { status: agent.status, path, at: 0, line: "" };
     if (Date.now() - state.at < GLANCE_INTERVAL) return;
     this.enqueue(`read:${agent.address}`, async () => {
       let line = "";
       try {
-        const result = await hc(["read", "--lines", "0", agent.address]);
-        if (result.code === 0) line = glance(result.stdout);
-      } catch { /* An unavailable terminal just has no glance. */ }
+        const result = path ? await exec("tail", ["-n", "200", path], { on: machine, timeout: 10000 })
+          : await hc(["read", "--lines", "0", agent.address]);
+        if (result.code === 0) line = path ? sessionGlance(result.stdout) : screenGlance(result.stdout);
+      } catch { /* An unavailable terminal or session just has no glance. */ }
       if (this.glances[agent.address] !== state) return true;
       const changed = state.line !== line;
       state.at = Date.now();
@@ -319,7 +399,7 @@ export default class Workstreams extends View {
       .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line)));
   }
 
-  pullRows(item, locations, t, visible) {
+  pullRows(item, locations, t, visible, needsYou, draw) {
     const linked = linkedPulls(item.note);
     const repos = new Map();
     for (const location of locations) {
@@ -339,15 +419,24 @@ export default class Workstreams extends View {
       if (!checking() && (visible || !this.repos[key])) this.requestRepo(info.repo);
       const data = this.repos[key];
       const pulls = stackFor(data?.pulls ?? [], info.branches, info.links);
-      if (pulls.length) rows.push(h_flex().id(`pulls-${item.space.id}-${key}`).pl(28).pr(8).pb(4).gap(4).flex_wrap().flex_none()
-        .children(pulls.map(pr => div().id(`pull-${item.space.id}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
-          .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(`${info.repo} #${pr.number}: ${pr.title}`)
-          .on_click(() => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); })
-          .child(`#${pr.number} ${pullIcon(pr)}`))));
+      for (const pr of pulls) {
+        const count = data?.threads?.[pr.number] ?? 0;
+        if (pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
+          needsYou.add(`${key}#${pr.number}`);
+      }
+      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${item.space.id}-${key}`).pl(28).pr(8).pb(4).gap(4).flex_wrap().flex_none()
+        .children(pulls.map(pr => {
+          const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
+          const threads = count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : "";
+          return div().id(`pull-${item.space.id}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
+            .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(`${info.repo} #${pr.number}: ${pr.title}${threads}`)
+            .on_click(() => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); })
+            .child(`#${pr.number} ${pullIcon(pr, count)}`);
+        })));
       if (data?.error && !error) error = data.error;
     }
-    if (error) rows.push(div().pl(28).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
+    if (draw && error) rows.push(div().pl(28).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
       .tooltip(error).child("GitHub PRs unavailable"));
     return rows;
   }
@@ -377,8 +466,7 @@ export default class Workstreams extends View {
       bySpace.get(agent.space).push(agent);
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
-    const badge = blocked ? String(blocked) : "";
-    if (!checking() && this.badge !== badge) { this.badge = badge; setBadge(badge); }
+    const needsYou = new Set();
     const folded = new Set(Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []);
     const groups = groupSpaces(ss, this.notes);
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
@@ -388,8 +476,17 @@ export default class Workstreams extends View {
     for (const group of groups) {
       const isFolded = folded.has(group.tasks ? "\u0000tasks" : group.name);
       if (!rail) rows.push(this.projectRow(group, isFolded, t));
-      if (isFolded && !rail) continue;
       for (const item of group.items) {
+        const tabs = new Set((item.space.tabs ?? []).map(tab => tab.id));
+        const keys = new Set(ps.filter(pane => pane.terminal && pane.cwd && tabs.has(pane.tab)).map(pane => keyFor(item.space.machine, pane.cwd)));
+        const locations = [];
+        for (const key of keys) {
+          const [machine, cwd] = JSON.parse(key);
+          if (!checking() && (visible || !this.places[key])) this.requestPlace(machine, cwd);
+          if (this.places[key]) locations.push(this.places[key]);
+        }
+        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !isFolded);
+        if (isFolded && !rail) continue;
         const members = bySpace.get(item.space.id) ?? [];
         if (rail) {
           const state = statusOf(members);
@@ -415,20 +512,14 @@ export default class Workstreams extends View {
         rows.push(this.spaceRow(item, members, t));
         for (const agent of members) {
           displayed.push(agent.address);
-          if (visible) this.requestGlance(agent);
+          if (visible) this.requestGlance(agent, terminalByAddress.get(agent.address), item.space.machine);
           rows.push(this.agentRow(agent, terminalByAddress.get(agent.address), t));
         }
-        const tabs = new Set((item.space.tabs ?? []).map(tab => tab.id));
-        const keys = new Set(ps.filter(pane => pane.terminal && pane.cwd && tabs.has(pane.tab)).map(pane => keyFor(item.space.machine, pane.cwd)));
-        const locations = [];
-        for (const key of keys) {
-          const [machine, cwd] = JSON.parse(key);
-          if (!checking() && (visible || !this.places[key])) this.requestPlace(machine, cwd);
-          if (this.places[key]) locations.push(this.places[key]);
-        }
-        rows.push(...this.pullRows(item, locations, t, visible));
+        rows.push(...pullRows);
       }
     }
+    const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
+    if (!checking() && this.badge !== badge) { this.badge = badge; setBadge(badge); }
     if (!checking()) setAgentOrder(displayed);
     const button = (id, text, tip, action) => div().id(id).h(26).px(5).flex_none().flex().items_center().justify_center().rounded(6)
       .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(action).child(text);

@@ -60,8 +60,9 @@ export function stackFor(prs, branches, linked) {
   return result;
 }
 
-export function pullIcon(pr) {
+export function pullIcon(pr, threads = 0) {
   if (pr.state === "MERGED" || pr.mergedAt) return "✅";
+  if (threads && pr.state !== "CLOSED") return "✍️";
   if (pr.isDraft) return "✏️";
   if (pr.reviewDecision === "CHANGES_REQUESTED") return "✍️";
   if ((pr.statusCheckRollup ?? []).some(check => ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"].includes(check.conclusion || check.state))) return "🔴";
