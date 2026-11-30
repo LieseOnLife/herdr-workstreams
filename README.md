@@ -44,7 +44,7 @@ A space without its own matching note named `Pooling: something` then joins that
 
 Right-click a project or workstream for actions to create, rename, link, open a note, or close a space. The `+` button chooses a project or creates an ungrouped task. Linking moves the space association from any other registry note. Note edits preserve unrelated frontmatter and body content and use stale-safe writes.
 
-Bind `workstreams:new`, `workstreams:rename`, and `workstreams:link` in `keys.json` to create a workstream, rename the current space, or link it to a note. The new-workstream picker preselects the current space's project when it has a project note.
+Bind `workstreams.new`, `workstreams.rename`, and `workstreams.link` in `keys.json` (e.g. `"cmd-shift-n": "workstreams.new"` under `global`) to create a workstream, rename the current space, or link it to a note. The new-workstream picker preselects the current space's project when it has a project note.
 
 The mod watches the registry directories and also rescans them once a minute. Git is queried for each pane's current branch and GitHub origin, including SSH aliases resolved through that machine's SSH config. Per repository, the most recent 40 open and 30 merged PRs are cached for 90 seconds; only open PRs include review and check details. A transient GitHub 5xx is retried once. Explicitly linked PRs outside those results remain clickable without a status. Unresolved review threads whose last comment came from someone else mark a PR ✍️; the tooltip gives the count. The badge counts distinct PRs needing a response or changes plus blocked orchestrators. If the thread query fails, the last known thread counts remain in place.
 
