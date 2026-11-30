@@ -2,6 +2,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { closeOverlay, exec, home, machines, notify, openOverlay, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { editPrefix, editSpaces, parseNote, projectLabel, projectTarget, suggestedPrefixName, suggestedSpaceName } from "./registry.js";
+import { agentTask, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
 
 const OVERLAY = "workstreams.dialog";
 const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
@@ -181,6 +182,27 @@ async function openNote(path, root, vault) {
   if (result.code !== 0) throw new Error((result.stderr || "Couldn't open Obsidian").trim());
 }
 
+export async function startPrAgent(pr, repo, space, locations, name, alive = active, project = null) {
+  if (!Number.isInteger(pr?.number) || !pr.headRefName || !/^https:\/\/github\.com\//i.test(pr.url ?? ""))
+    throw new Error("PR branch details aren't available yet; try again after GitHub refreshes");
+  if (space) requireSpace(space);
+  const location = repoLocation(repo, locations, space);
+  if (!location) throw new Error("No checkout of this repository is available on the target machine");
+  const result = await exec("git", ["worktree", "list", "--porcelain", "-z"], { cwd: location.root, on: location.machine, timeout: 15000 });
+  ensureActive(alive);
+  if (result.code !== 0) throw new Error((result.stderr || "Couldn't list Git worktrees").trim());
+  if (space) requireSpace(space);
+  const worktree = worktreeFor(result.stdout, pr.headRefName);
+  const common = { folder: worktree ?? location.root, argv: ["omp"], task: agentTask(pr, Boolean(worktree)), focus: true };
+  if (space) run("tab.new", { space: space.id, name: `pr-${pr.number}`, ...common });
+  else if (project?.note && !project.note.prefix) await transaction(alive, async journal => {
+    await updateNote(project.note.path, text => editSpaces(text, { add: name }), journal, alive);
+    ensureActive(alive);
+    run("space.new", { name, tab: `pr-${pr.number}`, machine: "", ...common });
+  });
+  else run("space.new", { name, tab: `pr-${pr.number}`, machine: "", ...common });
+}
+
 export class WorkstreamDialog {
   constructor(p, cx) {
     this.p = p;
@@ -200,6 +222,8 @@ export class WorkstreamDialog {
     else if (p.menu === "prefix") this.pick("prefix", cx);
     else if (p.menu === "move") this.pick("move", cx);
     else if (p.menu === "move-new") this.prompt("project", cx);
+    else if (p.menu === "pr-new") this.prompt("pr-new", cx);
+    else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
   }
 
   dispose() {
@@ -214,6 +238,14 @@ export class WorkstreamDialog {
   alive = () => !this.closed && (!shared(OVERLAY) || shared(OVERLAY) === this.p.overlay);
 
   menuItems() {
+    if (this.menu === "pull") return [
+      ...((this.p.matches ?? []).length ? this.p.matches.map(match => ({ label: `Go to ${match.label} (${match.space})`, action: `focus:${match.address}` }))
+        : [{ label: "Start agent on this PR…", action: "start-pr" }]),
+      { label: "Move to workstream…", action: "pr-space" },
+      { label: "Move to project…", action: "pr-project" },
+      ...(this.p.placement ? [{ label: "Reset placement", action: "pr-reset" }] : []),
+      { label: "Open on GitHub", action: "open-pr" },
+    ];
     if (this.menu === "tasks") return [{ label: "New workstream…", action: "new" }];
     if (this.menu === "project") return [
       { label: "New workstream…", action: "new" },
@@ -242,7 +274,7 @@ export class WorkstreamDialog {
     this.view = "prompt";
     this.promptKind = kind;
     const prefix = this.project && (this.project.note?.prefix || (this.project.note ? projectLabel(this.project.note.file) : this.project.name));
-    const value = kind === "rename" ? this.space.name : kind === "new" && prefix ? `${prefix}: ` : "";
+    const value = kind === "rename" ? this.space.name : kind === "pr-new" ? `${prefix ? `${prefix}: ` : ""}${newWorkstreamName(this.p.pr?.headRefName)}` : kind === "new" && prefix ? `${prefix}: ` : "";
     this.inputFor(value, kind === "project" ? "Project name" : "Workstream name", cx, kind === "rename");
     cx.notify();
   }
@@ -252,7 +284,13 @@ export class WorkstreamDialog {
     this.pickKind = kind;
     this.choices = null;
     this.at = 0;
-    this.inputFor("", kind === "move" ? "Find a project…" : "Find a note…", cx);
+    this.inputFor("", kind === "pr-space" ? "Find a workstream…" : kind === "move" || kind === "pr-project" ? "Find a project…" : "Find a note…", cx);
+    if (kind === "pr-space" || kind === "pr-project") {
+      this.choices = kind === "pr-space" ? (this.p.workstreams ?? []).map(item => ({ label: item.space.name, group: item.group, detail: item.group, space: item.space }))
+        : (this.p.projects ?? []).map(project => ({ label: project.name, project }));
+      cx.notify();
+      return;
+    }
     if (kind === "move") {
       this.choices = [{ label: "New project…", newProject: true }, { label: "Its own project", own: true }, { label: "No project (Tasks)", tasks: true },
         ...(this.p.projects ?? []).map(project => ({ label: project.name, detail: "Project", project }))];
@@ -318,11 +356,25 @@ export class WorkstreamDialog {
 
   open(menu) {
     this.close();
-    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: ["new", "rename", "move-new"].includes(menu) ? 180 : 500,
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: ["new", "rename", "move-new", "pr-new"].includes(menu) ? 180 : 500,
       props: { ...this.p, overlay: undefined, menu } });
   }
 
   choose(action, cx) {
+    if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
+    if (action === "pr-reset") { this.placePr(null); return; }
+    if (action?.startsWith("focus:")) { this.close(); run("agent.focus", { terminal: action.slice(6) }); return; }
+    if (action === "open-pr") {
+      const url = this.p.pr?.url;
+      this.close();
+      if (/^https:\/\/github\.com\//i.test(url ?? "")) exec("open", ["--", url]).catch(() => {});
+      return;
+    }
+    if (action === "start-pr") {
+      if (!this.space) this.open("pr-new");
+      else this.perform(cx, () => startPrAgent(this.p.pr, this.p.repo, this.space, this.p.locations, null, this.alive));
+      return;
+    }
     if (["new", "rename", "link", "link-project", "move"].includes(action)) {
       this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
     } else if (action === "close") { this.close(); run("space.close", { id: this.space.id }); }
@@ -335,6 +387,16 @@ export class WorkstreamDialog {
         finally { if (!this.closed) this.close(); }
       });
     }
+  }
+
+  placePr(placement) {
+    const saved = shared("workstreams.prs");
+    const entries = saved && typeof saved === "object" && !Array.isArray(saved) ? { ...saved } : {};
+    const key = pullKey(this.p.repo, this.p.pr.number);
+    if (placement) entries[key] = placement;
+    else delete entries[key];
+    setShared("workstreams.prs", entries);
+    this.close();
   }
 
   writePrefix(path, expected) {
@@ -379,6 +441,8 @@ export class WorkstreamDialog {
       this.at = Math.max(0, Math.min(this.at, list.length - 1));
       const choice = list[this.at];
       if (!choice) return;
+      if (this.pickKind === "pr-space") return this.placePr({ space: choice.space.id });
+      if (this.pickKind === "pr-project") return this.placePr({ project: choice.project.name });
       if (this.pickKind === "move") {
         if (choice.newProject) return this.open("move-new");
         return this.moveTo(choice.own ? { name: this.space.name, note: null } : choice.tasks ? null : choice.project, Boolean(choice.own), cx);
@@ -427,6 +491,7 @@ export class WorkstreamDialog {
     const name = this.input.value().trim();
     if (!name) return;
     if (this.promptKind === "project") return this.moveTo({ name, note: null }, false, cx);
+    if (this.promptKind === "pr-new") return this.perform(cx, () => startPrAgent(this.p.pr, this.p.repo, null, this.p.locations, name, this.alive, this.project));
     if (this.promptKind === "rename") return this.perform(cx, () => renameWorkstream(this.space, name, this.p.dirs, this.alive));
     return this.perform(cx, () => createWorkstream(name, this.project, this.alive));
   }
@@ -450,15 +515,21 @@ export class WorkstreamDialog {
     const t = theme();
     const list = this.view === "menu" ? this.menuItems() : this.view === "picker" ? this.filtered() : [];
     this.at = Math.max(0, Math.min(this.at, list.length - 1));
-    const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" ? "New project" : "New workstream") : this.pickKind === "move" ? "Move to project" : "Link to Obsidian note";
+    const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" ? "New project" : "New workstream") : this.pickKind === "pr-space" ? "Move to workstream" : this.pickKind === "move" || this.pickKind === "pr-project" ? "Move to project" : "Link to Obsidian note";
     const button = (id, label, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
       .bg(t.raised).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).on_click(action).child(label);
     const row = (item, i) => h_flex().id(`workstreams-choice-${i}`).h(31).px(8).gap(8).items_center().rounded(7).cursor_pointer()
       .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .when(this.view === "menu", el => el.on_click((_e, cx) => { this.at = i; this.submit(cx); }))
       .child(div().flex_1().min_w(0).truncate().tooltip(item.relative ?? item.label).child(item.label))
-      .when(Boolean(item.detail), el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
-    const key = item => item.path ?? (item.project ? `project:${item.project.name}` : item.newProject ? "new-project" : item.own ? "own" : "tasks");
+      .when(Boolean(item.detail) && this.pickKind !== "pr-space", el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
+    const key = item => item.path ?? (item.space ? `space:${item.space.id}` : item.project ? `project:${item.project.name}` : item.action ? `action:${item.action}` : item.newProject ? "new-project" : item.own ? "own" : "tasks");
+    const entries = [], rowIndices = [];
+    list.forEach((item, i) => {
+      if (this.view === "picker" && this.pickKind === "pr-space" && item.group !== list[i - 1]?.group)
+        entries.push({ key: `group:${item.group}`, height: 25, group: item.group });
+      rowIndices[i] = entries.length;
+      entries.push({ key: key(item), height: 31, item, index: i });
+    });
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.close(); cx.stop_propagation(); return; }
@@ -467,21 +538,24 @@ export class WorkstreamDialog {
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
         else return;
-        this.scroll.scroll_to_item(this.at);
+        this.scroll.scroll_to_item(rowIndices[this.at] ?? 0);
         cx.stop_propagation(); cx.notify();
       })
       .when(this.view === "prompt" || this.view === "picker", el => el.child(div().pb(10).text_size(15).font_semibold().child(title))
         .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)))
       .when(this.view === "picker" && this.choices === null, el => el.child(div().pt(10).text_color(t.dim).child("Loading notes…")))
       .when(Boolean(this.error), el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
-      .when(this.view === "menu", el => el.children(list.map(row)))
-      .when(this.view === "picker" && list.length > 0, el => el.child(div().relative().flex_1().min_h(0).max_h(380)
-        .child(v_virtual_list("workstreams-picker", list.length, 31, i => key(list[i]), range => list.slice(range.start, range.end).map((item, i) => row(item, range.start + i)))
+      .when((this.view === "menu" || this.view === "picker") && entries.length > 0, el => el.child(div().relative().min_h(0)
+        .when(this.view === "menu", box => box.h(Math.min(390, entries.reduce((sum, entry) => sum + entry.height, 0))))
+        .when(this.view === "picker", box => box.flex_1().max_h(380))
+        .child(v_virtual_list("workstreams-choices", entries.length, entries.map(entry => entry.height), i => entries[i].key,
+          range => entries.slice(range.start, range.end).map(entry => entry.item ? row(entry.item, entry.index)
+            : div().h(entry.height).pt(8).px(8).text_size(11).text_color(t.dim).child(entry.group)))
           .track_scroll(this.scroll).size_full().on_item_click((id, cx) => {
-            const index = list.findIndex(item => key(item) === id);
-            if (index >= 0) { this.at = index; this.submit(cx); }
+            const entry = entries.find(item => item.key === id);
+            if (entry?.index != null) { this.at = entry.index; this.submit(cx); }
           }))
-        .child(Scrollbar.vertical("workstreams-picker").absolute().inset_0())))
+        .child(Scrollbar.vertical("workstreams-choices").absolute().inset_0())))
       .when(this.view === "confirm", el => el.child(div().text_size(15).font_semibold().child("Replace existing prefix?"))
         .child(div().pt(10).child(`This note uses “${this.pendingPrefix.old}”. Replace it with “${this.project.name}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel", "Cancel", () => this.close()))

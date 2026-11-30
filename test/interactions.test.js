@@ -24,7 +24,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createWorkstream, renameAndLinkWorkstream, renameWorkstream } = await import("../mods/workstreams/interactions.js");
+const { createWorkstream, renameAndLinkWorkstream, renameWorkstream, startPrAgent, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
 
@@ -150,4 +150,57 @@ test("a failed space rename restores the own-project override and notes", async 
   await assert.rejects(renameWorkstream(space, "new", ["/vault"]), /rename failed/);
   assert.equal(state.shared["workstreams.projects"].s1, "old");
   assert.equal(state.files.get("/vault/a.md"), original("old"));
+});
+const pr = { number: 7, url: "https://github.com/org/repo/pull/7", headRefName: "saje/change-pr7" };
+const locations = [{ repo: "org/repo", root: "/repo", space: "s1", machine: null }];
+
+test("starting a PR agent uses its existing worktree and target space", async () => {
+  const state = fixture();
+  state.exec = async (program, args, options) => {
+    assert.equal(program, "git");
+    assert.deepEqual(args, ["worktree", "list", "--porcelain", "-z"]);
+    assert.equal(options.cwd, "/repo");
+    return { code: 0, stdout: "worktree /worktrees/change\0branch refs/heads/saje/change-pr7\0\0", stderr: "" };
+  };
+  await startPrAgent(pr, "org/repo", space, locations, null);
+  const { name, args } = state.commands[0];
+  assert.equal(name, "tab.new");
+  assert.deepEqual(args, { space: "s1", name: "pr-7", folder: "/worktrees/change", argv: ["omp"], task: "Work on PR #7 (https://github.com/org/repo/pull/7), branch saje/change-pr7.", focus: true });
+});
+
+test("new workstream launches from repo root with worktree instructions", async () => {
+  const state = fixture();
+  state.exec = async () => ({ code: 0, stdout: "worktree /repo\0branch refs/heads/main\0\0", stderr: "" });
+  await startPrAgent(pr, "org/repo", null, locations, "Project: change");
+  const { name, args } = state.commands[0];
+  assert.equal(name, "space.new");
+  assert.equal(args.name, "Project: change");
+  assert.equal(args.folder, "/repo");
+  assert.equal(args.machine, "");
+  assert.match(args.task, /Create its worktree first/);
+});
+
+
+test("dismissing a pending worktree lookup never starts an agent", async () => {
+  const state = fixture();
+  let release, started, alive = true;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const running = new Promise(resolve => { started = resolve; });
+  state.exec = async () => { started(); await waiting; return { code: 0, stdout: "", stderr: "" }; };
+  const operation = startPrAgent(pr, "org/repo", space, locations, null, () => alive);
+  await running;
+  alive = false;
+  release();
+  await assert.rejects(operation, /Dialog dismissed/);
+  assert.deepEqual(state.commands, []);
+});
+
+test("moving and resetting a PR preserves other placements", () => {
+  const state = fixture();
+  state.shared["workstreams.prs"] = { "org/repo#8": { project: "Other" } };
+  const dialog = { p: { repo: "Org/Repo", pr }, close() {} };
+  WorkstreamDialog.prototype.placePr.call(dialog, { space: "s1" });
+  assert.deepEqual(state.shared["workstreams.prs"], { "org/repo#8": { project: "Other" }, "org/repo#7": { space: "s1" } });
+  WorkstreamDialog.prototype.placePr.call(dialog, null);
+  assert.deepEqual(state.shared["workstreams.prs"], { "org/repo#8": { project: "Other" } });
 });
