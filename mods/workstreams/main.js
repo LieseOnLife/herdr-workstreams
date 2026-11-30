@@ -192,8 +192,8 @@ export default class Workstreams extends View {
     cx.spawn(async cx => {
       try {
         let result, nul = true;
-        try { result = await exec("rg", ["-l", "-0", "-g", "*.md", "^herdr:", "--", ...this.dirs], { timeout: 30000 }); }
-        catch { nul = false; result = await exec("grep", ["-rl", "-e", "^herdr:", "--", ...this.dirs], { timeout: 30000 }); }
+        try { result = await exec("rg", ["-l", "-0", "-g", "*.md", "^herdr_(spaces|prefix):", "--", ...this.dirs], { timeout: 30000 }); }
+        catch { nul = false; result = await exec("grep", ["-Erl", "-e", "^herdr_(spaces|prefix):", "--", ...this.dirs], { timeout: 30000 }); }
         // A missing directory can make rg exit 2 even when other directories have matches.
         const paths = result.stdout.split(nul ? "\0" : "\n").filter(path => /\.md$/i.test(path)).sort();
         const notes = [], unique = [...new Set(paths)];
@@ -293,7 +293,7 @@ export default class Workstreams extends View {
       const pending = exec("sh", ["-c", FETCH_LOGIN, "workstreams-login", account], { timeout: 30000 })
         .then(result => {
           const login = result.stdout.trim();
-          if (result.code !== 0 || !/^[a-z0-9-]+$/i.test(login)) throw new Error((result.stderr || "GitHub login unavailable").trim());
+          if (result.code !== 0 || !login) throw new Error((result.stderr || "GitHub login unavailable").trim());
           return login.toLowerCase();
         });
       this.ghLogins.set(key, pending);

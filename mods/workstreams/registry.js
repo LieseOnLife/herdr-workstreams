@@ -45,30 +45,29 @@ export function parseNote(path, text) {
   const end = lines.findIndex((line, i) => i > 0 && line.trim() === "---");
   if (end < 0) return null;
   const note = { file: path.split("/").pop().replace(/\.md$/i, ""), spaces: [], links: [] };
-  let inHerdr = false, list = null, indent = 0, opted = false;
+  let list = null, opted = false;
   for (const line of lines.slice(1, end)) {
     if (!line.trim() || /^\s*#/.test(line)) continue;
-    const padding = line.match(/^ */)[0].length;
-    if (padding === 0) {
-      inHerdr = false; list = null;
-      const field = line.match(/^([\w-]+):(?:\s*(.*))?$/);
-      if (!field) continue;
-      if (field[1] === "herdr") { opted = true; inHerdr = true; }
-      else if (["project", "type", "link"].includes(field[1])) note[field[1]] = scalar(field[2] ?? "");
+    const item = line.match(/^\s+-\s+(.+)$/);
+    if (item && list) {
+      const value = scalar(item[1]);
+      if (value) note[list].push(value);
       continue;
     }
-    if (!inHerdr) continue;
-    const item = line.match(/^\s*-\s+(.+)$/);
-    if (item && list && padding >= indent) { const value = scalar(item[1]); if (value) note[list].push(value); continue; }
-    const field = line.match(/^\s+([\w-]+):(?:\s*(.*))?$/);
-    if (!field) continue;
+    if (/^\s/.test(line)) continue;
     list = null;
+    const field = line.match(/^([\w-]+):(?:\s*(.*))?$/);
+    if (!field) continue;
     const key = field[1], value = field[2] ?? "";
-    if (key === "space" || key === "links") {
-      list = key === "space" ? "spaces" : "links";
-      indent = padding;
+    if (["project", "type", "link"].includes(key)) note[key] = scalar(value);
+    else if (key === "herdr_spaces" || key === "herdr_links") {
+      opted = true;
+      list = key === "herdr_spaces" ? "spaces" : "links";
       note[list].push(...values(value));
-    } else if (key === "prefix" || key === "openspec") note[key] = scalar(value);
+    } else if (key === "herdr_prefix" || key === "herdr_openspec") {
+      opted = true;
+      note[key === "herdr_prefix" ? "prefix" : "openspec"] = scalar(value);
+    }
   }
   return opted ? note : null;
 }
