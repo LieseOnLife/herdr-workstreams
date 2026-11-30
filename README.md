@@ -13,35 +13,34 @@ The installer copies the mod into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mo
 
 ## Registry
 
-Only Markdown notes with a top-level `herdr:` key opt in. For example, on a task note:
+Notes opt in with flat `herdr_spaces`, `herdr_prefix`, `herdr_openspec`, or `herdr_links` properties. Discovery reads notes containing `herdr_spaces` or `herdr_prefix`. For example, on a task note:
 
 ```yaml
 ---
 type: "[[🎞️ Task]]"
 project: "[[🎱 CAVM Account Pooling]]"
 link: "https://datadoghq.atlassian.net/browse/CLOUDA-6188"
-herdr:
-  space: "Pooling: fallback"
-  openspec: dd-source/openspec/changes/cavm-pool-fallback-policy
-  links:
-    - https://github.com/ddoghq/dd-source/pull/193331
+herdr_spaces:
+  - "Pooling: fallback"
+herdr_openspec: dd-source/openspec/changes/cavm-pool-fallback-policy
+herdr_links:
+  - https://github.com/ddoghq/dd-source/pull/193331
 ---
 ```
 
-`space` may also be a YAML list of exact Herdr space names. `project` is a wiki link to the project note; aliases after `|` do not change the target. A `type: project-index` note groups its own spaces under its filename and may claim a name prefix:
+`herdr_spaces` accepts a text value or a list of exact Herdr space names; `herdr_links` accepts a list. Lists may use either YAML `-` entries or inline `[a, b]` form. `project` is a wiki link to the project note; aliases after `|` do not change the target. A `type: project-index` note groups its own spaces under its filename and may claim a name prefix:
 
 ```yaml
 ---
 type: project-index
-herdr:
-  prefix: "Pooling"
-  space:
-    - "Pooling: fallback"
-    - "Pooling: another workstream"
+herdr_prefix: "Pooling"
+herdr_spaces:
+  - "Pooling: fallback"
+  - "Pooling: another workstream"
 ---
 ```
 
-A space without its own matching note named `Pooling: something` then joins that project. Task notes linking to that project join the same group. Unclaimed `X: y` names group under `X`; other unmatched spaces appear under Tasks. `openspec` and the existing Jira `link` are retained as registry metadata. GitHub pull request URLs in `herdr.links` are also shown as chips, even if the branch is not checked out.
+A space without its own matching note named `Pooling: something` then joins that project. Task notes linking to that project join the same group. Unclaimed `X: y` names group under `X`; other unmatched spaces appear under Tasks. `herdr_openspec` and the existing Jira `link` are retained as registry metadata. GitHub pull request URLs in `herdr_links` are also shown as chips, even if the branch is not checked out.
 
 The mod watches the registry directories and also rescans them once a minute. Git is queried for each pane's current branch and GitHub origin, including SSH aliases resolved through that machine's SSH config. Per repository, the most recent 40 open and 30 merged PRs are cached for 90 seconds; only open PRs include review and check details. A transient GitHub 5xx is retried once. Explicitly linked PRs outside those results remain clickable without a status. Unresolved review threads whose last comment came from someone else mark a PR ✍️; the tooltip gives the count. The badge counts distinct PRs needing a response or changes plus blocked orchestrators. If the thread query fails, the last known thread counts remain in place.
 
