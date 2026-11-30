@@ -138,6 +138,10 @@ export function editSpaces(text, { add, remove, from, to } = {}) {
     const trimmed = value.trim();
     if (/^[>|]/.test(trimmed)) throw new Error("Cannot edit a block scalar herdr_spaces");
     if (trimmed.startsWith("[") && !inlineClosed(trimmed)) throw new Error("Cannot edit multiline inline herdr_spaces");
+    const block = fm.text.slice(field.after, field.end);
+    if (trimmed && /^(?:[ \t]+(?!#|\s)|-[ \t]+)/m.test(block)) throw new Error("Cannot edit multiline herdr_spaces");
+    if (!trimmed && (/^[ \t]+(?!(?:#|\s|-[ \t]+))/m.test(block) || /^[ \t]*-[ \t]+[>|]/m.test(block)))
+      throw new Error("Cannot edit multiline herdr_spaces");
   }
   const current = parseNote("note.md", fm.text)?.spaces ?? [];
   let next = current.filter(name => name !== remove).map(name => name === from ? to : name);
@@ -207,6 +211,11 @@ export function groupSpaces(spaces, notes, overrides = {}) {
     }
     for (const name of note.spaces) if (name && !matches.has(name)) matches.set(name, note);
   }
+  for (const note of notes) {
+    if (note.type !== "project-index") continue;
+    const prefix = projectLabel(note.file);
+    if (prefix && !prefixes.has(prefix)) prefixes.set(prefix, note.file);
+  }
   const groups = new Map();
   for (const space of spaces) {
     const note = matches.get(space.name);
@@ -222,4 +231,12 @@ export function groupSpaces(spaces, notes, overrides = {}) {
     groups.get(key).items.push({ space, label, note, moved: overridden && Boolean(noteProject) && project !== noteProject });
   }
   return [...groups.values()].sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
+}
+
+export function registryEventMatches(dir, path) {
+  const base = dir.replace(/\/+$/, "") || "/";
+  if (path === base) return true;
+  const prefix = base === "/" ? "/" : `${base}/`;
+  if (!path.startsWith(prefix) || !/\.md$/i.test(path)) return false;
+  return !path.slice(prefix.length).split("/").some(part => part.startsWith("."));
 }

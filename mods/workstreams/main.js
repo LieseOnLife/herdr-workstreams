@@ -1,9 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { groupSpaces, parseNote } from "./registry.js";
+import { groupSpaces, parseNote, registryEventMatches } from "./registry.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
-import { registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { projectOverrides, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -182,7 +182,7 @@ export default class Workstreams extends View {
           if (this.watchers.get(dir) !== pending) return;
           this.watchers.delete(dir);
           if (!changed.length) return;
-          this.registryDue = Date.now() + 500;
+          if (changed.some(path => registryEventMatches(dir, path))) this.registryDue = Date.now() + 500;
         }
       } catch {
         // The periodic scan still covers missing folders and unavailable watches.
@@ -373,8 +373,11 @@ export default class Workstreams extends View {
   openDialog(menu, details = {}) {
     const popup = ["project", "space", "tasks"].includes(menu);
     const menuRows = menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 5 : 4;
-    const groups = groupSpaces(spaces(), this.notes, shared("workstreams.projects") ?? {});
+    const groups = groupSpaces(spaces(), this.notes, projectOverrides());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
+    for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => project.name === note.file))
+      projects.push({ name: note.file, note });
+    projects.sort((a, b) => a.name.localeCompare(b.name));
     const currentProject = groups.find(group => group.items.some(item => item.space.id === details.space?.id));
     showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 240, height: menuRows * 31 + 10 } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
       props: { dialog: true, menu, notes: this.notes, projects, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
@@ -382,7 +385,7 @@ export default class Workstreams extends View {
 
   command(command) {
     const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
-    const group = groupSpaces(all, this.notes, shared("workstreams.projects") ?? {}).find(group => group.items.some(item => item.space.id === current?.id));
+    const group = groupSpaces(all, this.notes, projectOverrides()).find(group => group.items.some(item => item.space.id === current?.id));
     if (command === "new") this.openDialog("new");
     else if (current) {
       const item = group?.items.find(item => item.space.id === current.id);
@@ -501,8 +504,7 @@ export default class Workstreams extends View {
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
     const folded = new Set(Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []);
-    const stored = shared("workstreams.projects");
-    const overrides = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+    const overrides = projectOverrides();
     const layouts = machines();
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
       const ids = new Set(ss.map(space => space.id));

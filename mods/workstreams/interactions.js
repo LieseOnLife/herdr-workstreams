@@ -1,5 +1,5 @@
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { closeOverlay, exec, home, machines, notify, openOverlay, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { editPrefix, editSpaces, parseNote, projectLabel, projectTarget, suggestedPrefixName, suggestedSpaceName } from "./registry.js";
 
@@ -8,6 +8,10 @@ const revision = () => setShared("workstreams.registryRevision", (Number(shared(
 const message = error => String(error?.message ?? error);
 const active = () => true;
 const ensureActive = alive => { if (!alive()) throw new Error("Dialog dismissed"); };
+export const projectOverrides = () => {
+  const stored = shared("workstreams.projects");
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+};
 
 export function showWorkstreamOverlay(spec) {
   const previous = shared(OVERLAY);
@@ -57,41 +61,51 @@ async function transaction(alive, work) {
   }
 }
 
-async function pathsIn(dirs, pattern, alive = active) {
+async function pathsIn(dirs, pattern, alive = active, strict = false) {
   const paths = new Set();
   for (const dir of dirs) {
     ensureActive(alive);
-    let result;
+    let result, fallback = false;
     try {
-      const args = pattern ? ["-l", "-0", "--no-ignore", "-g", "*.md", "-e", pattern, "--", dir]
-        : ["--files", "-0", "--no-ignore", "-g", "*.md", "--", dir];
+      const args = pattern ? ["-l", "-0", "--no-ignore", "--no-hidden", "-g", "*.md", "-e", pattern, "--", dir]
+        : ["--files", "-0", "--no-ignore", "--no-hidden", "-g", "*.md", "--", dir];
       result = await exec("rg", args, { timeout: 30000 });
     } catch {
       ensureActive(alive);
-      const args = [dir, "-type", "d", "-name", ".*", "-prune", "-o", "-type", "f", "-name", "*.md"];
-      if (pattern) args.push("-exec", "grep", "-E", "-q", "-e", pattern, "--", "{}", ";");
-      args.push("-print0");
-      try { result = await exec("find", args, { timeout: 30000 }); }
-      catch { ensureActive(alive); continue; }
+      fallback = true;
+      try { result = await exec("find", [dir, "-type", "d", "-name", ".*", "-prune", "-o", "-type", "f", "-name", "*.md", "-print0"], { timeout: 30000 }); }
+      catch (error) { ensureActive(alive); if (strict) throw error; continue; }
     }
     ensureActive(alive);
-    for (const path of result.stdout.split("\0")) if (/\.md$/i.test(path)) paths.add(path);
+    if (result.code !== 0 && (fallback || result.code !== 1)) {
+      if (strict) throw new Error((result.stderr || "Could not scan notes").trim());
+      continue;
+    }
+    const found = result.stdout.split("\0").filter(path => /\.md$/i.test(path));
+    if (!fallback || !pattern) { for (const path of found) paths.add(path); continue; }
+    for (let i = 0; i < found.length; i += 128) {
+      let matches;
+      try { matches = await exec("grep", ["-l", "-Z", "-E", "-e", pattern, "--", ...found.slice(i, i + 128)], { timeout: 30000 }); }
+      catch (error) { ensureActive(alive); if (strict) throw error; continue; }
+      ensureActive(alive);
+      if (matches.code > 1) { if (strict) throw new Error((matches.stderr || "Could not scan notes").trim()); continue; }
+      for (const path of matches.stdout.split("\0")) if (/\.md$/i.test(path)) paths.add(path);
+    }
   }
   return [...paths].sort((a, b) => a.localeCompare(b));
 }
 
 export const registryPaths = dirs => pathsIn(dirs, "^herdr_(spaces|prefix):|^type:.*project-index");
 
-async function matchedNotes(dirs, name, alive) {
-  const paths = await pathsIn(dirs, "^herdr_spaces:", alive);
+async function matchedNotes(dirs, names, alive) {
+  const paths = await pathsIn(dirs, "^herdr_spaces:", alive, true);
   ensureActive(alive);
   const matches = [];
   for (const path of paths) {
-    let text;
-    try { text = await readTextFile(path); }
-    catch { ensureActive(alive); continue; }
+    const text = await readTextFile(path);
     ensureActive(alive);
-    if (parseNote(path, text)?.spaces.includes(name)) matches.push(path);
+    if (text === null) throw new Error(`Note not found: ${path}`);
+    if (parseNote(path, text)?.spaces.some(name => names.includes(name))) matches.push(path);
   }
   return matches;
 }
@@ -102,17 +116,23 @@ function requireSpace(space) {
   if (!machines().some(machine => machine.name === current.machine && machine.layout === "ready")) throw new Error("The workstream's machine layout is not ready");
 }
 
-export async function createWorkstream(name, project, alive = active) {
+export async function createWorkstream(name, _project, alive = active) {
   ensureActive(alive);
   run("space.new", { name, folder: home() });
-  const note = project?.note;
-  if (note && !note.prefix) await transaction(alive, journal => updateNote(note.path, text => editSpaces(text, { add: name }), journal, alive));
+}
+
+function renameSpace(space, name) {
+  const overrides = projectOverrides();
+  const own = overrides[space.id] === space.name;
+  if (own) setShared("workstreams.projects", { ...overrides, [space.id]: name });
+  try { run("space.rename", { id: space.id, name }); }
+  catch (error) { if (own) setShared("workstreams.projects", overrides); throw error; }
 }
 
 export async function renameWorkstream(space, name, dirs, alive = active) {
   if (name === space.name) return;
   requireSpace(space);
-  const paths = await matchedNotes(dirs, space.name, alive);
+  const paths = await matchedNotes(dirs, [space.name], alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
     for (const path of paths) {
@@ -121,12 +141,12 @@ export async function renameWorkstream(space, name, dirs, alive = active) {
     }
     requireSpace(space);
     ensureActive(alive);
-    run("space.rename", { id: space.id, name });
+    renameSpace(space, name);
   });
 }
 
 export async function linkWorkstream(name, selected, dirs, alive = active) {
-  const paths = await matchedNotes(dirs, name, alive);
+  const paths = await matchedNotes(dirs, [name], alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
     await updateNote(selected, text => editSpaces(text, { add: name }), journal, alive);
@@ -135,6 +155,21 @@ export async function linkWorkstream(name, selected, dirs, alive = active) {
       await updateNote(path, text => parseNote(path, text)?.spaces.includes(name) ? editSpaces(text, { remove: name }) : text, journal, alive);
       ensureActive(alive);
     }
+  });
+}
+
+export async function renameAndLinkWorkstream(space, name, selected, dirs, alive = active) {
+  requireSpace(space);
+  const paths = await matchedNotes(dirs, [space.name, name], alive);
+  ensureActive(alive);
+  await transaction(alive, async journal => {
+    await updateNote(selected, text => editSpaces(text, { remove: space.name, add: name }), journal, alive);
+    for (const path of paths) if (path !== selected) {
+      await updateNote(path, text => editSpaces(editSpaces(text, { remove: space.name }), { remove: name }), journal, alive);
+    }
+    requireSpace(space);
+    ensureActive(alive);
+    renameSpace(space, name);
   });
 }
 
@@ -156,7 +191,7 @@ export class WorkstreamDialog {
     this.at = 0;
     this.busy = false;
     this.closed = false;
-    this.scroll = ScrollHandle.new();
+    this.scroll = VirtualListScrollHandle.new();
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (p.menu === "rename") this.prompt("rename", cx);
@@ -171,6 +206,7 @@ export class WorkstreamDialog {
     if (this.closed) return;
     this.closed = true;
     this.input?.release();
+    this.scroll.release();
     if (shared(OVERLAY) === this.p.overlay) setShared(OVERLAY, null);
   }
 
@@ -199,7 +235,7 @@ export class WorkstreamDialog {
     this.input.on("change", (_e, cx) => { this.at = 0; this.scroll.scroll_to_item(0); cx.notify(); });
     this.input.on("submit", (_e, cx) => this.submit(cx));
     this.input.focus();
-    cx.timer.after(100, () => { if (this.alive()) this.input.focus(); });
+    cx.timer.after(100, () => { if (this.alive() && (this.view === "prompt" || this.view === "picker")) this.input.focus(); });
   }
 
   prompt(kind, cx) {
@@ -218,11 +254,11 @@ export class WorkstreamDialog {
     this.at = 0;
     this.inputFor("", kind === "move" ? "Find a project…" : "Find a note…", cx);
     if (kind === "move") {
-      this.choices = (this.p.projects ?? []).map(project => ({ label: project.name, detail: "Project", project }));
-      this.choices.push({ label: "New project…", newProject: true }, { label: "Its own project", own: true }, { label: "No project (Tasks)", tasks: true });
+      this.choices = [{ label: "New project…", newProject: true }, { label: "Its own project", own: true }, { label: "No project (Tasks)", tasks: true },
+        ...(this.p.projects ?? []).map(project => ({ label: project.name, detail: "Project", project }))];
       if (typeof this.p.currentProject === "string") {
         const index = this.filtered().findIndex(choice => choice.project?.name === this.p.currentProject);
-        if (index >= 0) this.at = Math.min(index, 99);
+        if (index >= 0) { this.at = index; this.scroll.scroll_to_item(index); }
       }
       cx.notify();
       return;
@@ -259,7 +295,7 @@ export class WorkstreamDialog {
           return { label: path.split("/").pop().replace(/\.md$/i, ""), detail: prefix ? `${folder} · prefix: ${prefix}` : folder, relative, path };
         });
       } catch (error) {
-        if (this.closed) return;
+        if (!this.alive()) return;
         notify({ title: "Couldn't load notes", body: message(error), level: "error" });
         this.error = message(error);
         this.choices = [];
@@ -272,6 +308,12 @@ export class WorkstreamDialog {
   filtered() {
     const query = (this.input?.value() ?? "").trim().toLowerCase();
     return (this.choices ?? []).filter(choice => !query || `${choice.label} ${choice.detail ?? ""} ${choice.relative ?? ""}`.toLowerCase().includes(query));
+  }
+
+  confirm(view) {
+    this.input?.blur();
+    this.view = view;
+    this.handle.focus();
   }
 
   open(menu) {
@@ -306,23 +348,17 @@ export class WorkstreamDialog {
   linkChoice(rename, cx) {
     if (this.busy || !this.alive()) return;
     const { path, suggestion } = this.pendingLink;
-    this.perform(cx, async () => {
-      if (rename) {
-        await renameWorkstream(this.space, suggestion, this.p.dirs, this.alive);
-        ensureActive(this.alive);
-      }
-      await linkWorkstream(rename ? suggestion : this.space.name, path, this.p.dirs, this.alive);
-    });
+    this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive)
+      : linkWorkstream(this.space.name, path, this.p.dirs, this.alive));
   }
 
   moveTo(project, own, cx) {
     if (!this.alive()) return;
-    const stored = shared("workstreams.projects");
-    const overrides = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+    const overrides = projectOverrides();
     setShared("workstreams.projects", { ...overrides, [this.space.id]: project?.name ?? null });
     const prefix = project && (project.note?.prefix || (project.note ? projectLabel(project.note.file) : project.name));
     const suggestion = !own && project ? suggestedPrefixName(this.space.name, prefix) : null;
-    if (suggestion) { this.pendingMove = suggestion; this.view = "move-confirm"; cx.notify(); }
+    if (suggestion) { this.pendingMove = suggestion; this.confirm("move-confirm"); cx.notify(); }
     else this.close();
   }
 
@@ -339,7 +375,7 @@ export class WorkstreamDialog {
     if (this.view === "link-confirm") return this.linkChoice(false, cx);
     if (this.view === "move-confirm") return this.moveChoice(false, cx);
     if (this.view === "picker") {
-      const list = this.filtered().slice(0, 100);
+      const list = this.filtered();
       this.at = Math.max(0, Math.min(this.at, list.length - 1));
       const choice = list[this.at];
       if (!choice) return;
@@ -354,7 +390,7 @@ export class WorkstreamDialog {
         const old = parseNote(choice.path, text)?.prefix ?? null;
         if (old && old !== this.project.name) {
           this.pendingPrefix = { path: choice.path, old };
-          this.view = "confirm";
+          this.confirm("confirm");
           return false;
         }
         await this.writePrefix(choice.path, old);
@@ -382,7 +418,7 @@ export class WorkstreamDialog {
         const suggestion = suggestedSpaceName(this.space.name, note, projects);
         if (suggestion) {
           this.pendingLink = { path: choice.path, suggestion };
-          this.view = "link-confirm";
+          this.confirm("link-confirm");
           return false;
         }
         await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
@@ -412,18 +448,17 @@ export class WorkstreamDialog {
 
   render() {
     const t = theme();
-    const all = this.view === "menu" ? this.menuItems() : this.view === "picker" ? this.filtered() : [];
-    const list = this.view === "picker" ? all.slice(0, 100) : all;
+    const list = this.view === "menu" ? this.menuItems() : this.view === "picker" ? this.filtered() : [];
     this.at = Math.max(0, Math.min(this.at, list.length - 1));
     const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" ? "New project" : "New workstream") : this.pickKind === "move" ? "Move to project" : "Link to Obsidian note";
     const button = (id, label, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
       .bg(t.raised).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).on_click(action).child(label);
-    const rows = list.map((row, i) =>
-      h_flex().id(`workstreams-choice-${i}`).h(31).px(8).gap(8).items_center().rounded(7).cursor_pointer()
-        .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => { this.at = i; this.submit(cx); })
-        .child(div().flex_1().min_w(0).truncate().tooltip(row.relative ?? row.label).child(row.label))
-        .when(Boolean(row.detail), el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(row.detail).child(row.detail))));
+    const row = (item, i) => h_flex().id(`workstreams-choice-${i}`).h(31).px(8).gap(8).items_center().rounded(7).cursor_pointer()
+      .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+      .when(this.view === "menu", el => el.on_click((_e, cx) => { this.at = i; this.submit(cx); }))
+      .child(div().flex_1().min_w(0).truncate().tooltip(item.relative ?? item.label).child(item.label))
+      .when(Boolean(item.detail), el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
+    const key = item => item.path ?? (item.project ? `project:${item.project.name}` : item.newProject ? "new-project" : item.own ? "own" : "tasks");
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.close(); cx.stop_propagation(); return; }
@@ -439,10 +474,14 @@ export class WorkstreamDialog {
         .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)))
       .when(this.view === "picker" && this.choices === null, el => el.child(div().pt(10).text_color(t.dim).child("Loading notes…")))
       .when(Boolean(this.error), el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
-      .when(this.view === "menu", el => el.children(rows))
-      .when(this.view === "picker", el => el.child(v_flex().flex_1().min_h(0).max_h(380).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
-        .on_size_change((_size, cx) => { this.scroll.scroll_to_item(this.at); cx.notify(); }).children(rows))
-        .when(all.length > list.length, el => el.child(div().pt(5).text_size(11).text_color(t.dim).child(`Showing ${list.length} of ${all.length} · keep typing`))))
+      .when(this.view === "menu", el => el.children(list.map(row)))
+      .when(this.view === "picker" && list.length > 0, el => el.child(div().relative().flex_1().min_h(0).max_h(380)
+        .child(v_virtual_list("workstreams-picker", list.length, 31, i => key(list[i]), range => list.slice(range.start, range.end).map((item, i) => row(item, range.start + i)))
+          .track_scroll(this.scroll).size_full().on_item_click((id, cx) => {
+            const index = list.findIndex(item => key(item) === id);
+            if (index >= 0) { this.at = index; this.submit(cx); }
+          }))
+        .child(Scrollbar.vertical("workstreams-picker").absolute().inset_0())))
       .when(this.view === "confirm", el => el.child(div().text_size(15).font_semibold().child("Replace existing prefix?"))
         .child(div().pt(10).child(`This note uses “${this.pendingPrefix.old}”. Replace it with “${this.project.name}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel", "Cancel", () => this.close()))

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { editPrefix, editSpaces, groupSpaces, parseNote, suggestedSpaceName } from "../mods/workstreams/registry.js";
+import { editPrefix, editSpaces, groupSpaces, parseNote, registryEventMatches, suggestedSpaceName } from "../mods/workstreams/registry.js";
 
 test("adds a space without changing other frontmatter or the body", () => {
   const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';
@@ -88,4 +88,29 @@ test("explicit grouping overrides take precedence, including Tasks and own proje
   assert.equal(groups.find(group => group.tasks).items[0].space.id, '2');
   assert.equal(groups.find(group => group.name === 'solo').items[0].space.id, '3');
   assert.equal(groupSpaces(spaces, [note]).find(group => group.name === 'Original').items.length, 3);
+});
+
+test("refuses multiline herdr_spaces without corrupting unrelated YAML", () => {
+  for (const value of ["herdr_spaces: foo\n  bar", 'herdr_spaces: "foo\n  bar"', "herdr_spaces:\n  - |\n    foo", "herdr_spaces:\n  - foo\n    bar", "herdr_spaces:\n- >-\n  foo"]) {
+    const text = `---\n${value}\nother: keep\n---\n`;
+    assert.throws(() => editSpaces(text, { add: "new" }), /Cannot edit multiline/);
+  }
+});
+
+test("project filenames provide an implicit prefix but explicit prefixes win", () => {
+  const project = parseNote('/🎱 Example.md', '---\ntype: project-index\n---\n', true);
+  const other = parseNote('/Other.md', '---\ntype: project-index\nherdr_prefix: Example\n---\n', true);
+  const spaces = [{ id: '1', name: 'Example: work' }];
+  assert.equal(groupSpaces(spaces, [project])[0].name, '🎱 Example');
+  assert.equal(groupSpaces(spaces, [project, other])[0].name, 'Other');
+});
+
+test("vault watcher ignores dot folders and unrelated files but honors overflow", () => {
+  assert.equal(registryEventMatches('/vault/', '/vault'), true);
+  assert.equal(registryEventMatches('/vault', '/vault/Projects/note.md'), true);
+  assert.equal(registryEventMatches('/vault', '/vault/.obsidian/workspace.json'), false);
+  assert.equal(registryEventMatches('/vault', '/vault/.trash/note.md'), false);
+  assert.equal(registryEventMatches('/vault', '/vault/Notes/.hidden/note.md'), false);
+  assert.equal(registryEventMatches('/vault', '/vault/image.png'), false);
+  assert.equal(registryEventMatches('/vault', '/vault-other/note.md'), false);
 });
