@@ -76,8 +76,32 @@ test("suggests a project prefix without silently renaming", () => {
   assert.equal(suggestedSpaceName('Other: fallback', task, [project]), 'Pooling: fallback');
   assert.equal(suggestedSpaceName('Pooling: fallback', task, [project]), null);
   assert.equal(suggestedSpaceName('fallback', project, []), 'Pooling: fallback');
-  assert.equal(suggestedSpaceName('fallback', { ...project, prefix: null }, []), 'Pooling Project: fallback');
+  assert.equal(suggestedSpaceName('fallback', { ...project, prefix: null }, []), '🎱 Pooling Project: fallback');
   assert.equal(suggestedSpaceName('fallback', task, []), null);
+});
+
+test("project grouping ignores leading emoji and prefers the note's emoji for display", () => {
+  const spaces = [{ id: '1', name: 'FAFO: x' }, { id: '2', name: '🧪 FAFO: y' }];
+  const [unnamed] = groupSpaces(spaces, []);
+  assert.equal(unnamed.name, '🧪 FAFO');
+  assert.deepEqual(unnamed.items.map(item => item.label), ['x', 'y']);
+  const note = parseNote('/🎱 FAFO.md', '---\ntype: project-index\n---\n', true);
+  const [named] = groupSpaces(spaces, [note]);
+  assert.equal(named.name, '🎱 FAFO');
+  assert.deepEqual(named.items.map(item => item.label), ['x', 'y']);
+  assert.equal(named.projectNote.path, '/🎱 FAFO.md');
+  const linked = parseNote('/task.md', '---\nproject: "[[FAFO]]"\nherdr_spaces: ["Different: z"]\n---\n');
+  const [linkedGroup] = groupSpaces([{ id: '3', name: 'Different: z' }], [note, linked]);
+  assert.equal(linkedGroup.name, '🎱 FAFO');
+  assert.equal(suggestedSpaceName('other', linked, [note]), '🎱 FAFO: other');
+});
+
+test("explicit emoji prefixes are used exactly for suggestions and matched without emoji", () => {
+  const note = parseNote('/🎱 Pooling.md', '---\ntype: project-index\nherdr_prefix: "🧪 Pool"\n---\n', true);
+  assert.equal(suggestedSpaceName('old', note, []), '🧪 Pool: old');
+  const [group] = groupSpaces([{ id: '1', name: 'Pool: a' }, { id: '2', name: '🧪 Pool: b' }], [note]);
+  assert.equal(group.name, '🎱 Pooling');
+  assert.deepEqual(group.items.map(item => item.label), ['a', 'b']);
 });
 
 test("explicit grouping overrides take precedence, including Tasks and own project", () => {

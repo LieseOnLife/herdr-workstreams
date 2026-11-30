@@ -189,9 +189,10 @@ const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Pr
 export const projectLabel = name => name.replace(EMOJI, "").trim();
 
 export function suggestedSpaceName(name, note, notes) {
-  const project = note?.type === "project-index" ? note : notes.find(item => item.type === "project-index" && item.file === projectTarget(note?.project));
+  const target = projectTarget(note?.project);
+  const project = note?.type === "project-index" ? note : target && notes.find(item => item.type === "project-index" && projectLabel(item.file) === projectLabel(target));
   if (!project) return null;
-  return suggestedPrefixName(name, project.prefix || projectLabel(project.file));
+  return suggestedPrefixName(name, project.prefix || project.file);
 }
 
 export function suggestedPrefixName(name, prefix) {
@@ -200,14 +201,16 @@ export function suggestedPrefixName(name, prefix) {
 }
 
 export function groupSpaces(spaces, notes, overrides = {}) {
-  const prefixes = new Map();
-  const matches = new Map();
-  const projects = new Map(notes.filter(note => note.type === "project-index").map(note => [note.file, note]));
+  const prefixes = new Map(), matches = new Map(), projects = new Map();
+  for (const note of notes) if (note.type === "project-index") {
+    const key = projectLabel(note.file), existing = projects.get(key);
+    if (!existing || (!EMOJI.test(existing.file) && EMOJI.test(note.file))) projects.set(key, note);
+  }
   for (const note of notes) {
-    if (note.prefix && !prefixes.has(note.prefix)) {
+    if (note.prefix && !prefixes.has(projectLabel(note.prefix))) {
       const name = note.type === "project-index" ? note.file : projectTarget(note.project) || note.prefix;
-      prefixes.set(note.prefix, name);
-      if (!projects.has(name)) projects.set(name, note);
+      prefixes.set(projectLabel(note.prefix), name);
+      if (!projects.has(projectLabel(name))) projects.set(projectLabel(name), note);
     }
     for (const name of note.spaces) if (name && !matches.has(name)) matches.set(name, note);
   }
@@ -222,13 +225,21 @@ export function groupSpaces(spaces, notes, overrides = {}) {
     const split = space.name.match(/^(.+?):\s+(.+)$/);
     const noteProject = note?.type === "project-index" ? note.file : projectTarget(note?.project);
     const overridden = Object.prototype.hasOwnProperty.call(overrides, space.id);
-    const project = overridden ? overrides[space.id] : noteProject || (split ? prefixes.get(split[1]) || split[1] : null);
-    const key = project === null ? "\0tasks" : `project:${project}`;
-    if (!groups.has(key)) groups.set(key, { name: project ?? "Tasks", tasks: project === null, projectNote: projects.get(project) ?? null, items: [] });
+    const project = overridden ? overrides[space.id] : noteProject || (split ? prefixes.get(projectLabel(split[1])) || split[1] : null);
+    const normalized = project === null ? null : projectLabel(project);
+    const key = normalized === null ? "\0tasks" : `project:${normalized}`;
+    const projectNote = projects.get(normalized) ?? null;
+    const noteName = projectNote?.type === "project-index" ? projectNote.file : null;
+    const memberName = split && projectLabel(split[1]) === normalized ? split[1] : project;
+    const display = noteName && EMOJI.test(noteName) ? noteName : project && EMOJI.test(project) ? project : memberName && EMOJI.test(memberName) ? memberName : noteName || project;
+    if (!groups.has(key)) groups.set(key, { name: display ?? "Tasks", tasks: normalized === null, projectNote, items: [] });
+    const group = groups.get(key);
+    if (noteName && EMOJI.test(noteName)) group.name = noteName;
+    else if (!EMOJI.test(group.name) && display && EMOJI.test(display)) group.name = display;
+    if (!group.projectNote && projectNote) group.projectNote = projectNote;
     let label = space.name;
-    if (project && label.startsWith(`${project}: `)) label = label.slice(project.length + 2);
-    else if (split && (split[1] === project || split[1] === projectLabel(project ?? "") || prefixes.get(split[1]) === project)) label = split[2];
-    groups.get(key).items.push({ space, label, note, moved: overridden && Boolean(noteProject) && project !== noteProject });
+    if (split && normalized !== null && projectLabel(prefixes.get(projectLabel(split[1])) || split[1]) === normalized) label = split[2];
+    group.items.push({ space, label, note, moved: overridden && Boolean(noteProject) && (project === null || normalized !== projectLabel(noteProject)) });
   }
   return [...groups.values()].sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
 }

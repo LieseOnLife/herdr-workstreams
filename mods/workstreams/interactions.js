@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { closeOverlay, exec, home, machines, notify, openOverlay, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { editPrefix, editSpaces, parseNote, projectLabel, projectTarget, suggestedPrefixName, suggestedSpaceName } from "./registry.js";
-import { agentTask, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
+import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
 
 const OVERLAY = "workstreams.dialog";
 const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
@@ -117,6 +117,33 @@ function requireSpace(space) {
   if (!machines().some(machine => machine.name === current.machine && machine.layout === "ready")) throw new Error("The workstream's machine layout is not ready");
 }
 
+function requireLocalLayout() {
+  if (!machines().some(machine => machine.name == null && machine.layout === "ready")) throw new Error("The local machine layout is not ready");
+}
+
+const validPr = pr => Number.isInteger(pr?.number) && Boolean(pr.headRefName) && /^https:\/\/github\.com\//i.test(pr.url ?? "");
+const prDetailsError = "PR branch details aren't available yet; try again after GitHub refreshes";
+
+// space.new shows the space at once, but the shared model can update after the command returns.
+export function reconcilePrPlacements(all, now = Date.now()) {
+  const saved = shared("workstreams.pendingPrs");
+  if (!saved || typeof saved !== "object" || Array.isArray(saved) || !Object.keys(saved).length) return;
+  const placements = shared("workstreams.prs") ?? {};
+  const pending = { ...saved }, updated = { ...placements };
+  let changed = false, moved = false;
+  for (const [key, request] of Object.entries(saved)) {
+    if (request.expires <= now || placements[key]?.project !== request.project) {
+      delete pending[key]; changed = true; continue;
+    }
+    const matches = all.filter(space => !space.machine && space.name === request.name && !request.previous.includes(space.id));
+    if (matches.length !== 1) continue;
+    updated[key] = { space: matches[0].id };
+    delete pending[key]; changed = moved = true;
+  }
+  if (moved) setShared("workstreams.prs", updated);
+  if (changed) setShared("workstreams.pendingPrs", pending);
+}
+
 export async function createWorkstream(name, _project, alive = active) {
   ensureActive(alive);
   run("space.new", { name, folder: home() });
@@ -150,12 +177,25 @@ export async function linkWorkstream(name, selected, dirs, alive = active) {
   const paths = await matchedNotes(dirs, [name], alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
-    await updateNote(selected, text => editSpaces(text, { add: name }), journal, alive);
-    ensureActive(alive);
     for (const path of paths) if (path !== selected) {
       await updateNote(path, text => parseNote(path, text)?.spaces.includes(name) ? editSpaces(text, { remove: name }) : text, journal, alive);
       ensureActive(alive);
     }
+    await updateNote(selected, text => editSpaces(text, { add: name }), journal, alive);
+    ensureActive(alive);
+  });
+}
+
+export async function unlinkWorkstream(space, dirs, alive = active) {
+  requireSpace(space);
+  const paths = await matchedNotes(dirs, [space.name], alive);
+  ensureActive(alive);
+  await transaction(alive, async journal => {
+    for (const path of paths) {
+      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { remove: space.name }) : text, journal, alive);
+    }
+    requireSpace(space);
+    ensureActive(alive);
   });
 }
 
@@ -183,24 +223,28 @@ async function openNote(path, root, vault) {
 }
 
 export async function startPrAgent(pr, repo, space, locations, name, alive = active, project = null) {
-  if (!Number.isInteger(pr?.number) || !pr.headRefName || !/^https:\/\/github\.com\//i.test(pr.url ?? ""))
-    throw new Error("PR branch details aren't available yet; try again after GitHub refreshes");
-  if (space) requireSpace(space);
+  if (!validPr(pr)) throw new Error(prDetailsError);
+  if (space) requireSpace(space); else requireLocalLayout();
   const location = repoLocation(repo, locations, space);
   if (!location) throw new Error("No checkout of this repository is available on the target machine");
   const result = await exec("git", ["worktree", "list", "--porcelain", "-z"], { cwd: location.root, on: location.machine, timeout: 15000 });
   ensureActive(alive);
   if (result.code !== 0) throw new Error((result.stderr || "Couldn't list Git worktrees").trim());
-  if (space) requireSpace(space);
+  if (space) requireSpace(space); else requireLocalLayout();
   const worktree = worktreeFor(result.stdout, pr.headRefName);
-  const common = { folder: worktree ?? location.root, argv: ["omp"], task: agentTask(pr, Boolean(worktree)), focus: true };
+  const common = { folder: worktree ?? mainWorktree(result.stdout) ?? location.root, argv: ["omp"], task: agentTask(pr, Boolean(worktree)), focus: true };
   if (space) run("tab.new", { space: space.id, name: `pr-${pr.number}`, ...common });
-  else if (project?.note && !project.note.prefix) await transaction(alive, async journal => {
-    await updateNote(project.note.path, text => editSpaces(text, { add: name }), journal, alive);
-    ensureActive(alive);
+  else {
+    const previous = spaces().map(item => item.id);
     run("space.new", { name, tab: `pr-${pr.number}`, machine: "", ...common });
-  });
-  else run("space.new", { name, tab: `pr-${pr.number}`, machine: "", ...common });
+    const key = pullKey(repo, pr.number);
+    const pinnedProject = shared("workstreams.prs")?.[key]?.project;
+    if (project && typeof pinnedProject === "string" && projectLabel(pinnedProject) === projectLabel(project.name)) {
+      const pending = shared("workstreams.pendingPrs") ?? {};
+      setShared("workstreams.pendingPrs", { ...pending, [key]: { name, project: pinnedProject, previous, expires: Date.now() + 60000 } });
+      reconcilePrPlacements(spaces());
+    }
+  }
 }
 
 export class WorkstreamDialog {
@@ -254,8 +298,11 @@ export class WorkstreamDialog {
     return [
       { label: "Rename…", action: "rename" },
       { label: "Move to project…", action: "move" },
-      { label: "Link to Obsidian note…", action: "link" },
-      ...(this.p.note ? [{ label: "Open note", action: "open-space" }] : []),
+      ...(this.p.note ? [
+        { label: "Change linked note…", action: "link" },
+        { label: "Unlink note", action: "unlink" },
+        { label: "Open note", action: "open-space" },
+      ] : [{ label: "Link to Obsidian note…", action: "link" }]),
       { label: "Close…", action: "close" },
     ];
   }
@@ -273,7 +320,7 @@ export class WorkstreamDialog {
   prompt(kind, cx) {
     this.view = "prompt";
     this.promptKind = kind;
-    const prefix = this.project && (this.project.note?.prefix || (this.project.note ? projectLabel(this.project.note.file) : this.project.name));
+    const prefix = this.project && (this.project.note?.prefix || (this.project.note?.type === "project-index" ? this.project.note.file : this.project.name));
     const value = kind === "rename" ? this.space.name : kind === "pr-new" ? `${prefix ? `${prefix}: ` : ""}${newWorkstreamName(this.p.pr?.headRefName)}` : kind === "new" && prefix ? `${prefix}: ` : "";
     this.inputFor(value, kind === "project" ? "Project name" : "Workstream name", cx, kind === "rename");
     cx.notify();
@@ -330,8 +377,20 @@ export class WorkstreamDialog {
           const relative = base ? path.slice(base.length) : path;
           const folder = relative.includes("/") ? relative.slice(0, relative.lastIndexOf("/")) : ".";
           const prefix = prefixes.get(path);
-          return { label: path.split("/").pop().replace(/\.md$/i, ""), detail: prefix ? `${folder} · prefix: ${prefix}` : folder, relative, path };
+          const linked = kind === "note" && path === this.p.note?.path;
+          const label = path.split("/").pop().replace(/\.md$/i, "");
+          return { label: linked ? `${label} (linked)` : label, detail: prefix ? `${folder} · prefix: ${prefix}` : folder, relative, path };
         });
+        if (kind === "note" && this.p.note) {
+          const index = this.filtered().findIndex(choice => choice.path === this.p.note.path);
+          if (index >= 0) {
+            this.at = index;
+            this.scroll.scroll_to_item(index);
+            cx.timer.after(100, () => {
+              if (this.alive() && this.view === "picker" && this.at === index && !this.input.value()) this.scroll.scroll_to_item(index);
+            });
+          }
+        }
       } catch (error) {
         if (!this.alive()) return;
         notify({ title: "Couldn't load notes", body: message(error), level: "error" });
@@ -371,10 +430,12 @@ export class WorkstreamDialog {
       return;
     }
     if (action === "start-pr") {
+      if (!validPr(this.p.pr)) { notify({ title: "Couldn't start agent", body: prDetailsError, level: "error" }); return; }
       if (!this.space) this.open("pr-new");
       else this.perform(cx, () => startPrAgent(this.p.pr, this.p.repo, this.space, this.p.locations, null, this.alive));
       return;
     }
+    if (action === "unlink") { this.confirm("unlink-confirm"); cx.notify(); return; }
     if (["new", "rename", "link", "link-project", "move"].includes(action)) {
       this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
     } else if (action === "close") { this.close(); run("space.close", { id: this.space.id }); }
@@ -410,7 +471,10 @@ export class WorkstreamDialog {
   linkChoice(rename, cx) {
     if (this.busy || !this.alive()) return;
     const { path, suggestion } = this.pendingLink;
-    this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive)
+    if (this.pendingLink.linked) {
+      if (rename) this.perform(cx, () => renameWorkstream(this.space, suggestion, this.p.dirs, this.alive));
+      else this.close();
+    } else this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive)
       : linkWorkstream(this.space.name, path, this.p.dirs, this.alive));
   }
 
@@ -418,7 +482,7 @@ export class WorkstreamDialog {
     if (!this.alive()) return;
     const overrides = projectOverrides();
     setShared("workstreams.projects", { ...overrides, [this.space.id]: project?.name ?? null });
-    const prefix = project && (project.note?.prefix || (project.note ? projectLabel(project.note.file) : project.name));
+    const prefix = project && (project.note?.prefix || (project.note?.type === "project-index" ? project.note.file : project.name));
     const suggestion = !own && project ? suggestedPrefixName(this.space.name, prefix) : null;
     if (suggestion) { this.pendingMove = suggestion; this.confirm("move-confirm"); cx.notify(); }
     else this.close();
@@ -435,6 +499,7 @@ export class WorkstreamDialog {
     if (this.view === "menu") return this.choose(this.menuItems()[this.at]?.action, cx);
     if (this.view === "confirm") return this.perform(cx, () => this.writePrefix(this.pendingPrefix.path, this.pendingPrefix.old));
     if (this.view === "link-confirm") return this.linkChoice(false, cx);
+    if (this.view === "unlink-confirm") return this.perform(cx, () => unlinkWorkstream(this.space, this.p.dirs, this.alive));
     if (this.view === "move-confirm") return this.moveChoice(false, cx);
     if (this.view === "picker") {
       const list = this.filtered();
@@ -466,11 +531,11 @@ export class WorkstreamDialog {
         const note = parseNote(choice.path, text, false, true);
         const projects = [...(this.p.notes ?? [])];
         const target = projectTarget(note?.project);
-        if (target && !projects.some(item => item.type === "project-index" && item.file === target)) {
+        if (target && !projects.some(item => item.type === "project-index" && projectLabel(item.file) === projectLabel(target))) {
           const candidates = await pathsIn(this.p.dirs, "^type:.*project-index", this.alive);
           ensureActive(this.alive);
           for (const path of candidates) {
-            if (path.split("/").pop().replace(/\.md$/i, "") !== target) continue;
+            if (projectLabel(path.split("/").pop().replace(/\.md$/i, "")) !== projectLabel(target)) continue;
             try {
               const text = await readTextFile(path);
               ensureActive(this.alive);
@@ -480,12 +545,13 @@ export class WorkstreamDialog {
           }
         }
         const suggestion = suggestedSpaceName(this.space.name, note, projects);
+        if (this.p.note) await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
         if (suggestion) {
-          this.pendingLink = { path: choice.path, suggestion };
+          this.pendingLink = { path: choice.path, suggestion, linked: Boolean(this.p.note) };
           this.confirm("link-confirm");
           return false;
         }
-        await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
+        if (!this.p.note) await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
       });
     }
     const name = this.input.value().trim();
@@ -566,6 +632,9 @@ export class WorkstreamDialog {
       .when(this.view === "move-confirm", el => el.child(div().text_size(15).font_semibold().child(`Also rename to “${this.pendingMove}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep-move", "Keep name", (_e, cx) => this.moveChoice(false, cx)))
           .child(button("workstreams-rename-move", "Rename", (_e, cx) => this.moveChoice(true, cx)))))
+      .when(this.view === "unlink-confirm", el => el.child(div().text_size(15).font_semibold().child(`Unlink from “${this.p.note.file}”?`))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-unlink", "Cancel", () => this.close()))
+          .child(button("workstreams-confirm-unlink", this.busy ? "Working…" : "Unlink", (_e, cx) => this.submit(cx)))))
       .when(this.view === "prompt", el => el.child(h_flex().pt(20).gap(8).justify_end()
         .child(button("workstreams-cancel", "Cancel", () => this.close()))
         .child(button("workstreams-save", this.busy ? "Working…" : "Continue", (_e, cx) => this.submit(cx)))));

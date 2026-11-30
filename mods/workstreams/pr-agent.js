@@ -1,3 +1,6 @@
+import { projectLabel } from "./registry.js";
+
+const sameProject = (a, b) => typeof a === "string" && typeof b === "string" && projectLabel(a) === projectLabel(b);
 const sameRepo = (a, b) => typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
 const machineOf = value => value || null;
 
@@ -7,7 +10,7 @@ export function overridesFor(overrides, space, project) {
   return Object.entries(overrides).flatMap(([key, placement]) => {
     const match = key.match(/^([^/#]+\/[^/#]+)#(\d+)$/);
     if (!match || !placement || typeof placement !== "object") return [];
-    if (space ? placement.space !== space : typeof project !== "string" || placement.project !== project) return [];
+    if (space ? placement.space !== space : !sameProject(placement.project, project)) return [];
     return [{ key, repo: match[1], number: Number(match[2]) }];
   });
 }
@@ -17,7 +20,7 @@ export function placedPulls(pulls, available, repo, space, project, overrides) {
   const result = new Map();
   for (const pr of pulls) {
     const placement = overrides[pullKey(repo, pr.number)];
-    if (!placement || (space ? placement.space === space : placement.project === project)) result.set(pr.number, pr);
+    if (!placement || (space ? placement.space === space : sameProject(placement.project, project))) result.set(pr.number, pr);
   }
   for (const target of overridesFor(overrides, space, project)) {
     if (!sameRepo(repo, target.repo)) continue;
@@ -69,6 +72,16 @@ export function worktreeFor(output, branch) {
   }
   return null;
 }
+export function mainWorktree(output) {
+  for (const record of output.split("\0\0")) {
+    const fields = record.split("\0");
+    if (fields.some(field => field === "bare" || field.startsWith("prunable"))) continue;
+    const path = fields.find(field => field.startsWith("worktree "));
+    if (path) return path.slice(9);
+  }
+  return null;
+}
+
 
 export function newWorkstreamName(branch) {
   return (branch ?? "").replace(/^saje\//i, "").replace(/-pr\d+$/i, "");

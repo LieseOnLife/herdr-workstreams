@@ -1,10 +1,10 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { groupSpaces, parseNote, registryEventMatches } from "./registry.js";
+import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { projectOverrides, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -403,14 +403,14 @@ export default class Workstreams extends View {
   }
   openDialog(menu, details = {}) {
     const popup = ["project", "space", "tasks", "pull"].includes(menu);
-    const menuRows = menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 5 : 4;
+    const menuRows = menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
-    for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => project.name === note.file))
+    for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
       projects.push({ name: note.file, note });
     for (const placement of Object.values(shared("workstreams.prs") ?? {})) {
-      if (typeof placement?.project === "string" && !projects.some(project => project.name === placement.project))
-        projects.push({ name: placement.project, note: this.notes.find(note => note.type === "project-index" && note.file === placement.project) ?? null });
+      if (typeof placement?.project === "string" && !projects.some(project => projectLabel(project.name) === projectLabel(placement.project)))
+        projects.push({ name: placement.project, note: this.notes.find(note => note.type === "project-index" && projectLabel(note.file) === projectLabel(placement.project)) ?? null });
     }
     projects.sort((a, b) => a.name.localeCompare(b.name));
     const workstreams = groups.flatMap(group => group.items.map(item => ({ space: item.space, group: group.name })));
@@ -437,8 +437,8 @@ export default class Workstreams extends View {
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog(group.tasks ? "tasks" : "project", { project: { name: group.name, note: group.projectNote } }); })
       .on_click(() => {
         const current = shared("workstreams.collapsed");
-        const keys = new Set(Array.isArray(current) ? current : []);
-        const key = group.tasks ? "\u0000tasks" : group.name;
+        const keys = new Set((Array.isArray(current) ? current : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
+        const key = group.tasks ? "\u0000tasks" : projectLabel(group.name);
         keys.has(key) ? keys.delete(key) : keys.add(key);
         setShared("workstreams.collapsed", [...keys]);
       })
@@ -562,7 +562,7 @@ export default class Workstreams extends View {
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
-    const folded = new Set(Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []);
+    const folded = new Set((Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
     const overrides = projectOverrides();
     const layouts = machines();
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
@@ -571,6 +571,7 @@ export default class Workstreams extends View {
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
     const groups = groupSpaces(ss, this.notes, overrides);
+    if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
     const pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
     if (!checking()) {
@@ -582,8 +583,9 @@ export default class Workstreams extends View {
       if (Object.keys(entries).length !== Object.keys(pullOverrides).length) setShared("workstreams.prs", entries);
     }
     for (const placement of Object.values(pullOverrides)) {
-      if (typeof placement?.project !== "string" || groups.some(group => !group.tasks && group.name === placement.project)) continue;
-      groups.push({ name: placement.project, tasks: false, projectNote: this.notes.find(note => note.type === "project-index" && note.file === placement.project) ?? null, items: [] });
+      if (typeof placement?.project !== "string" || groups.some(group => !group.tasks && projectLabel(group.name) === projectLabel(placement.project))) continue;
+      const note = this.notes.find(note => note.type === "project-index" && projectLabel(note.file) === projectLabel(placement.project)) ?? null;
+      groups.push({ name: note?.file ?? placement.project, tasks: false, projectNote: note, items: [] });
     }
     groups.sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
@@ -607,8 +609,8 @@ export default class Workstreams extends View {
       locationsBySpace.get(space.id).push(location);
     }
     for (const group of groups) {
-      const solo = !group.tasks && group.items.length === 1 && group.items[0].space.name === group.name;
-      const isFolded = !solo && folded.has(group.tasks ? "\u0000tasks" : group.name);
+      const solo = !group.tasks && group.items.length === 1 && projectLabel(group.items[0].space.name) === projectLabel(group.name);
+      const isFolded = !solo && folded.has(group.tasks ? "\u0000tasks" : projectLabel(group.name));
       if (!rail && !solo) rows.push(this.projectRow(group, isFolded, t));
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       if (project && (!solo || rail)) rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !solo && !isFolded, allLocations, orchestrators, all, project, pullOverrides));
@@ -639,7 +641,7 @@ export default class Workstreams extends View {
           }
           continue;
         }
-        rows.push(this.spaceRow(item, members, t));
+        rows.push(this.spaceRow(solo ? { ...item, label: group.name } : item, members, t));
         if (project && solo) rows.push(...this.pullRows(null, [], t, visible, needsYou, true, allLocations, orchestrators, all, project, pullOverrides));
         for (const agent of members) {
           displayed.push(agent.address);

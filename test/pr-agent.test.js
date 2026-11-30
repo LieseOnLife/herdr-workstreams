@@ -28,6 +28,12 @@ test("a project override appears on its header instead of any workstream", () =>
   assert.deepEqual(numbers(placedPulls(prs, prs, "different/repo", "source", null, overrides)), [1, 2, 3]);
 });
 
+test("project PR placements match whether the header has an emoji or not", () => {
+  const pinned = { "org/repo#2": { project: "Other" } };
+  assert.deepEqual(numbers(placedPulls([], prs, repo, null, "🧪 Other", pinned)), [2]);
+  assert.deepEqual(numbers(placedPulls([], prs, repo, null, "Other", { "org/repo#2": { project: "🧪 Other" } })), [2]);
+});
+
 test("a placed PR outside cached results remains clickable and can load", () => {
   const overrides = { "org/repo#44": { space: "target" } };
   const [pending] = placedPulls([], [], repo, "target", null, overrides);
