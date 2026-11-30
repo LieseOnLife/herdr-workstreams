@@ -14,19 +14,27 @@ const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
 // Keep the token in this shell's environment, not in process arguments or a file.
 // Both queries and their one 5xx retry reuse it.
 const FETCH_PULLS = String.raw`
+set +x
+unset GH_DEBUG GITHUB_TOKEN
+export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
 user=$1 repo=$2 open_fields=$3 merged_fields=$4
+tempdir=$TMPDIR
+[ -n "$tempdir" ] || tempdir=/tmp
+errfile=$(mktemp "$tempdir/workstreams-gh.XXXXXX") || exit $?
+trap 'rm -f "$errfile"' EXIT
 if [ -n "$user" ]; then
-  GH_TOKEN="$(gh auth token --user "$user")" || exit $?
+  unset GH_TOKEN
+  GH_TOKEN="$(gh auth token --user "$user" 2>"$errfile")" || { code=$?; cat "$errfile" >&2; exit "$code"; }
   export GH_TOKEN
 fi
 query() {
-  result=$(gh pr list -R "$repo" --author @me --state "$1" --limit "$2" --json "$3" 2>&1)
+  result=$(gh pr list -R "$repo" --author @me --state "$1" --limit "$2" --json "$3" 2>"$errfile")
   code=$?
-  if [ "$code" -ne 0 ] && printf '%s' "$result" | grep -Eq '(HTTP |status code )5[0-9][0-9]'; then
-    result=$(gh pr list -R "$repo" --author @me --state "$1" --limit "$2" --json "$3" 2>&1)
+  if [ "$code" -ne 0 ] && grep -Eq '(HTTP |status code )5[0-9][0-9]' "$errfile"; then
+    result=$(gh pr list -R "$repo" --author @me --state "$1" --limit "$2" --json "$3" 2>"$errfile")
     code=$?
   fi
-  if [ "$code" -ne 0 ]; then printf '%s\n' "$result" >&2; return "$code"; fi
+  if [ "$code" -ne 0 ]; then cat "$errfile" >&2; return "$code"; fi
   printf '%s' "$result"
 }
 failed=0
@@ -67,6 +75,8 @@ export default class Workstreams extends View {
   init(_props, cx) {
     this.notes = [];
     this.places = {};
+    this.paneBranches = new Map();
+    this.placeVersions = new Map();
     this.repos = {};
     this.sshHosts = new Map();
     this.glances = {};
@@ -78,7 +88,7 @@ export default class Workstreams extends View {
     this.registryBusy = false;
     this.width = null;
     this.badge = null;
-    this.wasVisible = false;
+    this.wasVisible = Boolean(window()?.visible);
     this.ghAccounts = new Map(Object.entries(DEFAULT_GH_ACCOUNTS).map(([owner, user]) => [owner.toLowerCase(), user]));
     const accounts = props()?.gh_accounts;
     if (accounts && typeof accounts === "object" && !Array.isArray(accounts)) {
@@ -92,14 +102,14 @@ export default class Workstreams extends View {
     this.scanRegistry(cx);
     for (const dir of this.dirs) this.watch(dir, cx);
     cx.timer.every(500, cx => {
-      if (!window()?.visible) this.wasVisible = false;
-      else if (!this.wasVisible) cx.notify();
+      const visible = Boolean(window()?.visible);
+      if (visible && !this.wasVisible) cx.notify();
+      this.wasVisible = visible;
       this.pump(cx);
-      if (this.registryDue && Date.now() >= this.registryDue) this.scanRegistry(cx);
+      if (visible && this.registryDue && Date.now() >= this.registryDue) this.scanRegistry(cx);
     });
     cx.timer.every(REGISTRY_INTERVAL, cx => {
-      this.scanRegistry(cx);
-      if (window()?.visible) cx.notify();
+      if (window()?.visible) this.scanRegistry(cx);
     });
     cx.timer.every(GLANCE_INTERVAL, cx => { if (window()?.visible) cx.notify(); });
   }
@@ -137,7 +147,7 @@ export default class Workstreams extends View {
       try {
         let result, nul = true;
         try { result = await exec("rg", ["-l", "-0", "-g", "*.md", "^herdr:", "--", ...this.dirs], { timeout: 30000 }); }
-        catch { nul = false; result = await exec("grep", ["-rl", "^herdr:", ...this.dirs], { timeout: 30000 }); }
+        catch { nul = false; result = await exec("grep", ["-rl", "-e", "^herdr:", "--", ...this.dirs], { timeout: 30000 }); }
         // A missing directory can make rg exit 2 even when other directories have matches.
         const paths = result.stdout.split(nul ? "\0" : "\n").filter(path => /\.md$/i.test(path)).sort();
         const notes = [], unique = [...new Set(paths)];
@@ -152,12 +162,15 @@ export default class Workstreams extends View {
           }
         }));
         notes.sort((a, b) => a.path.localeCompare(b.path));
-        this.notes = notes.map(entry => entry.note);
+        const nextNotes = notes.map(entry => entry.note);
+        if (JSON.stringify(nextNotes) !== JSON.stringify(this.notes)) {
+          this.notes = nextNotes;
+          cx.notify();
+        }
       } catch {
         // Keep the last good registry if the scanner cannot start or times out.
       }
       this.registryBusy = false;
-      cx.notify();
     });
   }
 
@@ -173,10 +186,11 @@ export default class Workstreams extends View {
       const job = this.jobs.shift();
       this.workers++;
       cx.spawn(async cx => {
-        try { await job.work(); } catch { /* Individual jobs keep their own error state. */ }
+        let changed = false;
+        try { changed = await job.work(); } catch { /* Individual jobs keep their own error state. */ }
         this.pending.delete(job.id);
         this.workers--;
-        cx.notify();
+        if (changed) cx.notify();
         this.pump(cx);
       });
     }
@@ -197,6 +211,7 @@ export default class Workstreams extends View {
   requestPlace(machine, cwd) {
     const key = keyFor(machine, cwd), now = Date.now();
     if (now - (this.places[key]?.at ?? 0) < GIT_INTERVAL) return;
+    const version = this.placeVersions.get(key) ?? 0;
     this.enqueue(`git:${key}`, async () => {
       const info = { at: Date.now(), repo: null, branch: null };
       try {
@@ -219,7 +234,10 @@ export default class Workstreams extends View {
           }
         }
       } catch { /* An offline machine or a non-repo has no stack to display. */ }
+      if ((this.placeVersions.get(key) ?? 0) !== version) return true;
+      const previous = this.places[key];
       this.places[key] = info;
+      return previous?.repo !== info.repo || previous?.branch !== info.branch;
     });
   }
 
@@ -227,23 +245,25 @@ export default class Workstreams extends View {
     const key = repoKey(repo), now = Date.now();
     if (now - (this.repos[key]?.at ?? 0) < PR_INTERVAL) return;
     this.enqueue(`gh:${key}`, async () => {
-      const record = { at: Date.now(), pulls: [], error: null };
+      const previous = this.repos[key];
+      const record = { at: Date.now(), pulls: previous?.pulls ?? [], error: null };
       try {
         const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
         const result = await exec("sh", ["-c", FETCH_PULLS, "workstreams-gh", account, repo, OPEN_FIELDS, MERGED_FIELDS], { timeout: 60000 });
-        if (result.stdout.trim()) {
+        if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
+        else {
           const lists = JSON.parse(result.stdout);
           record.pulls = [...lists[0], ...lists[1]];
         }
-        if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
       } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
       this.repos[key] = record;
+      return previous?.error !== record.error || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls);
     });
   }
 
   requestGlance(agent) {
     let state = this.glances[agent.address];
-    if (!state || state.status !== agent.status) state = this.glances[agent.address] = { status: agent.status, at: 0, line: "" };
+    if (!state || state.status !== agent.status) state = this.glances[agent.address] = { status: agent.status, at: 0, line: state?.line ?? "" };
     if (Date.now() - state.at < GLANCE_INTERVAL) return;
     this.enqueue(`read:${agent.address}`, async () => {
       let line = "";
@@ -251,10 +271,11 @@ export default class Workstreams extends View {
         const result = await hc(["read", "--lines", "0", agent.address]);
         if (result.code === 0) line = glance(result.stdout);
       } catch { /* An unavailable terminal just has no glance. */ }
-      if (this.glances[agent.address] === state) {
-        state.at = Date.now();
-        state.line = line;
-      }
+      if (this.glances[agent.address] !== state) return true;
+      const changed = state.line !== line;
+      state.at = Date.now();
+      state.line = line;
+      return changed;
     });
   }
 
@@ -263,7 +284,7 @@ export default class Workstreams extends View {
   }
 
   projectRow(group, folded, t) {
-    return h_flex().id(`project-${group.tasks ? "tasks" : group.name}`).h(28).px(8).pt(4).flex_none().gap(5).items_center()
+    return h_flex().id(group.tasks ? "project-tasks" : `project-name-${group.name}`).h(28).px(8).pt(4).flex_none().gap(5).items_center()
       .rounded(7).text_size(11).font_medium().text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
       .on_click(() => {
@@ -322,7 +343,7 @@ export default class Workstreams extends View {
         .children(pulls.map(pr => div().id(`pull-${item.space.id}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
           .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip(`${info.repo} #${pr.number}: ${pr.title}`)
-          .on_click(() => { if (pr.url) exec("open", [pr.url]).catch(() => {}); })
+          .on_click(() => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); })
           .child(`#${pr.number} ${pullIcon(pr)}`))));
       if (data?.error && !error) error = data.error;
     }
@@ -333,6 +354,21 @@ export default class Workstreams extends View {
 
   render(cx) {
     const t = theme(), ss = spaces(), all = terminals(), ps = panes();
+    const tabMachines = new Map(ss.flatMap(space => (space.tabs ?? []).map(tab => [tab.id, space.machine])));
+    const paneBranches = new Map();
+    for (const pane of ps) {
+      if (!pane.terminal || !pane.cwd || !tabMachines.has(pane.tab)) continue;
+      const key = keyFor(tabMachines.get(pane.tab), pane.cwd);
+      const previous = this.paneBranches.get(pane.pane);
+      const cached = this.places[key];
+      if ((previous && previous.key === key && previous.branch !== pane.branch)
+          || ((!previous || previous.key !== key) && cached && typeof pane.branch === "string" && cached.branch !== pane.branch)) {
+        this.placeVersions.set(key, (this.placeVersions.get(key) ?? 0) + 1);
+        if (cached) cached.at = 0;
+      }
+      paneBranches.set(pane.pane, { key, branch: pane.branch });
+    }
+    this.paneBranches = paneBranches;
     const terminalByAddress = new Map(all.map(terminal => [terminal.address, terminal]));
     const orchestrators = agents().filter(agent => !terminalByAddress.get(agent.address)?.parent);
     const bySpace = new Map();
@@ -349,13 +385,6 @@ export default class Workstreams extends View {
     const displayed = [];
     const rows = [];
     const visible = !checking() && window()?.visible;
-    if (visible && !this.wasVisible) {
-      for (const value of Object.values(this.places)) value.at = 0;
-      for (const value of Object.values(this.repos)) value.at = 0;
-      for (const value of Object.values(this.glances)) value.at = 0;
-      this.registryDue = Date.now() + 500;
-    }
-    this.wasVisible = Boolean(visible);
     for (const group of groups) {
       const isFolded = folded.has(group.tasks ? "\u0000tasks" : group.name);
       if (!rail) rows.push(this.projectRow(group, isFolded, t));
@@ -404,7 +433,7 @@ export default class Workstreams extends View {
     const button = (id, text, tip, action) => div().id(id).h(26).px(5).flex_none().flex().items_center().justify_center().rounded(6)
       .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(action).child(text);
     return v_flex().id("root").size_full().min_h(0).bg(t.chrome).text_size(13)
-      .on_size_change((size, cx) => { if (this.width !== size.width) { this.width = size.width; cx.notify(); } })
+      .on_size_change((size, cx) => { this.width = size.width; if (rail !== (size.width < 160)) cx.notify(); })
       .child(h_flex().h(31).pl(rail ? 0 : 16).pr(rail ? 0 : 10).flex_none().items_center().gap(2)
         .when(!rail, el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Workstreams")))
         .when(rail, el => el.justify_center())

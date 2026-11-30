@@ -11,26 +11,30 @@ function scalar(value) {
     const match = value.match(/^'(?:''|[^'])*'/);
     if (match) return match[0].slice(1, -1).replace(/''/g, "'");
   }
-  return value.replace(/\s+#.*$/, "").trim();
+  return value.replace(/(?:^|\s+)#.*$/, "").trim();
 }
 
 function values(value) {
   value = value.trim();
-  if (!value.startsWith("[")) return value ? [scalar(value)] : [];
+  if (!value.startsWith("[")) {
+    const item = scalar(value);
+    return item ? [item] : [];
+  }
   const out = [];
-  let start = 1, quote = null;
+  let start = 1, quote = null, started = false;
   for (let i = 1; i < value.length; i++) {
     const ch = value[i];
     if (quote === '"' && ch === "\\") { i++; continue; }
     if (quote === "'" && ch === "'" && value[i + 1] === "'") { i++; continue; }
     if (quote && ch === quote) quote = null;
-    else if (!quote && (ch === '"' || ch === "'")) quote = ch;
+    else if (!quote && (ch === '"' || ch === "'") && !started) { quote = ch; started = true; }
     else if (!quote && (ch === "," || ch === "]")) {
       const item = scalar(value.slice(start, i));
       if (item) out.push(item);
       if (ch === "]") break;
       start = i + 1;
-    }
+      started = false;
+    } else if (!quote && !/\s/.test(ch)) started = true;
   }
   return out;
 }
@@ -55,7 +59,7 @@ export function parseNote(path, text) {
     }
     if (!inHerdr) continue;
     const item = line.match(/^\s*-\s+(.+)$/);
-    if (item && list && padding >= indent) { note[list].push(scalar(item[1])); continue; }
+    if (item && list && padding >= indent) { const value = scalar(item[1]); if (value) note[list].push(value); continue; }
     const field = line.match(/^\s+([\w-]+):(?:\s*(.*))?$/);
     if (!field) continue;
     list = null;

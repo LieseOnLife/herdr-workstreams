@@ -1,6 +1,12 @@
+const HOST = /^[a-z0-9][a-z0-9._-]*$/i;
+const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const REPO = /^[A-Za-z0-9._-]+$/;
+const validRepo = (owner, repo) => OWNER.test(owner) && REPO.test(repo) && repo !== "." && repo !== "..";
+
 function remoteParts(remote) {
   const match = remote.trim().match(/^(?:(https?|ssh):\/\/)?(?:[^@/]+@)?([^:/]+)(?::\d+)?[:/]([^/]+)\/([^/\s]+?)(?:\.git)?\/?$/i);
-  return match ? { protocol: match[1]?.toLowerCase(), host: match[2].toLowerCase(), repo: `${match[3]}/${match[4]}` } : null;
+  return match && HOST.test(match[2]) && validRepo(match[3], match[4])
+    ? { protocol: match[1]?.toLowerCase(), host: match[2].toLowerCase(), repo: `${match[3]}/${match[4]}` } : null;
 }
 
 export function githubRepo(remote, resolvedHost) {
@@ -16,7 +22,7 @@ export function sshHost(remote) {
 export function linkedPulls(note) {
   return (note?.links ?? []).flatMap(url => {
     const match = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i);
-    return match ? [{ repo: `${match[1]}/${match[2]}`, number: Number(match[3]), url }] : [];
+    return match && validRepo(match[1], match[2]) ? [{ repo: `${match[1]}/${match[2]}`, number: Number(match[3]), url }] : [];
   });
 }
 
