@@ -1,0 +1,80 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "../mods/workstreams/glance.js";
+
+const modules = {
+  "gpui-kit": 'export class View {}\nexport const div = () => {}, svg = () => {}',
+  "gpui-base": 'export const v_flex = () => {}, h_flex = () => {}, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = {}',
+  herdr: `
+    const state = () => globalThis.__glanceTest;
+    export const terminals = () => state().terminals;
+    export const hc = async (...args) => { state().reads.push(args); return state().result; };
+    export const exec = async (...args) => { state().execs.push(args); return state().result; };
+    export const agents = () => {}, checking = () => {}, focused = () => {}, home = () => {}, layout = () => {}, machines = () => {}, nextCommand = () => {}, panes = () => {}, props = () => {}, readTextFile = () => {}, run = () => {}, setAgentOrder = () => {}, setBadge = () => {}, setShared = () => {}, shared = () => {}, spaces = () => {}, theme = () => {}, watchFolder = () => {}, window = () => {}, closeOverlay = () => {}, notify = () => {}, openOverlay = () => {}, writeTextFile = () => {};
+  `,
+};
+registerHooks({ resolve(specifier, context, next) {
+  if (modules[specifier]) return { url: `data:text/javascript,${encodeURIComponent(modules[specifier])}`, shortCircuit: true };
+  return next(specifier, context);
+} });
+const { default: Workstreams } = await import("../mods/workstreams/main.js");
+
+function fixture(terminal) {
+  const state = { terminals: [terminal], reads: [], execs: [], result: { code: 0, stdout: "※ recap: Progress made\n──────────\n> input\n──────────\n", stderr: "" } };
+  globalThis.__glanceTest = state;
+  const sidebar = Object.create(Workstreams.prototype);
+  sidebar.glances = {};
+  sidebar.jobs = [];
+  sidebar.enqueue = (key, job) => sidebar.jobs.push({ key, job });
+  return { state, sidebar };
+}
+
+test("published labels are preferred, including an intentionally empty glance", () => {
+  assert.equal(publishedGlance({ labels: { "workstreams.glance": " ❓ Continue? " } }), "❓ Continue?");
+  assert.equal(publishedGlance({ labels: { "workstreams.glance": "" } }), "");
+  assert.equal(publishedGlance({ labels: {} }), null);
+  assert.equal(publishedGlance({ labels: { "workstreams.glance": "x".repeat(150) } }).length, 140);
+  const terminal = { address: "t1", labels: { "workstreams.glance": "Ready" } };
+  const { state, sidebar } = fixture(terminal);
+  sidebar.glances.t1 = { line: "stale" };
+  sidebar.requestGlance({ address: "t1", status: "working" }, terminal, null);
+  assert.deepEqual(sidebar.jobs, []);
+  assert.equal(sidebar.glances.t1, undefined);
+  assert.deepEqual(state.reads, []);
+  assert.deepEqual(state.execs, []);
+});
+
+test("a published label cancels a queued fallback before it reads the terminal", async () => {
+  const terminal = { address: "t1", labels: {} };
+  const { state, sidebar } = fixture(terminal);
+  sidebar.requestGlance({ address: "t1", status: "blocked" }, terminal, null);
+  assert.equal(sidebar.jobs.length, 1);
+  terminal.labels["workstreams.glance"] = "❓ Continue?";
+  await sidebar.jobs[0].job();
+  assert.deepEqual(state.reads, []);
+  assert.deepEqual(state.execs, []);
+});
+
+test("without a label the conservative screen recap is read", async () => {
+  const terminal = { address: "t1", labels: {} };
+  const { state, sidebar } = fixture(terminal);
+  sidebar.requestGlance({ address: "t1", status: "working" }, terminal, null);
+  await sidebar.jobs[0].job();
+  assert.deepEqual(state.reads, [[['read', '--lines', '0', 't1']]]);
+  assert.equal(sidebar.glances.t1.line, "Progress made");
+  assert.equal(screenGlance("※ recap: old\nnew output\n──────────\ninput\n──────────"), "");
+});
+
+test("a published session path selects its session file for fallback", async () => {
+  const terminal = { address: "t1", labels: { "omp.session": "/tmp/session.jsonl" } };
+  const { state, sidebar } = fixture(terminal);
+  state.result.stdout = JSON.stringify({ type: "message", message: { role: "assistant", content: "Latest reply" } });
+  sidebar.requestGlance({ address: "t1", status: "done" }, terminal, null);
+  await sidebar.jobs[0].job();
+  assert.equal(state.execs[0][0], "tail");
+  assert.deepEqual(state.execs[0][1], ["-n", "200", "/tmp/session.jsonl"]);
+  assert.equal(sidebar.glances.t1.line, "Latest reply");
+  assert.equal(sessionPath({ labels: { "omp.session": "relative.jsonl" } }), null);
+  assert.equal(sessionGlance(`${state.result.stdout}\n${JSON.stringify({ type: "message", message: { role: "user", content: "next" } })}`), "");
+});

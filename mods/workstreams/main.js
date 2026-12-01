@@ -1,9 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { groupSpaces, parseNote, registryEventMatches } from "./registry.js";
+import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
+import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
-import { projectOverrides, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
+import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -55,6 +57,17 @@ threads=$(gh api graphql -f 'query=query($q:String!){search(query:$q,type:ISSUE,
 printf '[%s,%s,%s]\n' "$open" "$merged" "$threads"
 exit "$failed"
 `;
+const FETCH_PULL = String.raw`
+set +x
+unset GH_DEBUG GITHUB_TOKEN
+export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
+if [ -n "$1" ]; then
+  unset GH_TOKEN
+  GH_TOKEN="$(gh auth token --user "$1")" || exit $?
+  export GH_TOKEN
+fi
+gh pr view "$3" -R "$2" --json "$4"
+`;
 const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_ddog", LieseOnLife: "LieseOnLife" };
 const keyFor = (machine, cwd) => JSON.stringify([machine ?? null, cwd]);
 const repoKey = repo => repo.toLowerCase();
@@ -68,50 +81,6 @@ function find(node, id) {
   return null;
 }
 
-// The plain screen loses the user-prompt styling. Accept a recap only when it is
-// the final nonblank conversation line before OMP's input box; anything later
-// could be a new prompt or tool output, so it makes the old recap ambiguous.
-function screenGlance(screen) {
-  const lines = screen.split(/\r?\n/);
-  let borders = 0;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!/^\s*─{8,}/.test(lines[i])) continue;
-    if (++borders !== 2) continue;
-    for (let j = i - 1; j >= 0; j--) {
-      if (!lines[j].trim()) continue;
-      const match = lines[j].match(/^\s*※\s*recap:\s*(.+)$/i);
-      return match ? match[1].trim().slice(0, 140) : "";
-    }
-  }
-  return "";
-}
-
-function sessionGlance(jsonl) {
-  const lines = jsonl.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    let entry;
-    try { entry = JSON.parse(lines[i]); } catch { continue; }
-    if (entry.type !== "message") continue;
-    const message = entry.message;
-    if (message?.role === "user") return "";
-    if (message?.role !== "assistant") continue;
-    const content = message.content;
-    if (typeof content === "string") return content.split(/\r?\n/, 1)[0].trim().slice(0, 140);
-    if (!Array.isArray(content)) continue;
-    for (let j = content.length - 1; j >= 0; j--) {
-      if (content[j]?.type === "text" && typeof content[j].text === "string")
-        return content[j].text.split(/\r?\n/, 1)[0].trim().slice(0, 140);
-    }
-  }
-  return "";
-}
-
-function sessionPath(terminal) {
-  const report = terminal?.report;
-  return [report?.agent_session_path, report?.agent_session?.path, terminal?.agent_session_path,
-    terminal?.agent_session?.path, report?.agent_session, terminal?.agent_session]
-    .find(path => typeof path === "string" && path.startsWith("/") && path.endsWith(".jsonl")) ?? null;
-}
 
 function statusOf(list) {
   return list.reduce((best, a) => (RANK[a.status] ?? 0) > (RANK[best] ?? 0) ? a.status : best, null);
@@ -125,6 +94,7 @@ export default class Workstreams extends View {
     this.paneBranches = new Map();
     this.placeVersions = new Map();
     this.repos = {};
+    this.movedPulls = {};
     this.ghLogins = new Map();
     this.sshHosts = new Map();
     this.glances = {};
@@ -267,12 +237,13 @@ export default class Workstreams extends View {
     if (now - (this.places[key]?.at ?? 0) < GIT_INTERVAL) return;
     const version = this.placeVersions.get(key) ?? 0;
     this.enqueue(`git:${key}`, async () => {
-      const info = { at: Date.now(), repo: null, branch: null };
+      const info = { at: Date.now(), repo: null, branch: null, root: null };
       try {
         const options = { cwd, on: machine, timeout: 15000 };
         const top = await exec("git", ["rev-parse", "--show-toplevel"], options);
         if (top.code === 0) {
           const root = top.stdout.replace(/\r?\n$/, "");
+          info.root = root;
           const [branch, remote] = await Promise.all([
             exec("git", ["branch", "--show-current"], { ...options, cwd: root }),
             exec("git", ["remote", "get-url", "origin"], { ...options, cwd: root }),
@@ -291,7 +262,7 @@ export default class Workstreams extends View {
       if ((this.placeVersions.get(key) ?? 0) !== version) return true;
       const previous = this.places[key];
       this.places[key] = info;
-      return previous?.repo !== info.repo || previous?.branch !== info.branch;
+      return previous?.repo !== info.repo || previous?.branch !== info.branch || previous?.root !== info.root;
     });
   }
 
@@ -346,13 +317,36 @@ export default class Workstreams extends View {
     });
   }
 
+  requestMovedPull(repo, number) {
+    const key = pullKey(repo, number), now = Date.now();
+    if (now - (this.movedPulls[key]?.at ?? 0) < PR_INTERVAL) return;
+    this.enqueue(`moved:${key}`, async () => {
+      const previous = this.movedPulls[key];
+      const record = { at: Date.now(), pr: previous?.pr ?? null, error: null };
+      try {
+        const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
+        const result = await exec("sh", ["-c", FETCH_PULL, "workstreams-pr", account, repo, String(number), OPEN_FIELDS], { timeout: 30000 });
+        if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
+        else record.pr = JSON.parse(result.stdout);
+      } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
+      this.movedPulls[key] = record;
+      return JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.error !== record.error;
+    });
+  }
+
   requestGlance(agent, terminal, machine) {
+    if (publishedGlance(terminal) !== null) {
+      delete this.glances[agent.address];
+      return;
+    }
     const path = sessionPath(terminal);
     let state = this.glances[agent.address];
     if (!state || state.status !== agent.status || state.path !== path)
       state = this.glances[agent.address] = { status: agent.status, path, at: 0, line: "" };
     if (Date.now() - state.at < GLANCE_INTERVAL) return;
     this.enqueue(`read:${agent.address}`, async () => {
+      const current = terminals().find(item => item.address === agent.address);
+      if (publishedGlance(current) !== null) return false;
       let line = "";
       try {
         const result = path ? await exec("tail", ["-n", "200", path], { on: machine, timeout: 10000 })
@@ -371,16 +365,21 @@ export default class Workstreams extends View {
     return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${state}` : "");
   }
   openDialog(menu, details = {}) {
-    const popup = ["project", "space", "tasks"].includes(menu);
-    const menuRows = menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 5 : 4;
+    const popup = ["project", "space", "tasks", "pull"].includes(menu);
+    const menuRows = menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
-    for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => project.name === note.file))
+    for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
       projects.push({ name: note.file, note });
+    for (const placement of Object.values(shared("workstreams.prs") ?? {})) {
+      if (typeof placement?.project === "string" && !projects.some(project => projectLabel(project.name) === projectLabel(placement.project)))
+        projects.push({ name: placement.project, note: this.notes.find(note => note.type === "project-index" && projectLabel(note.file) === projectLabel(placement.project)) ?? null });
+    }
     projects.sort((a, b) => a.name.localeCompare(b.name));
+    const workstreams = groups.flatMap(group => group.items.map(item => ({ space: item.space, group: group.name })));
     const currentProject = groups.find(group => group.items.some(item => item.space.id === details.space?.id));
-    showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 240, height: menuRows * 31 + 10 } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
-      props: { dialog: true, menu, notes: this.notes, projects, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
+    showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 280, height: Math.min(400, menuRows * 31 + 10) } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
+      props: { dialog: true, menu, notes: this.notes, projects, workstreams, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
   }
 
   command(command) {
@@ -401,8 +400,8 @@ export default class Workstreams extends View {
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog(group.tasks ? "tasks" : "project", { project: { name: group.name, note: group.projectNote } }); })
       .on_click(() => {
         const current = shared("workstreams.collapsed");
-        const keys = new Set(Array.isArray(current) ? current : []);
-        const key = group.tasks ? "\u0000tasks" : group.name;
+        const keys = new Set((Array.isArray(current) ? current : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
+        const key = group.tasks ? "\u0000tasks" : projectLabel(group.name);
         keys.has(key) ? keys.delete(key) : keys.add(key);
         setShared("workstreams.collapsed", [...keys]);
       })
@@ -422,7 +421,7 @@ export default class Workstreams extends View {
 
   agentRow(agent, terminal, t) {
     const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
-    const line = this.glances[agent.address]?.line;
+    const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
     return v_flex().id(`agent-${agent.address}`).pl(28).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
       .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
       .on_click(() => run("agent.focus", { terminal: agent.address }))
@@ -432,8 +431,8 @@ export default class Workstreams extends View {
       .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line)));
   }
 
-  pullRows(item, locations, t, visible, needsYou, draw) {
-    const linked = linkedPulls(item.note);
+  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides) {
+    const linked = linkedPulls(item?.note);
     const repos = new Map();
     for (const location of locations) {
       if (!location.repo) continue;
@@ -446,25 +445,47 @@ export default class Workstreams extends View {
       if (!repos.has(key)) repos.set(key, { repo: link.repo, branches: new Set(), links: [] });
       repos.get(key).links.push(link);
     }
+    const targetSpace = item?.space?.id ?? null;
+    const targets = overridesFor(overrides, targetSpace, project?.name);
+    for (const target of targets) {
+      const key = repoKey(target.repo);
+      if (!repos.has(key)) repos.set(key, { repo: target.repo, branches: new Set(), links: [] });
+    }
     const rows = [];
     let error = null;
     for (const [key, info] of repos) {
       if (!checking() && (visible || !this.repos[key])) this.requestRepo(info.repo);
       const data = this.repos[key];
-      const pulls = stackFor(data?.pulls ?? [], info.branches, info.links);
+      const available = [...(data?.pulls ?? [])];
+      for (const target of targets.filter(target => repoKey(target.repo) === key)) {
+        if (!available.some(pr => pr.number === target.number)) {
+          if (!checking() && (visible || !this.movedPulls[target.key])) this.requestMovedPull(info.repo, target.number);
+          const moved = this.movedPulls[target.key];
+          if (moved?.pr) available.push(moved.pr);
+          if (moved?.error && !error) error = moved.error;
+        }
+      }
+      const pulls = placedPulls(item ? stackFor(data?.pulls ?? [], info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
       for (const pr of pulls) {
         const count = data?.threads?.[pr.number] ?? 0;
         if (pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
           needsYou.add(`${key}#${pr.number}`);
       }
-      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${item.space.id}-${key}`).pl(28).pr(8).pb(4).gap(4).flex_wrap().flex_none()
+      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${targetSpace ?? `project-${project.name}`}-${key}`).pl(28).pr(8).pb(4).gap(4).flex_wrap().flex_none()
         .children(pulls.map(pr => {
           const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
           const threads = count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : "";
-          return div().id(`pull-${item.space.id}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
+          return div().id(`pull-${targetSpace ?? `project-${project.name}`}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
             .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip(`${info.repo} #${pr.number}: ${pr.title}${threads}`)
             .on_click(() => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); })
+            .on_mouse_down("right", (_e, cx) => {
+              cx.stop_propagation();
+              const placement = overrides[pullKey(info.repo, pr.number)];
+              const space = targetSpace ? item.space : null;
+              const matches = matchingAgents(pr, info.repo, allLocations, orchestrators, all, focused()?.space, space?.id);
+              this.openDialog("pull", { pr, repo: info.repo, space, project, placement, locations: allLocations, matches });
+            })
             .child(`#${pr.number} ${pullIcon(pr, count)}`);
         })));
       if (data?.error && !error) error = data.error;
@@ -480,6 +501,7 @@ export default class Workstreams extends View {
     if (!checking() && revision !== this.registryRevision) { this.registryRevision = revision; this.scanRegistry(cx); }
     const t = theme(), ss = spaces(), all = terminals(), ps = panes();
     const tabMachines = new Map(ss.flatMap(space => (space.tabs ?? []).map(tab => [tab.id, space.machine])));
+    const tabSpaces = new Map(ss.flatMap(space => (space.tabs ?? []).map(tab => [tab.id, space])));
     const paneBranches = new Map();
     for (const pane of ps) {
       if (!pane.terminal || !pane.cwd || !tabMachines.has(pane.tab)) continue;
@@ -503,7 +525,7 @@ export default class Workstreams extends View {
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
-    const folded = new Set(Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []);
+    const folded = new Set((Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
     const overrides = projectOverrides();
     const layouts = machines();
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
@@ -512,24 +534,52 @@ export default class Workstreams extends View {
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
     const groups = groupSpaces(ss, this.notes, overrides);
+    if (!checking()) reconcilePrPlacements(ss);
+    const savedPulls = shared("workstreams.prs");
+    const pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
+    if (!checking()) {
+      const ready = layouts.length > 0 && layouts.every(machine => machine.layout === "ready");
+      const entries = prunePullOverrides(pullOverrides, new Set(ss.map(space => space.id)), ready, key => {
+        const [repo, number] = key.split("#");
+        return this.repos[repoKey(repo)]?.pulls.find(pr => pr.number === Number(number)) ?? this.movedPulls[key]?.pr;
+      });
+      if (Object.keys(entries).length !== Object.keys(pullOverrides).length) setShared("workstreams.prs", entries);
+    }
+    for (const placement of Object.values(pullOverrides)) {
+      if (typeof placement?.project !== "string" || groups.some(group => !group.tasks && projectLabel(group.name) === projectLabel(placement.project))) continue;
+      const note = this.notes.find(note => note.type === "project-index" && projectLabel(note.file) === projectLabel(placement.project)) ?? null;
+      groups.push({ name: note?.file ?? placement.project, tasks: false, projectNote: note, items: [] });
+    }
+    groups.sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     const displayed = [];
     const rows = [];
     const visible = !checking() && window()?.visible;
+    const allLocations = [], locationsBySpace = new Map(), requested = new Set();
+    for (const pane of ps) {
+      const space = tabSpaces.get(pane.tab);
+      if (!space || !pane.terminal || !pane.cwd) continue;
+      const key = keyFor(space.machine, pane.cwd);
+      if (!requested.has(key)) {
+        requested.add(key);
+        if (!checking() && (visible || !this.places[key])) this.requestPlace(space.machine, pane.cwd);
+      }
+      const cached = this.places[key];
+      if (!cached) continue;
+      const location = { ...cached, branch: typeof pane.branch === "string" ? pane.branch : cached.branch, terminal: pane.terminal, cwd: pane.cwd, machine: space.machine, space: space.id, spaceName: space.name };
+      allLocations.push(location);
+      if (!locationsBySpace.has(space.id)) locationsBySpace.set(space.id, []);
+      locationsBySpace.get(space.id).push(location);
+    }
     for (const group of groups) {
-      const solo = !group.tasks && group.items.length === 1 && group.items[0].space.name === group.name;
-      const isFolded = !solo && folded.has(group.tasks ? "\u0000tasks" : group.name);
+      const solo = !group.tasks && group.items.length === 1 && projectLabel(group.items[0].space.name) === projectLabel(group.name);
+      const isFolded = !solo && folded.has(group.tasks ? "\u0000tasks" : projectLabel(group.name));
       if (!rail && !solo) rows.push(this.projectRow(group, isFolded, t));
+      const project = group.tasks ? null : { name: group.name, note: group.projectNote };
+      if (project && (!solo || rail)) rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !solo && !isFolded, allLocations, orchestrators, all, project, pullOverrides));
       for (const item of group.items) {
-        const tabs = new Set((item.space.tabs ?? []).map(tab => tab.id));
-        const keys = new Set(ps.filter(pane => pane.terminal && pane.cwd && tabs.has(pane.tab)).map(pane => keyFor(item.space.machine, pane.cwd)));
-        const locations = [];
-        for (const key of keys) {
-          const [machine, cwd] = JSON.parse(key);
-          if (!checking() && (visible || !this.places[key])) this.requestPlace(machine, cwd);
-          if (this.places[key]) locations.push(this.places[key]);
-        }
-        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !isFolded);
+        const locations = locationsBySpace.get(item.space.id) ?? [];
+        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !isFolded, allLocations, orchestrators, all, project, pullOverrides);
         if (isFolded && !rail) continue;
         const members = bySpace.get(item.space.id) ?? [];
         if (rail) {
@@ -554,7 +604,8 @@ export default class Workstreams extends View {
           }
           continue;
         }
-        rows.push(this.spaceRow(item, members, t));
+        rows.push(this.spaceRow(solo ? { ...item, label: group.name } : item, members, t));
+        if (project && solo) rows.push(...this.pullRows(null, [], t, visible, needsYou, true, allLocations, orchestrators, all, project, pullOverrides));
         for (const agent of members) {
           displayed.push(agent.address);
           if (visible) this.requestGlance(agent, terminalByAddress.get(agent.address), item.space.machine);
