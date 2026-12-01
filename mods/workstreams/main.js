@@ -1,12 +1,12 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
-import { moveTerminal, terminalSource } from "./movement.js";
+import { drainTerminalMoves, terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -127,20 +127,11 @@ export default class Workstreams extends View {
     if (checking()) return;
     this.scanRegistry(cx);
     for (const dir of this.dirs) this.watch(dir, cx);
+    this.startTerminalMoves(cx);
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
-        if (command === "execute-terminal-move") {
-          const saved = shared("workstreams.terminalMoves");
-          const queue = Array.isArray(saved) ? saved : [];
-          const request = queue[0];
-          setShared("workstreams.terminalMoves", queue.slice(1));
-          if (request) {
-            try { await moveTerminal(request.terminal, request.destination, request.goThere, request.confirmedClose, cx); }
-            catch (error) { notify({ title: "Terminal move failed", body: String(error?.message ?? error), level: "error" }); }
-          }
-          continue;
-        }
+        if (command === "execute-terminal-move") { this.startTerminalMoves(cx); continue; }
         if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
       }
     });
@@ -156,6 +147,19 @@ export default class Workstreams extends View {
       if (window()?.visible) this.scanRegistry(cx);
     });
     cx.timer.every(GLANCE_INTERVAL, cx => { if (window()?.visible) cx.notify(); });
+  }
+
+  startTerminalMoves(cx) {
+    const queue = shared("workstreams.terminalMoves");
+    if (this.drainingMoves || !Array.isArray(queue) || !queue.length) return;
+    this.drainingMoves = true;
+    cx.spawn(async cx => {
+      try { await drainTerminalMoves(cx); }
+      finally {
+        this.drainingMoves = false;
+        this.startTerminalMoves(cx);
+      }
+    });
   }
 
   watch(dir, cx) {

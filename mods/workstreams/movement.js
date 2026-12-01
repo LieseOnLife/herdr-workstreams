@@ -1,4 +1,4 @@
-import { focused, machines, panes, run, spaces, terminals } from "herdr";
+import { focused, machines, notify, panes, run, setShared, shared, spaces, terminals } from "herdr";
 
 // A pane-less terminal can be adopted, but only a pane can close its source space.
 export function terminalSource(address, allPanes, allSpaces) {
@@ -15,6 +15,19 @@ export function closesWorkstream(source) {
 
 export function availableWorkstreams(items, source) {
   return items.filter(item => item.space.machine === source.machine && item.space.id !== source.space?.id);
+}
+
+// Drain every queued request in order; one failure must not block later moves.
+export async function drainTerminalMoves(cx, execute = moveTerminal) {
+  for (;;) {
+    const saved = shared("workstreams.terminalMoves");
+    const queue = Array.isArray(saved) ? saved : [];
+    if (!queue.length) return;
+    const request = queue[0];
+    setShared("workstreams.terminalMoves", queue.slice(1));
+    try { await execute(request.terminal, request.destination, request.goThere, request.confirmedClose, cx); }
+    catch (error) { notify({ title: "Terminal move failed", body: String(error?.message ?? error), level: "error" }); }
+  }
 }
 
 async function until(cx, predicate, description) {
@@ -86,7 +99,7 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
     if (goThere) {
       run("space.select", { id: target.id });
       run("tab.select", { id: moved.tab });
-      run("pane.focus", { terminal: address });
+      run("pane.focus", { pane: moved.pane });
     }
     succeeded = true;
   } catch (error) {

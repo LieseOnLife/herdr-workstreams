@@ -11,16 +11,39 @@ registerHooks({ resolve(specifier, context, next) {
     export const terminals = () => state().terminals;
     export const machines = () => state().machines;
     export const focused = () => state().focused;
+    export const shared = key => state().shared[key];
+    export const setShared = (key, value) => { state().shared[key] = value; };
+    export const notify = value => state().notifications.push(value);
     export const run = (name, args) => state().run(name, args);
   `;
   return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
 } });
 
-const { availableWorkstreams, closesWorkstream, moveTerminal, terminalSource } = await import("../mods/workstreams/movement.js");
+const { availableWorkstreams, closesWorkstream, drainTerminalMoves, moveTerminal, terminalSource } = await import("../mods/workstreams/movement.js");
 const { menuItems } = await import("../mods/workstreams-menu/items.js");
 
 const space = (id, machine, tabs) => ({ id, name: id, machine, tabs });
 const tab = (id, panes) => ({ id, panes });
+
+test("queued moves drain serially and continue after a failed move", async () => {
+  const first = { terminal: "t1", destination: { name: "one" }, goThere: false, confirmedClose: null };
+  const second = { terminal: "t2", destination: { name: "two" }, goThere: true, confirmedClose: "source" };
+  const state = globalThis.__movementTest = { shared: { "workstreams.terminalMoves": [first, second] }, notifications: [] };
+  const started = [], cx = {};
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const task = drainTerminalMoves(cx, async (terminal, destination, goThere, confirmedClose, taskCx) => {
+    started.push({ terminal, destination, goThere, confirmedClose, taskCx });
+    if (terminal === "t1") { await gate; throw new Error("first move failed"); }
+  });
+  assert.deepEqual(started.map(item => item.terminal), ["t1"]);
+  assert.deepEqual(state.shared["workstreams.terminalMoves"], [second]);
+  release();
+  await task;
+  assert.deepEqual(started, [{ ...first, taskCx: cx }, { ...second, taskCx: cx }]);
+  assert.deepEqual(state.shared["workstreams.terminalMoves"], []);
+  assert.match(state.notifications[0].body, /first move failed/);
+});
 
 test("resolves terminal sources and limits destinations to other workstreams on the same machine", () => {
   const all = [space("one", null, [tab("a", 1)]), space("two", null, [tab("b", 1)]), space("remote", "host", [tab("host/c", 1)])];
@@ -158,7 +181,7 @@ test("move and go there focuses the moved terminal after keep resolves", async (
     },
   };
   await moveTerminal("t1", { space: target }, true, null, { async sleep() {} });
-  assert.deepEqual(state.commands.slice(-3), [["space.select", { id: "target" }], ["tab.select", { id: "moved-tab" }], ["pane.focus", { terminal: "t1" }]]);
+  assert.deepEqual(state.commands.slice(-3), [["space.select", { id: "target" }], ["tab.select", { id: "moved-tab" }], ["pane.focus", { pane: "moved-pane" }]]);
 });
 
 
