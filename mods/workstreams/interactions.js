@@ -3,7 +3,7 @@ import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualLi
 import { closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { editPrefix, editSpaces, parseNote, projectLabel, projectTarget, suggestedPrefixName, suggestedSpaceName } from "./registry.js";
 import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
-import { availableWorkstreams, closesWorkstream, moveTerminal, terminalSource } from "./movement.js";
+import { availableWorkstreams, closesWorkstream, terminalSource } from "./movement.js";
 
 const OVERLAY = "workstreams.dialog";
 const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
@@ -515,9 +515,14 @@ export class WorkstreamDialog {
     cx.notify();
   }
 
-  terminalMove(goThere, cx) {
+  terminalMove(goThere, _cx) {
     if (this.busy || !this.alive()) return;
-    this.perform(cx, taskCx => moveTerminal(this.p.terminal, this.pendingDestination, goThere, this.confirmedClose, taskCx));
+    this.busy = true;
+    const saved = shared("workstreams.terminalMoves");
+    const queue = Array.isArray(saved) ? saved : [];
+    setShared("workstreams.terminalMoves", [...queue, { terminal: this.p.terminal, destination: this.pendingDestination, goThere, confirmedClose: this.confirmedClose }]);
+    run("workstreams.execute-terminal-move");
+    this.close();
   }
 
   submit(cx) {

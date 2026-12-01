@@ -29,8 +29,12 @@ async function until(cx, predicate, description) {
 // Keep/park are acknowledged asynchronously. Never keep until parking has applied:
 // otherwise Herdr can see the old pane and ignore the keep request.
 export async function moveTerminal(address, destination, goThere, confirmedClose, cx) {
-  const terminal = terminals().find(item => item.address === address);
-  if (!terminal || terminal.state !== "live") throw new Error("The terminal is no longer running");
+  const liveTerminal = () => terminals().find(item => item.address === address && item.state === "live");
+  const requireLive = () => {
+    if (!liveTerminal()) throw new Error(`Terminal ${address} exited during the move`);
+  };
+  const terminal = liveTerminal();
+  if (!terminal) throw new Error(`Terminal ${address} is no longer running`);
   const source = terminalSource(address, panes(), spaces());
   if (!machines().some(item => item.name === source.machine && item.layout === "ready")) throw new Error("The terminal's machine is unavailable");
   let target = destination.space && spaces().find(item => item.id === destination.space.id);
@@ -39,11 +43,13 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
   if (closesWorkstream(source) && confirmedClose !== source.space.id) throw new Error("The source workstream would close; choose the destination again to confirm");
   const previous = focused();
   const restoreFocus = () => {
-    if (!goThere && previous && spaces().some(item => item.id === previous.space)) {
+    if (!previous) return;
+    if (spaces().some(item => item.id === previous.space)) {
       run("space.select", { id: previous.space });
       if (spaces().some(item => item.id === previous.space && item.tabs.some(tab => tab.id === previous.tab))) run("tab.select", { id: previous.tab });
-      if (previous.pane && panes().some(item => item.pane === previous.pane)) run("pane.focus", { pane: previous.pane });
     }
+    if (previous.pane && panes().some(item => item.pane === previous.pane)) run("pane.focus", { pane: previous.pane });
+    else if (!previous.pane && previous.terminal && terminals().some(item => item.address === previous.terminal && item.state === "live")) run("pane.focus", { terminal: previous.terminal });
   };
   if (destination.name) {
     const before = new Set(spaces().map(item => item.id));
@@ -54,33 +60,63 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
   const currentSource = terminalSource(address, panes(), spaces());
   if (currentSource.pane?.pane !== source.pane?.pane || currentSource.space?.id !== source.space?.id) throw new Error("The terminal's source changed; choose the destination again");
   if (closesWorkstream(currentSource) && confirmedClose !== currentSource.space.id) throw new Error("The source workstream would close; choose the destination again to confirm");
-  if (source.pane) {
-    run("terminal.park", { terminal: address });
-    await until(cx, () => !panes().some(item => item.terminal === address), "Parking the terminal");
-  }
-  // A destination can disappear while a remote park is pending. Reattach to the
-  // original space when possible rather than leave a running terminal parked.
-  if (!spaces().some(item => item.id === target?.id)) {
-    if (source.space && spaces().some(item => item.id === source.space.id)) {
-      try {
-        run("space.select", { id: source.space.id });
-        run("terminal.keep", { terminal: address, place: "tab" });
-        const recovered = await until(cx, () => panes().find(item => item.terminal === address), "Restoring the terminal to its source");
-        if (source.pane?.name) run("pane.rename", { pane: recovered.pane, name: source.pane.name });
-        run("tab.rename", { id: recovered.tab, name });
-      } finally { restoreFocus(); }
-      throw new Error("The destination disappeared; the terminal was returned to its source workstream");
-    }
-    throw new Error("The destination disappeared; the terminal is still running but parked. Keep it again from Herdr.");
-  }
+
+  const waitForPane = (spaceId, description) => until(cx, () => {
+    requireLive();
+    const pane = panes().find(item => item.terminal === address);
+    return pane && spaces().some(item => item.id === spaceId && item.tabs.some(tab => tab.id === pane.tab)) && pane;
+  }, description);
+  const namePane = pane => {
+    if (source.pane?.name) run("pane.rename", { pane: pane.pane, name: source.pane.name });
+    run("tab.rename", { id: pane.tab, name });
+  };
+  let parkRequested = false, succeeded = false;
   try {
+    if (source.pane) {
+      parkRequested = true;
+      run("terminal.park", { terminal: address });
+      await until(cx, () => { requireLive(); return !panes().some(item => item.terminal === address); }, "Parking the terminal");
+    }
+    requireLive();
+    if (!spaces().some(item => item.id === target.id)) throw new Error("The destination workstream disappeared");
     run("space.select", { id: target.id });
     run("terminal.keep", { terminal: address, place: "tab" });
-    const moved = await until(cx, () => {
-      const pane = panes().find(item => item.terminal === address);
-      return pane && spaces().some(item => item.id === target.id && item.tabs.some(tab => tab.id === pane.tab)) && pane;
-    }, "Keeping the terminal (it may still be parked and running)");
-    if (source.pane?.name) run("pane.rename", { pane: moved.pane, name: source.pane.name });
-    run("tab.rename", { id: moved.tab, name });
-  } finally { restoreFocus(); }
+    const moved = await waitForPane(target.id, "Keeping the terminal");
+    namePane(moved);
+    if (goThere) {
+      run("space.select", { id: target.id });
+      run("tab.select", { id: moved.tab });
+      run("pane.focus", { terminal: address });
+    }
+    succeeded = true;
+  } catch (error) {
+    if (parkRequested && liveTerminal() && !panes().some(item => item.terminal === address)) {
+      try {
+        let recovery = spaces().find(item => item.id === source.space.id);
+        if (!recovery) {
+          const before = new Set(spaces().map(item => item.id));
+          run("space.new", { name: source.space.name, machine: source.machine ?? "", focus: false });
+          recovery = await until(cx, () => {
+            requireLive();
+            return spaces().find(item => !before.has(item.id) && item.name === source.space.name && item.machine === source.machine);
+          }, "Creating the recovery workstream");
+        }
+        requireLive();
+        // A delayed keep may have succeeded while the recovery space was created.
+        if (!panes().some(item => item.terminal === address)) {
+          run("space.select", { id: recovery.id });
+          run("terminal.keep", { terminal: address, place: "tab" });
+          namePane(await waitForPane(recovery.id, "Restoring the terminal"));
+          throw new Error(`Terminal ${address} was returned to ${recovery.name} after the move failed: ${String(error?.message ?? error)}`);
+        }
+      } catch (recoveryError) {
+        if (!liveTerminal() || panes().some(item => item.terminal === address)) throw recoveryError;
+        const json = JSON.stringify({ terminal: address }).replace(/'/g, "'\\''");
+        throw new Error(`Couldn't move terminal ${address}: ${String(error?.message ?? error)}. Recovery failed: ${String(recoveryError?.message ?? recoveryError)}. It is still running but parked; select a workstream and run: herdr-app do terminal.keep '${json}'`);
+      }
+    }
+    throw error;
+  } finally {
+    if (!succeeded || !goThere) restoreFocus();
+  }
 }

@@ -75,6 +75,93 @@ test("a newly last pane cannot be moved without confirming closure", async () =>
   await assert.rejects(moveTerminal("t1", { space: state.spaces[1] }, false, null, { sleep() {} }), /would close/);
 });
 
+function failingMove({ closeSource = false, exitDuringPark = false, recoveryFails = false, timeoutAtTarget = false } = {}) {
+  const source = space("source", null, [tab("a", closeSource ? 1 : 2)]);
+  const target = space("target", null, [tab("b", 1)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source, target], machines: [{ name: null, layout: "ready" }],
+    panes: [{ pane: "p1", terminal: "t1", tab: "a", name: "lead" }],
+    terminals: [{ address: "t1", state: "live" }], focused: null, commands: [], selected: null,
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === "terminal.park") {
+        this.panes = [];
+        if (closeSource) this.spaces = this.spaces.filter(item => item.id !== source.id);
+        if (exitDuringPark) this.terminals[0].state = "finished";
+      } else if (name === "space.select") this.selected = args.id;
+      else if (name === "space.new") this.spaces.push({ ...space("recovery", null, [tab("recovery-shell", 1)]), name: args.name });
+      else if (name === "terminal.keep") {
+        if (this.selected === "target") { if (timeoutAtTarget) return; throw new Error("target keep failed"); }
+        if (recoveryFails) throw new Error("recovery keep failed");
+        const destination = this.spaces.find(item => item.id === this.selected);
+        destination.tabs.push(tab("recovered-tab", 1));
+        this.panes.push({ pane: "recovered-pane", terminal: "t1", tab: "recovered-tab" });
+      }
+    },
+  };
+  return { state, source, target, cx: { async sleep() {} } };
+}
+
+test("failed keep reattaches the live terminal to its existing source", async () => {
+  const { state, target, cx } = failingMove();
+  await assert.rejects(moveTerminal("t1", { space: target }, false, null, cx), /Terminal t1 was returned to source/);
+  assert.equal(state.panes.find(pane => pane.terminal === "t1")?.tab, "recovered-tab");
+  assert.equal(state.commands.filter(([name]) => name === "space.new").length, 0);
+  assert.deepEqual(state.commands.find(([name]) => name === "pane.rename")[1], { pane: "recovered-pane", name: "lead" });
+});
+
+test("a timed-out asynchronous keep reattaches the parked terminal", async () => {
+  const { state, target, cx } = failingMove({ timeoutAtTarget: true });
+  await assert.rejects(moveTerminal("t1", { space: target }, false, null, cx), /returned to source.*timed out/);
+  assert.equal(state.panes.find(pane => pane.terminal === "t1")?.tab, "recovered-tab");
+});
+
+test("failed keep recreates a closed source workstream before reattaching", async () => {
+  const { state, target, cx } = failingMove({ closeSource: true });
+  await assert.rejects(moveTerminal("t1", { space: target }, false, "source", cx), /Terminal t1 was returned to source/);
+  assert.deepEqual(state.commands.find(([name]) => name === "space.new")[1], { name: "source", machine: "", focus: false });
+  assert.equal(state.panes.find(pane => pane.terminal === "t1")?.tab, "recovered-tab");
+});
+
+test("failed recovery reports the parked terminal and exact keep command", async () => {
+  const { target, cx } = failingMove({ closeSource: true, recoveryFails: true });
+  await assert.rejects(moveTerminal("t1", { space: target }, false, "source", cx), error => {
+    assert.match(error.message, /terminal t1/i);
+    assert.ok(error.message.includes(`herdr-app do terminal.keep '{"terminal":"t1"}'`));
+    return true;
+  });
+});
+
+test("a terminal that exits during park is not kept or recreated", async () => {
+  const { state, target, cx } = failingMove({ closeSource: true, exitDuringPark: true });
+  await assert.rejects(moveTerminal("t1", { space: target }, false, "source", cx), /Terminal t1 exited/);
+  assert.equal(state.commands.some(([name]) => name === "terminal.keep" || name === "space.new"), false);
+});
+
+test("move restores focus to a terminal shown outside a pane", async () => {
+  const { state, target, cx } = failingMove();
+  state.focused = { space: "source", tab: "a", pane: null, terminal: "layout-terminal" };
+  state.terminals.push({ address: "layout-terminal", state: "live" });
+  await assert.rejects(moveTerminal("t1", { space: target }, false, null, cx));
+  assert.deepEqual(state.commands.at(-1), ["pane.focus", { terminal: "layout-terminal" }]);
+});
+
+test("move and go there focuses the moved terminal after keep resolves", async () => {
+  const source = space("source", null, [tab("a", 2)]), target = space("target", null, [tab("b", 1)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source, target], machines: [{ name: null, layout: "ready" }],
+    panes: [{ pane: "p1", terminal: "t1", tab: "a" }], terminals: [{ address: "t1", state: "live" }], focused: null, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === "terminal.park") this.panes = [];
+      if (name === "terminal.keep") { target.tabs.push(tab("moved-tab", 1)); this.panes.push({ pane: "moved-pane", terminal: "t1", tab: "moved-tab" }); }
+    },
+  };
+  await moveTerminal("t1", { space: target }, true, null, { async sleep() {} });
+  assert.deepEqual(state.commands.slice(-3), [["space.select", { id: "target" }], ["tab.select", { id: "moved-tab" }], ["pane.focus", { terminal: "t1" }]]);
+});
+
+
 const shippedPane = [
   ["Rename", "pane.rename", { pane: "p" }],
   ["Split right", "pane.split", { direction: "right", pane: "p" }],
@@ -87,7 +174,7 @@ const shippedPane = [
 const withoutMove = list => list.filter(item => item[1] !== "workstreams.move-terminal");
 
 test("terminal menu preserves shipped pane actions, including parent and pane-less cases", () => {
-  const all = [{ address: "t", parent: "parent", labels: {} }, { address: "parent", name: "parent" }];
+  const all = [{ address: "t", parent: "parent", labels: {}, state: "live" }, { address: "parent", name: "parent" }];
   const p = { tab: "pane", target: { pane: "p", terminal: "t" } };
   const result = menuItems(p, null, all, [{ pane: "p" }]);
   assert.deepEqual(withoutMove(result), shippedPane);
@@ -95,6 +182,9 @@ test("terminal menu preserves shipped pane actions, including parent and pane-le
   assert.deepEqual(withoutMove(menuItems(p, null, all, [])), shippedPane.slice(4, 6));
   all[0].labels["herdr.right-click"] = "program";
   assert.deepEqual(withoutMove(menuItems(p, null, all, []))[0], ["Use Herdr right-click menu", "terminal.right_click", { terminal: "t", to: "menu" }]);
+  all[0].state = "finished";
+  assert.equal(menuItems(p, null, all, [{ pane: "p" }]).some(item => item[1] === "workstreams.move-terminal"), false);
+  assert.equal(menuItems(p, null, [], [{ pane: "p" }]).some(item => item[1] === "workstreams.move-terminal"), false);
 });
 
 test("non-pane menus retain all shipped items and worktree variants", () => {

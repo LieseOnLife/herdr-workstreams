@@ -18,6 +18,8 @@ Drag an agent or terminal row onto a workstream, or onto a project header to pic
 
 The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source workstream, so the dialog asks before doing so. A source that closes cannot be restored as the shown space.
 
+If a move fails after the terminal leaves its pane, the sidebar returns it to its source, recreating the source workstream if it closed. If recovery also fails, the error includes a command for keeping the still-running terminal again.
+
 The terminal menu reproduces Herdr's shipped menu, including terminals without tab panes, and adds the move action. When upgrading Herdr, compare it with the shipped `mods/menu` for new or changed items.
 
 ## Registry

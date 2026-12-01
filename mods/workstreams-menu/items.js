@@ -19,7 +19,7 @@ export function menuItems(p, git, all, allPanes) {
           ? ["Use Herdr right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
           : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }]] : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
-        ...(tg.terminal ? [["Move to workstream…", "workstreams.move-terminal", { terminal: tg.terminal }]] : []),
+        ...(term?.state === "live" ? [["Move to workstream…", "workstreams.move-terminal", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
     }

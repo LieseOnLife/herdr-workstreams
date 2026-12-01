@@ -1,12 +1,12 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
-import { terminalSource } from "./movement.js";
+import { moveTerminal, terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -130,11 +130,23 @@ export default class Workstreams extends View {
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
+        if (command === "execute-terminal-move") {
+          const saved = shared("workstreams.terminalMoves");
+          const queue = Array.isArray(saved) ? saved : [];
+          const request = queue[0];
+          setShared("workstreams.terminalMoves", queue.slice(1));
+          if (request) {
+            try { await moveTerminal(request.terminal, request.destination, request.goThere, request.confirmedClose, cx); }
+            catch (error) { notify({ title: "Terminal move failed", body: String(error?.message ?? error), level: "error" }); }
+          }
+          continue;
+        }
         if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
       }
     });
     cx.timer.every(500, cx => {
       const visible = Boolean(window()?.visible);
+      if (this.drag && !window()?.active) this.cancelDrag(cx);
       if (visible && !this.wasVisible) cx.notify();
       this.wasVisible = visible;
       this.pump(cx);
@@ -369,6 +381,7 @@ export default class Workstreams extends View {
     return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${state}` : "");
   }
   openDialog(menu, details = {}) {
+    this.cancelDrag();
     const popup = ["project", "space", "tasks", "pull", "terminal"].includes(menu);
     const menuRows = menu === "terminal" ? 1 : menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides());
@@ -406,6 +419,7 @@ export default class Workstreams extends View {
   terminalControls(element, address) {
     return element.on_mouse_down("left", (event) => {
       this.suppressClick = false;
+      this.hoveredDrop = null;
       this.drag = { terminal: address, start: event.position, moving: false, focus: focused() };
     }).on_mouse_down("right", (_event, cx) => {
       cx.stop_propagation();
@@ -441,7 +455,8 @@ export default class Workstreams extends View {
     this.drag = null;
     this.hoveredDrop = null;
     if (previous?.pane && panes().some(pane => pane.pane === previous.pane)) run("pane.focus", { pane: previous.pane });
-    cx.notify();
+    else if (previous && !previous.pane && previous.terminal && terminals().some(terminal => terminal.address === previous.terminal && terminal.state === "live")) run("pane.focus", { terminal: previous.terminal });
+    cx?.notify();
   }
 
   drop(cx) {
@@ -711,6 +726,7 @@ export default class Workstreams extends View {
     return v_flex().id("root").track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
       .on_window_mouse_move((event, cx) => this.dragMove(event, cx))
       .on_window_mouse_up("left", (_event, cx) => this.drop(cx))
+      .on_mouse_down_out((_event, cx) => this.cancelDrag(cx))
       .on_key_down((event, cx) => { if (event.key === "escape" && this.drag?.moving) { this.cancelDrag(cx); cx.stop_propagation(); } })
       .on_size_change((size, cx) => { this.width = size.width; if (rail !== (size.width < 160)) cx.notify(); })
       .child(h_flex().h(31).pl(rail ? 0 : 16).pr(rail ? 0 : 10).flex_none().items_center().gap(2)
