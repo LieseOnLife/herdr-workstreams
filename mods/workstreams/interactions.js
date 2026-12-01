@@ -1,0 +1,499 @@
+import { div } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { closeOverlay, exec, home, machines, notify, openOverlay, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
+import { editPrefix, editSpaces, parseNote, projectLabel, projectTarget, suggestedPrefixName, suggestedSpaceName } from "./registry.js";
+
+const OVERLAY = "workstreams.dialog";
+const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
+const message = error => String(error?.message ?? error);
+const active = () => true;
+const ensureActive = alive => { if (!alive()) throw new Error("Dialog dismissed"); };
+export const projectOverrides = () => {
+  const stored = shared("workstreams.projects");
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+};
+
+export function showWorkstreamOverlay(spec) {
+  const previous = shared(OVERLAY);
+  if (typeof previous === "string") closeOverlay(previous);
+  const id = openOverlay(spec);
+  setShared(OVERLAY, id);
+}
+
+async function updateNote(path, change, journal, alive) {
+  let before = await readTextFile(path);
+  ensureActive(alive);
+  if (before === null) throw new Error(`Note not found: ${path}`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const after = change(before);
+    if (after === before) return;
+    try {
+      await writeTextFile(path, after, before);
+    } catch (error) {
+      ensureActive(alive);
+      if (attempt) throw error;
+      const latest = await readTextFile(path);
+      ensureActive(alive);
+      if (latest === null || latest === before) throw error;
+      before = latest;
+      continue;
+    }
+    journal.push({ path, before, after });
+    revision();
+    ensureActive(alive);
+    return;
+  }
+}
+
+async function transaction(alive, work) {
+  const journal = [];
+  try {
+    ensureActive(alive);
+    await work(journal);
+  } catch (error) {
+    const failed = [];
+    for (const entry of journal.reverse()) {
+      try { await writeTextFile(entry.path, entry.before, entry.after); revision(); }
+      catch { failed.push(entry.path); }
+    }
+    if (failed.length) throw new Error(`${message(error)}; could not roll back: ${failed.join(", ")}`);
+    throw error;
+  }
+}
+
+async function pathsIn(dirs, pattern, alive = active, strict = false) {
+  const paths = new Set();
+  for (const dir of dirs) {
+    ensureActive(alive);
+    let result, fallback = false;
+    try {
+      const args = pattern ? ["-l", "-0", "--no-ignore", "--no-hidden", "-g", "*.md", "-e", pattern, "--", dir]
+        : ["--files", "-0", "--no-ignore", "--no-hidden", "-g", "*.md", "--", dir];
+      result = await exec("rg", args, { timeout: 30000 });
+    } catch {
+      ensureActive(alive);
+      fallback = true;
+      try { result = await exec("find", [dir, "-type", "d", "-name", ".*", "-prune", "-o", "-type", "f", "-name", "*.md", "-print0"], { timeout: 30000 }); }
+      catch (error) { ensureActive(alive); if (strict) throw error; continue; }
+    }
+    ensureActive(alive);
+    if (result.code !== 0 && (fallback || result.code !== 1)) {
+      if (strict) throw new Error((result.stderr || "Could not scan notes").trim());
+      continue;
+    }
+    const found = result.stdout.split("\0").filter(path => /\.md$/i.test(path));
+    if (!fallback || !pattern) { for (const path of found) paths.add(path); continue; }
+    for (let i = 0; i < found.length; i += 128) {
+      let matches;
+      try { matches = await exec("grep", ["-l", "--null", "-E", "-e", pattern, "--", ...found.slice(i, i + 128)], { timeout: 30000 }); }
+      catch (error) { ensureActive(alive); if (strict) throw error; continue; }
+      ensureActive(alive);
+      if (matches.code > 1) { if (strict) throw new Error((matches.stderr || "Could not scan notes").trim()); continue; }
+      for (const path of matches.stdout.split("\0")) if (/\.md$/i.test(path)) paths.add(path);
+    }
+  }
+  return [...paths].sort((a, b) => a.localeCompare(b));
+}
+
+export const registryPaths = dirs => pathsIn(dirs, "^herdr_(spaces|prefix):|^type:.*project-index");
+
+async function matchedNotes(dirs, names, alive) {
+  const paths = await pathsIn(dirs, "^herdr_spaces:", alive, true);
+  ensureActive(alive);
+  const matches = [];
+  for (const path of paths) {
+    const text = await readTextFile(path);
+    ensureActive(alive);
+    if (text === null) throw new Error(`Note not found: ${path}`);
+    if (parseNote(path, text)?.spaces.some(name => names.includes(name))) matches.push(path);
+  }
+  return matches;
+}
+
+function requireSpace(space) {
+  const current = spaces().find(item => item.id === space.id);
+  if (!current || current.name !== space.name) throw new Error("The workstream no longer exists or its name changed");
+  if (!machines().some(machine => machine.name === current.machine && machine.layout === "ready")) throw new Error("The workstream's machine layout is not ready");
+}
+
+export async function createWorkstream(name, _project, alive = active) {
+  ensureActive(alive);
+  run("space.new", { name, folder: home() });
+}
+
+function renameSpace(space, name) {
+  const overrides = projectOverrides();
+  const own = overrides[space.id] === space.name;
+  if (own) setShared("workstreams.projects", { ...overrides, [space.id]: name });
+  try { run("space.rename", { id: space.id, name }); }
+  catch (error) { if (own) setShared("workstreams.projects", overrides); throw error; }
+}
+
+export async function renameWorkstream(space, name, dirs, alive = active) {
+  if (name === space.name) return;
+  requireSpace(space);
+  const paths = await matchedNotes(dirs, [space.name], alive);
+  ensureActive(alive);
+  await transaction(alive, async journal => {
+    for (const path of paths) {
+      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { from: space.name, to: name }) : text, journal, alive);
+      ensureActive(alive);
+    }
+    requireSpace(space);
+    ensureActive(alive);
+    renameSpace(space, name);
+  });
+}
+
+export async function linkWorkstream(name, selected, dirs, alive = active) {
+  const paths = await matchedNotes(dirs, [name], alive);
+  ensureActive(alive);
+  await transaction(alive, async journal => {
+    await updateNote(selected, text => editSpaces(text, { add: name }), journal, alive);
+    ensureActive(alive);
+    for (const path of paths) if (path !== selected) {
+      await updateNote(path, text => parseNote(path, text)?.spaces.includes(name) ? editSpaces(text, { remove: name }) : text, journal, alive);
+      ensureActive(alive);
+    }
+  });
+}
+
+export async function renameAndLinkWorkstream(space, name, selected, dirs, alive = active) {
+  requireSpace(space);
+  const paths = await matchedNotes(dirs, [space.name, name], alive);
+  ensureActive(alive);
+  await transaction(alive, async journal => {
+    await updateNote(selected, text => editSpaces(text, { remove: space.name, add: name }), journal, alive);
+    for (const path of paths) if (path !== selected) {
+      await updateNote(path, text => editSpaces(editSpaces(text, { remove: space.name }), { remove: name }), journal, alive);
+    }
+    requireSpace(space);
+    ensureActive(alive);
+    renameSpace(space, name);
+  });
+}
+
+async function openNote(path, root, vault) {
+  const base = root.replace(/\/+$/, "") + "/";
+  if (!path.startsWith(base)) throw new Error("Note is outside the configured Obsidian vault");
+  const file = path.slice(base.length).replace(/\.md$/i, "");
+  const result = await exec("open", ["--", `obsidian://open?vault=${encodeURIComponent(vault)}&file=${encodeURIComponent(file)}`]);
+  if (result.code !== 0) throw new Error((result.stderr || "Couldn't open Obsidian").trim());
+}
+
+export class WorkstreamDialog {
+  constructor(p, cx) {
+    this.p = p;
+    this.view = "menu";
+    this.menu = p.menu;
+    this.space = p.space;
+    this.project = p.project;
+    this.at = 0;
+    this.busy = false;
+    this.closed = false;
+    this.scroll = VirtualListScrollHandle.new();
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    if (p.menu === "rename") this.prompt("rename", cx);
+    else if (p.menu === "link") this.pick("note", cx);
+    else if (p.menu === "new") this.prompt("new", cx);
+    else if (p.menu === "prefix") this.pick("prefix", cx);
+    else if (p.menu === "move") this.pick("move", cx);
+    else if (p.menu === "move-new") this.prompt("project", cx);
+  }
+
+  dispose() {
+    if (this.closed) return;
+    this.closed = true;
+    this.input?.release();
+    this.scroll.release();
+    if (shared(OVERLAY) === this.p.overlay) setShared(OVERLAY, null);
+  }
+
+  close() { this.dispose(); closeOverlay(this.p.overlay); }
+  alive = () => !this.closed && (!shared(OVERLAY) || shared(OVERLAY) === this.p.overlay);
+
+  menuItems() {
+    if (this.menu === "tasks") return [{ label: "New workstream…", action: "new" }];
+    if (this.menu === "project") return [
+      { label: "New workstream…", action: "new" },
+      ...(this.project.note ? [{ label: "Open note", action: "open-project" }] : [{ label: "Link to Obsidian note…", action: "link-project" }]),
+    ];
+    return [
+      { label: "Rename…", action: "rename" },
+      { label: "Move to project…", action: "move" },
+      { label: "Link to Obsidian note…", action: "link" },
+      ...(this.p.note ? [{ label: "Open note", action: "open-space" }] : []),
+      { label: "Close…", action: "close" },
+    ];
+  }
+
+  inputFor(value, placeholder, cx, select = false) {
+    this.input?.release();
+    this.input = InputState.new({ value, placeholder });
+    if (value) this.input.set_selected_range({ start: select ? 0 : value.length, end: value.length });
+    this.input.on("change", (_e, cx) => { this.at = 0; this.scroll.scroll_to_item(0); cx.notify(); });
+    this.input.on("submit", (_e, cx) => this.submit(cx));
+    this.input.focus();
+    cx.timer.after(100, () => { if (this.alive() && (this.view === "prompt" || this.view === "picker")) this.input.focus(); });
+  }
+
+  prompt(kind, cx) {
+    this.view = "prompt";
+    this.promptKind = kind;
+    const prefix = this.project && (this.project.note?.prefix || (this.project.note ? projectLabel(this.project.note.file) : this.project.name));
+    const value = kind === "rename" ? this.space.name : kind === "new" && prefix ? `${prefix}: ` : "";
+    this.inputFor(value, kind === "project" ? "Project name" : "Workstream name", cx, kind === "rename");
+    cx.notify();
+  }
+
+  pick(kind, cx) {
+    this.view = "picker";
+    this.pickKind = kind;
+    this.choices = null;
+    this.at = 0;
+    this.inputFor("", kind === "move" ? "Find a project…" : "Find a note…", cx);
+    if (kind === "move") {
+      this.choices = [{ label: "New project…", newProject: true }, { label: "Its own project", own: true }, { label: "No project (Tasks)", tasks: true },
+        ...(this.p.projects ?? []).map(project => ({ label: project.name, detail: "Project", project }))];
+      if (typeof this.p.currentProject === "string") {
+        const index = this.filtered().findIndex(choice => choice.project?.name === this.p.currentProject);
+        if (index >= 0) { this.at = index; this.scroll.scroll_to_item(index); }
+      }
+      cx.notify();
+      return;
+    }
+    cx.spawn(async cx => {
+      try {
+        const paths = await pathsIn(this.p.dirs, null, this.alive);
+        ensureActive(this.alive);
+        const prefixes = new Map();
+        if (kind === "prefix") {
+          const candidates = await pathsIn(this.p.dirs, "^herdr_prefix:", this.alive);
+          ensureActive(this.alive);
+          let next = 0;
+          await Promise.all(Array.from({ length: Math.min(6, candidates.length) }, async () => {
+            while (next < candidates.length) {
+              const path = candidates[next++];
+              try {
+                const text = await readTextFile(path);
+                ensureActive(this.alive);
+                const prefix = parseNote(path, text)?.prefix;
+                if (prefix) prefixes.set(path, prefix);
+              } catch { ensureActive(this.alive); }
+            }
+          }));
+          ensureActive(this.alive);
+        }
+        const root = this.p.vaultRoot.replace(/\/+$/, "") + "/";
+        this.choices = paths.map(path => {
+          const dir = this.p.dirs.find(dir => path.startsWith(dir.replace(/\/+$/, "") + "/"));
+          const base = path.startsWith(root) ? root : dir ? dir.replace(/\/+$/, "") + "/" : "";
+          const relative = base ? path.slice(base.length) : path;
+          const folder = relative.includes("/") ? relative.slice(0, relative.lastIndexOf("/")) : ".";
+          const prefix = prefixes.get(path);
+          return { label: path.split("/").pop().replace(/\.md$/i, ""), detail: prefix ? `${folder} · prefix: ${prefix}` : folder, relative, path };
+        });
+      } catch (error) {
+        if (!this.alive()) return;
+        notify({ title: "Couldn't load notes", body: message(error), level: "error" });
+        this.error = message(error);
+        this.choices = [];
+      }
+      if (this.alive()) cx.notify();
+    });
+    cx.notify();
+  }
+
+  filtered() {
+    const query = (this.input?.value() ?? "").trim().toLowerCase();
+    return (this.choices ?? []).filter(choice => !query || `${choice.label} ${choice.detail ?? ""} ${choice.relative ?? ""}`.toLowerCase().includes(query));
+  }
+
+  confirm(view) {
+    this.input?.blur();
+    this.view = view;
+    this.handle.focus();
+  }
+
+  open(menu) {
+    this.close();
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: ["new", "rename", "move-new"].includes(menu) ? 180 : 500,
+      props: { ...this.p, overlay: undefined, menu } });
+  }
+
+  choose(action, cx) {
+    if (["new", "rename", "link", "link-project", "move"].includes(action)) {
+      this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
+    } else if (action === "close") { this.close(); run("space.close", { id: this.space.id }); }
+    else if (action === "open-project" || action === "open-space") {
+      const path = action === "open-project" ? this.project.note.path : this.p.note.path;
+      this.busy = true;
+      cx.spawn(async () => {
+        try { await openNote(path, this.p.vaultRoot, this.p.vaultName); }
+        catch (error) { notify({ title: "Couldn't open note", body: message(error), level: "error" }); }
+        finally { if (!this.closed) this.close(); }
+      });
+    }
+  }
+
+  writePrefix(path, expected) {
+    return transaction(this.alive, journal => updateNote(path, text => {
+      const current = parseNote(path, text)?.prefix ?? null;
+      if (current !== expected) throw new Error("The note's prefix changed; choose it again");
+      return editPrefix(text, this.project.name);
+    }, journal, this.alive));
+  }
+
+  linkChoice(rename, cx) {
+    if (this.busy || !this.alive()) return;
+    const { path, suggestion } = this.pendingLink;
+    this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive)
+      : linkWorkstream(this.space.name, path, this.p.dirs, this.alive));
+  }
+
+  moveTo(project, own, cx) {
+    if (!this.alive()) return;
+    const overrides = projectOverrides();
+    setShared("workstreams.projects", { ...overrides, [this.space.id]: project?.name ?? null });
+    const prefix = project && (project.note?.prefix || (project.note ? projectLabel(project.note.file) : project.name));
+    const suggestion = !own && project ? suggestedPrefixName(this.space.name, prefix) : null;
+    if (suggestion) { this.pendingMove = suggestion; this.confirm("move-confirm"); cx.notify(); }
+    else this.close();
+  }
+
+  moveChoice(rename, cx) {
+    if (this.busy || !this.alive()) return;
+    if (!rename) { this.close(); return; }
+    this.perform(cx, () => renameWorkstream(this.space, this.pendingMove, this.p.dirs, this.alive));
+  }
+
+  submit(cx) {
+    if (this.busy || !this.alive()) return;
+    if (this.view === "menu") return this.choose(this.menuItems()[this.at]?.action, cx);
+    if (this.view === "confirm") return this.perform(cx, () => this.writePrefix(this.pendingPrefix.path, this.pendingPrefix.old));
+    if (this.view === "link-confirm") return this.linkChoice(false, cx);
+    if (this.view === "move-confirm") return this.moveChoice(false, cx);
+    if (this.view === "picker") {
+      const list = this.filtered();
+      this.at = Math.max(0, Math.min(this.at, list.length - 1));
+      const choice = list[this.at];
+      if (!choice) return;
+      if (this.pickKind === "move") {
+        if (choice.newProject) return this.open("move-new");
+        return this.moveTo(choice.own ? { name: this.space.name, note: null } : choice.tasks ? null : choice.project, Boolean(choice.own), cx);
+      }
+      if (this.pickKind === "prefix") return this.perform(cx, async () => {
+        const text = await readTextFile(choice.path);
+        ensureActive(this.alive);
+        if (text === null) throw new Error("Note not found");
+        const old = parseNote(choice.path, text)?.prefix ?? null;
+        if (old && old !== this.project.name) {
+          this.pendingPrefix = { path: choice.path, old };
+          this.confirm("confirm");
+          return false;
+        }
+        await this.writePrefix(choice.path, old);
+      });
+      return this.perform(cx, async () => {
+        const text = await readTextFile(choice.path);
+        ensureActive(this.alive);
+        if (text === null) throw new Error("Note not found");
+        const note = parseNote(choice.path, text, false, true);
+        const projects = [...(this.p.notes ?? [])];
+        const target = projectTarget(note?.project);
+        if (target && !projects.some(item => item.type === "project-index" && item.file === target)) {
+          const candidates = await pathsIn(this.p.dirs, "^type:.*project-index", this.alive);
+          ensureActive(this.alive);
+          for (const path of candidates) {
+            if (path.split("/").pop().replace(/\.md$/i, "") !== target) continue;
+            try {
+              const text = await readTextFile(path);
+              ensureActive(this.alive);
+              const project = parseNote(path, text, true);
+              if (project?.type === "project-index") projects.push(project);
+            } catch { ensureActive(this.alive); }
+          }
+        }
+        const suggestion = suggestedSpaceName(this.space.name, note, projects);
+        if (suggestion) {
+          this.pendingLink = { path: choice.path, suggestion };
+          this.confirm("link-confirm");
+          return false;
+        }
+        await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
+      });
+    }
+    const name = this.input.value().trim();
+    if (!name) return;
+    if (this.promptKind === "project") return this.moveTo({ name, note: null }, false, cx);
+    if (this.promptKind === "rename") return this.perform(cx, () => renameWorkstream(this.space, name, this.p.dirs, this.alive));
+    return this.perform(cx, () => createWorkstream(name, this.project, this.alive));
+  }
+
+  perform(cx, work) {
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const done = await work();
+        if (!this.alive()) return;
+        if (done !== false) { this.close(); return; }
+      } catch (error) {
+        if (this.alive() || message(error).includes("could not roll back")) notify({ title: "Workstream update failed", body: message(error), level: "error" });
+      }
+      if (this.alive()) { this.busy = false; cx.notify(); }
+    });
+  }
+
+  render() {
+    const t = theme();
+    const list = this.view === "menu" ? this.menuItems() : this.view === "picker" ? this.filtered() : [];
+    this.at = Math.max(0, Math.min(this.at, list.length - 1));
+    const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" ? "New project" : "New workstream") : this.pickKind === "move" ? "Move to project" : "Link to Obsidian note";
+    const button = (id, label, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .bg(t.raised).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).on_click(action).child(label);
+    const row = (item, i) => h_flex().id(`workstreams-choice-${i}`).h(31).px(8).gap(8).items_center().rounded(7).cursor_pointer()
+      .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+      .when(this.view === "menu", el => el.on_click((_e, cx) => { this.at = i; this.submit(cx); }))
+      .child(div().flex_1().min_w(0).truncate().tooltip(item.relative ?? item.label).child(item.label))
+      .when(Boolean(item.detail), el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
+    const key = item => item.path ?? (item.project ? `project:${item.project.name}` : item.newProject ? "new-project" : item.own ? "own" : "tasks");
+    return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { this.close(); cx.stop_propagation(); return; }
+        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
+        if (!list.length) return;
+        if (e.key === "down") this.at = (this.at + 1) % list.length;
+        else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
+        else return;
+        this.scroll.scroll_to_item(this.at);
+        cx.stop_propagation(); cx.notify();
+      })
+      .when(this.view === "prompt" || this.view === "picker", el => el.child(div().pb(10).text_size(15).font_semibold().child(title))
+        .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)))
+      .when(this.view === "picker" && this.choices === null, el => el.child(div().pt(10).text_color(t.dim).child("Loading notes…")))
+      .when(Boolean(this.error), el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
+      .when(this.view === "menu", el => el.children(list.map(row)))
+      .when(this.view === "picker" && list.length > 0, el => el.child(div().relative().flex_1().min_h(0).max_h(380)
+        .child(v_virtual_list("workstreams-picker", list.length, 31, i => key(list[i]), range => list.slice(range.start, range.end).map((item, i) => row(item, range.start + i)))
+          .track_scroll(this.scroll).size_full().on_item_click((id, cx) => {
+            const index = list.findIndex(item => key(item) === id);
+            if (index >= 0) { this.at = index; this.submit(cx); }
+          }))
+        .child(Scrollbar.vertical("workstreams-picker").absolute().inset_0())))
+      .when(this.view === "confirm", el => el.child(div().text_size(15).font_semibold().child("Replace existing prefix?"))
+        .child(div().pt(10).child(`This note uses “${this.pendingPrefix.old}”. Replace it with “${this.project.name}”?`))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel", "Cancel", () => this.close()))
+          .child(button("workstreams-confirm", this.busy ? "Working…" : "Replace", (_e, cx) => this.submit(cx)))))
+      .when(this.view === "link-confirm", el => el.child(div().text_size(15).font_semibold().child(`Rename to “${this.pendingLink.suggestion}”?`))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep", "Keep name", (_e, cx) => this.linkChoice(false, cx)))
+          .child(button("workstreams-rename", "Rename", (_e, cx) => this.linkChoice(true, cx)))))
+      .when(this.view === "move-confirm", el => el.child(div().text_size(15).font_semibold().child(`Also rename to “${this.pendingMove}”?`))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep-move", "Keep name", (_e, cx) => this.moveChoice(false, cx)))
+          .child(button("workstreams-rename-move", "Rename", (_e, cx) => this.moveChoice(true, cx)))))
+      .when(this.view === "prompt", el => el.child(h_flex().pt(20).gap(8).justify_end()
+        .child(button("workstreams-cancel", "Cancel", () => this.close()))
+        .child(button("workstreams-save", this.busy ? "Working…" : "Continue", (_e, cx) => this.submit(cx)))));
+  }
+}

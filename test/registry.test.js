@@ -1,0 +1,116 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { editPrefix, editSpaces, groupSpaces, parseNote, registryEventMatches, suggestedSpaceName } from "../mods/workstreams/registry.js";
+
+test("adds a space without changing other frontmatter or the body", () => {
+  const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';
+  assert.equal(editSpaces(original, { add: "Pooling: fallback" }), '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\n  - "Pooling: fallback"\nother: value\n---\nBody\n');
+});
+
+test("removes and renames list entries while preserving comments", () => {
+  const original = '---\nherdr_spaces: # spaces\n  - old # explanation\n  - keep\n# outside\ntype: project-index\n---\nBody\n';
+  const renamed = editSpaces(original, { from: "old", to: "new: name" });
+  assert.equal(renamed, '---\nherdr_spaces: # spaces\n  - "new: name" # explanation\n  - keep\n# outside\ntype: project-index\n---\nBody\n');
+  assert.equal(editSpaces(renamed, { remove: "new: name" }), '---\nherdr_spaces: # spaces\n  # explanation\n  - keep\n# outside\ntype: project-index\n---\nBody\n');
+});
+
+test("creates frontmatter only when adding", () => {
+  assert.equal(editSpaces('Body\n', { add: 'A: work' }), '---\nherdr_spaces:\n  - "A: work"\n---\nBody\n');
+  assert.equal(editSpaces('Body\n', { remove: 'none' }), 'Body\n');
+});
+
+test("retains CRLF and unrelated bytes", () => {
+  const original = '---\r\ntype: project-index\r\nherdr_spaces:\r\n  - old\r\n---\r\nBody\r\n';
+  assert.equal(editSpaces(original, { from: 'old', to: 'new' }), '---\r\ntype: project-index\r\nherdr_spaces:\r\n  - "new"\r\n---\r\nBody\r\n');
+  assert.equal(editPrefix(original, 'A: B'), '---\r\ntype: project-index\r\nherdr_spaces:\r\n  - old\r\nherdr_prefix: "A: B"\r\n---\r\nBody\r\n');
+});
+
+test("converts inline lists, preserving their trailing comment", () => {
+  const original = '---\nherdr_spaces: [a, "b: c"] # keep\ntype: project-index\n---\n';
+  const changed = editSpaces(original, { add: "d" });
+  assert.equal(changed, '---\nherdr_spaces: # keep\n  - "a"\n  - "b: c"\n  - "d"\ntype: project-index\n---\n');
+  assert.deepEqual(parseNote('note.md', changed).spaces, ['a', 'b: c', 'd']);
+});
+
+test("rejects incomplete frontmatter and preserves prefix comments", () => {
+  assert.throws(() => editSpaces('---\ntitle: test\n', { add: 'x' }), /Incomplete frontmatter/);
+  assert.equal(editPrefix('---\nherdr_prefix: old # keep\n---\nbody', 'new'), '---\nherdr_prefix: "new" # keep\n---\nbody');
+});
+
+test("parses and edits zero-indented block lists without moving following fields", () => {
+  const original = '---\nherdr_spaces:\n- old # keep\n- other\ntype: project-index\n---\nbody\n';
+  assert.deepEqual(parseNote('n.md', original).spaces, ['old', 'other']);
+  const changed = editSpaces(original, { from: 'old', to: 'new' });
+  assert.equal(changed, '---\nherdr_spaces:\n- "new" # keep\n- other\ntype: project-index\n---\nbody\n');
+  assert.equal(editSpaces(changed, { add: 'third' }), '---\nherdr_spaces:\n- "new" # keep\n- other\n- "third"\ntype: project-index\n---\nbody\n');
+});
+
+test("rejects block scalars, continuations and incomplete inline lists", () => {
+  assert.throws(() => editPrefix('---\nherdr_prefix: |\n  old\n---\n', 'new'), /Cannot edit multiline herdr_prefix/);
+  assert.throws(() => editPrefix('---\nherdr_prefix: old\n  continuation\n---\n', 'new'), /Cannot edit multiline herdr_prefix/);
+  assert.throws(() => editSpaces('---\nherdr_spaces: [a,\n  b]\n---\n', { add: 'c' }), /Cannot edit multiline inline herdr_spaces/);
+  assert.throws(() => editSpaces('---\nherdr_spaces: ["a]b",\n  c]\n---\n', { add: 'd' }), /Cannot edit multiline inline herdr_spaces/);
+  assert.throws(() => editSpaces('---\nherdr_spaces: >\n  old\n---\n', { add: 'new' }), /Cannot edit a block scalar/);
+});
+
+test("preserves comments after apostrophes in plain YAML scalars", () => {
+  const original = "---\nherdr_spaces:\n  - Saje's work # explain\nherdr_prefix: Saje's group # comment\n---\n";
+  assert.equal(editSpaces(original, { from: "Saje's work", to: 'next' }), '---\nherdr_spaces:\n  - "next" # explain\nherdr_prefix: Saje\'s group # comment\n---\n');
+  assert.equal(editPrefix(original, 'next'), '---\nherdr_spaces:\n  - Saje\'s work # explain\nherdr_prefix: "next" # comment\n---\n');
+});
+
+test("groups arbitrary linked notes and strips emoji-free project prefixes", () => {
+  const project = parseNote('/project.md', '---\ntype: project-index\n---\n', true);
+  const linked = parseNote('/task.md', '---\nproject: "[[🎱 Project]]"\nherdr_spaces:\n  - "Project: work"\n---\n');
+  project.file = '🎱 Project';
+  const groups = groupSpaces([{ id: '1', name: 'Project: work' }, { id: '2', name: 'MAZE: one' }, { id: '3', name: 'misc' }], [project, linked]);
+  assert.equal(groups.find(group => group.name === '🎱 Project').items[0].label, 'work');
+  assert.equal(groups.find(group => group.name === 'MAZE').items[0].label, 'one');
+  assert.equal(groups.find(group => group.tasks).items[0].label, 'misc');
+});
+
+test("suggests a project prefix without silently renaming", () => {
+  const project = { type: 'project-index', file: '🎱 Pooling Project', prefix: 'Pooling' };
+  const task = { project: '[[🎱 Pooling Project|alias]]' };
+  assert.equal(suggestedSpaceName('fallback', task, [project]), 'Pooling: fallback');
+  assert.equal(suggestedSpaceName('Other: fallback', task, [project]), 'Pooling: fallback');
+  assert.equal(suggestedSpaceName('Pooling: fallback', task, [project]), null);
+  assert.equal(suggestedSpaceName('fallback', project, []), 'Pooling: fallback');
+  assert.equal(suggestedSpaceName('fallback', { ...project, prefix: null }, []), 'Pooling Project: fallback');
+  assert.equal(suggestedSpaceName('fallback', task, []), null);
+});
+
+test("explicit grouping overrides take precedence, including Tasks and own project", () => {
+  const note = parseNote('/linked.md', '---\nproject: "[[Original]]"\nherdr_spaces: ["Old: first", "Old: second", "solo"]\n---\n');
+  const spaces = [{ id: '1', name: 'Old: first' }, { id: '2', name: 'Old: second' }, { id: '3', name: 'solo' }];
+  const groups = groupSpaces(spaces, [note], { '1': 'Moved', '2': null, '3': 'solo' });
+  assert.equal(groups.find(group => group.name === 'Moved').items[0].moved, true);
+  assert.equal(groups.find(group => group.tasks).items[0].space.id, '2');
+  assert.equal(groups.find(group => group.name === 'solo').items[0].space.id, '3');
+  assert.equal(groupSpaces(spaces, [note]).find(group => group.name === 'Original').items.length, 3);
+});
+
+test("refuses multiline herdr_spaces without corrupting unrelated YAML", () => {
+  for (const value of ["herdr_spaces: foo\n  bar", 'herdr_spaces: "foo\n  bar"', "herdr_spaces:\n  - |\n    foo", "herdr_spaces:\n  - foo\n    bar", "herdr_spaces:\n- >-\n  foo"]) {
+    const text = `---\n${value}\nother: keep\n---\n`;
+    assert.throws(() => editSpaces(text, { add: "new" }), /Cannot edit multiline/);
+  }
+});
+
+test("project filenames provide an implicit prefix but explicit prefixes win", () => {
+  const project = parseNote('/🎱 Example.md', '---\ntype: project-index\n---\n', true);
+  const other = parseNote('/Other.md', '---\ntype: project-index\nherdr_prefix: Example\n---\n', true);
+  const spaces = [{ id: '1', name: 'Example: work' }];
+  assert.equal(groupSpaces(spaces, [project])[0].name, '🎱 Example');
+  assert.equal(groupSpaces(spaces, [project, other])[0].name, 'Other');
+});
+
+test("vault watcher ignores dot folders and unrelated files but honors overflow", () => {
+  assert.equal(registryEventMatches('/vault/', '/vault'), true);
+  assert.equal(registryEventMatches('/vault', '/vault/Projects/note.md'), true);
+  assert.equal(registryEventMatches('/vault', '/vault/.obsidian/workspace.json'), false);
+  assert.equal(registryEventMatches('/vault', '/vault/.trash/note.md'), false);
+  assert.equal(registryEventMatches('/vault', '/vault/Notes/.hidden/note.md'), false);
+  assert.equal(registryEventMatches('/vault', '/vault/image.png'), false);
+  assert.equal(registryEventMatches('/vault', '/vault-other/note.md'), false);
+});
