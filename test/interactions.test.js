@@ -9,6 +9,9 @@ const modules = {
     const state = () => globalThis.__workstreamsTest;
     export const spaces = () => state().spaces;
     export const machines = () => state().machines;
+    export const panes = () => state().panes ?? [];
+    export const terminals = () => state().terminals ?? [];
+    export const focused = () => state().focused ?? null;
     export const home = () => '/home';
     export const shared = key => state().shared[key];
     export const setShared = (key, value) => { state().shared[key] = value; };

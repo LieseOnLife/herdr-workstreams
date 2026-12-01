@@ -1,0 +1,46 @@
+// Herdr's shipped menu items, with one additional terminal action.
+export function menuItems(p, git, all, allPanes) {
+  p = p ?? {};
+  const tg = p.target ?? {};
+  switch (p.tab) {
+    case "pane": {
+      const term = all.find(t => t.address === tg.terminal);
+      const parent = term?.parent && all.find(t => t.address === term.parent);
+      const toProgram = term?.labels?.["herdr.right-click"] === "program";
+      const inTab = allPanes.some(pane => pane.pane === tg.pane);
+      return [
+        ...(inTab ? [
+          ["Rename", "pane.rename", { pane: tg.pane }],
+          ["Split right", "pane.split", { direction: "right", pane: tg.pane }],
+          ["Split down", "pane.split", { direction: "down", pane: tg.pane }],
+          ["Zoom", "pane.zoom", { pane: tg.pane }],
+        ] : []),
+        ...(term ? [toProgram
+          ? ["Use Herdr right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
+          : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }]] : []),
+        ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
+        ...(tg.terminal ? [["Move to workstream…", "workstreams.move-terminal", { terminal: tg.terminal }]] : []),
+        ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
+      ];
+    }
+    case "tab": return [
+      ["Rename", "tab.rename", { id: tg.id }],
+      ["New tab", "tab.new", { space: tg.space }],
+      ["Close", "tab.close", { id: tg.id }],
+    ];
+    case "space": return [
+      ["Rename", "space.rename", { id: tg.id }],
+      ...(git ? [["New worktree", "worktree", { space: tg.id, action: "new" }], ["Open worktree", "worktree", { space: tg.id, action: "open" }]] : []),
+      ...(git === "linked" ? [["Remove worktree", "worktree", { space: tg.id, action: "remove" }]] : []),
+      ["Close", "space.close", { id: tg.id }],
+    ];
+    default: return [
+      ["New space", "space.new", {}],
+      ["Keybinds", "app.help", {}],
+      ["Theme: graphite", "app.theme", { name: "graphite" }],
+      ["Theme: ink", "app.theme", { name: "ink" }],
+      ["Theme: moss", "app.theme", { name: "moss" }],
+      ["Theme: atom one dark", "app.theme", { name: "atom-one-dark" }],
+    ];
+  }
+}
