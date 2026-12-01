@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
+import { adjacentSpace, groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -133,6 +133,7 @@ export default class Workstreams extends View {
         const command = await nextCommand();
         if (command === "execute-terminal-move") { this.startTerminalMoves(cx); continue; }
         if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
+        else if (command === "next" || command === "prev") this.stepSpace(command === "next" ? 1 : -1);
       }
     });
     cx.timer.every(500, cx => {
@@ -419,6 +420,12 @@ export default class Workstreams extends View {
     }
   }
 
+  stepSpace(delta) {
+    const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
+    const id = adjacentSpace(this.sidebarOrder ?? [], current?.id, delta);
+    if (id) run("space.select", { id });
+  }
+
 
   terminalControls(element, address) {
     return element.on_mouse_down("left", (event) => {
@@ -659,6 +666,7 @@ export default class Workstreams extends View {
     groups.sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     const displayed = [];
+    const order = [];
     const rows = [];
     const visible = !checking() && window()?.visible;
     const allLocations = [], locationsBySpace = new Map(), requested = new Set();
@@ -686,6 +694,7 @@ export default class Workstreams extends View {
       for (const item of group.items) {
         const locations = locationsBySpace.get(item.space.id) ?? [];
         const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !isFolded, allLocations, orchestrators, all, project, pullOverrides);
+        order.push({ id: item.space.id, hidden: isFolded && !rail });
         if (isFolded && !rail) continue;
         const members = bySpace.get(item.space.id) ?? [];
         if (rail) {
@@ -722,6 +731,7 @@ export default class Workstreams extends View {
         rows.push(...pullRows);
       }
     }
+    this.sidebarOrder = order;
     const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
     if (!checking() && this.badge !== badge) { this.badge = badge; setBadge(badge); }
     if (!checking()) setAgentOrder(displayed);
