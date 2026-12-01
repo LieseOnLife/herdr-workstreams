@@ -294,17 +294,16 @@ export class WorkstreamDialog {
       { label: "Open on GitHub", action: "open-pr" },
     ];
     if (this.menu === "tasks") return [{ label: "New workstream…", action: "new" }];
-    if (this.menu === "project") return [
-      { label: "New workstream…", action: "new" },
-      ...(this.project.note ? [{ label: "Open note", action: "open-project" }] : [{ label: "Link to Obsidian note…", action: "link-project" }]),
-    ];
+    if (this.menu === "project") return this.project.note
+      ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
+      : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }];
     return [
+      ...(this.p.note ? [{ label: "Open note", action: "open-space" }] : []),
       { label: "Rename…", action: "rename" },
       { label: "Move to project…", action: "move" },
       ...(this.p.note ? [
         { label: "Change linked note…", action: "link" },
         { label: "Unlink note", action: "unlink" },
-        { label: "Open note", action: "open-space" },
       ] : [{ label: "Link to Obsidian note…", action: "link" }]),
       { label: "Close…", action: "close" },
     ];
