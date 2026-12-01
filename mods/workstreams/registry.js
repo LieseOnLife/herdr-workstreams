@@ -244,6 +244,17 @@ export function groupSpaces(spaces, notes, overrides = {}) {
   return [...groups.values()].sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
 }
 
+// The space `delta` steps from `current` in sidebar order, wrapping and skipping spaces
+// hidden in collapsed groups; null when no other space is visible.
+export function adjacentSpace(order, current, delta) {
+  const n = order.length, start = order.findIndex(entry => entry.id === current);
+  for (let step = 1; step <= n; step++) {
+    const i = start === -1 ? (delta > 0 ? step - 1 : n - step) : ((start + delta * step) % n + n) % n;
+    if (!order[i].hidden && order[i].id !== current) return order[i].id;
+  }
+  return null;
+}
+
 export function registryEventMatches(dir, path) {
   const base = dir.replace(/\/+$/, "") || "/";
   if (path === base) return true;

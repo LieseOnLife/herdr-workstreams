@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { editPrefix, editSpaces, groupSpaces, parseNote, registryEventMatches, suggestedSpaceName } from "../mods/workstreams/registry.js";
+import { adjacentSpace, editPrefix, editSpaces, groupSpaces, parseNote, registryEventMatches, suggestedSpaceName } from "../mods/workstreams/registry.js";
 
 test("adds a space without changing other frontmatter or the body", () => {
   const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';
@@ -146,4 +146,24 @@ test("vault watcher ignores dot folders and unrelated files but honors overflow"
   assert.equal(registryEventMatches('/vault', '/vault/Notes/.hidden/note.md'), false);
   assert.equal(registryEventMatches('/vault', '/vault/image.png'), false);
   assert.equal(registryEventMatches('/vault', '/vault-other/note.md'), false);
+});
+
+test("steps through spaces in sidebar order, wrapping and skipping collapsed groups", () => {
+  const order = [{ id: 'a' }, { id: 'b', hidden: true }, { id: 'c' }, { id: 'd' }];
+  assert.equal(adjacentSpace(order, 'a', 1), 'c');
+  assert.equal(adjacentSpace(order, 'c', -1), 'a');
+  assert.equal(adjacentSpace(order, 'd', 1), 'a');
+  assert.equal(adjacentSpace(order, 'a', -1), 'd');
+  // From a space inside a collapsed group, its neighbours in sidebar order.
+  assert.equal(adjacentSpace(order, 'b', 1), 'c');
+  assert.equal(adjacentSpace(order, 'b', -1), 'a');
+  // Current space not in the sidebar yet: start at the top or the bottom.
+  assert.equal(adjacentSpace(order, 'x', 1), 'a');
+  assert.equal(adjacentSpace(order, undefined, -1), 'd');
+});
+
+test("stays put when no other space is visible", () => {
+  assert.equal(adjacentSpace([], 'a', 1), null);
+  assert.equal(adjacentSpace([{ id: 'a' }], 'a', 1), null);
+  assert.equal(adjacentSpace([{ id: 'a' }, { id: 'b', hidden: true }], 'a', -1), null);
 });
