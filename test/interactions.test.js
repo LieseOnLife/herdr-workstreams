@@ -4,7 +4,7 @@ import { registerHooks } from "node:module";
 
 const modules = {
   "gpui-kit": 'export const div = () => {}',
-  "gpui-base": 'export const v_flex = () => {}, h_flex = () => {}, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = {}',
+  "gpui-base": 'export const v_flex = () => {}, h_flex = () => {}, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = { new: () => ({ release() {} }) }',
   herdr: `
     const state = () => globalThis.__workstreamsTest;
     export const spaces = () => state().spaces;
@@ -16,7 +16,7 @@ const modules = {
     export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 0, stdout: [...state().files.keys()].join('\\0') + '\\0', stderr: '' });
     export const readTextFile = async path => state().read ? state().read(path) : state().files.get(path) ?? null;
     export const writeTextFile = async (path, text, expected) => state().write(path, text, expected);
-    export const closeOverlay = () => {}, openOverlay = () => {}, notify = value => state().notifications.push(value), theme = () => ({});
+    export const closeOverlay = () => {}, openOverlay = spec => { state().overlays.push(spec); return 'overlay'; }, notify = value => state().notifications.push(value), theme = () => ({});
   `,
 };
 registerHooks({ resolve(specifier, context, next) {
@@ -32,7 +32,7 @@ function fixture() {
   const state = {
     spaces: [space], machines: [{ name: null, layout: "ready" }], shared: {},
     files: new Map([["/vault/a.md", original("old")], ["/vault/b.md", original("old")], ["/vault/unrelated.md", original("other")]]),
-    commands: [], writes: [], notifications: [],
+    commands: [], writes: [], notifications: [], overlays: [],
     run(name, args) { this.commands.push({ name, args, files: new Map(this.files) }); },
     async write(path, text, expected) {
       assert.equal(this.files.get(path), expected);
@@ -134,23 +134,30 @@ test("note picker marks and preselects the linked note", async () => {
   assert.equal(scrolled.at(-1), dialog.at);
 });
 
-test("changing the linked note replaces all old associations before suggesting a rename", async () => {
+test("changing a linked note waits for confirmation before replacing associations", async () => {
   const state = fixture();
   state.files.set("/vault/selected.md", '---\nproject: "[[Project]]"\n---\nbody\n');
+  let pending;
   const dialog = {
     busy: false, alive: () => true, view: "picker", pickKind: "note", at: 0, space,
     p: { note: { file: "a", path: "/vault/a.md" }, dirs: ["/vault"], notes: [{ file: "Project", type: "project-index" }] },
     filtered: () => [{ path: "/vault/selected.md" }],
-    perform(_cx, work) { return work(); }, confirm(view) { this.view = view; },
+    perform(_cx, work) { pending = work(); return pending; }, confirm(view) { this.view = view; },
   };
   assert.equal(await WorkstreamDialog.prototype.submit.call(dialog, {}), false);
+  assert.equal(state.files.get("/vault/a.md"), original("old"));
+  assert.equal(state.files.get("/vault/b.md"), original("old"));
+  assert.equal(state.files.get("/vault/selected.md"), '---\nproject: "[[Project]]"\n---\nbody\n');
+  assert.deepEqual(state.writes, []);
+  assert.equal(dialog.view, "link-confirm");
+  assert.equal(dialog.pendingLink.suggestion, "Project: old");
+  assert.deepEqual(dialog.pendingLink, { path: "/vault/selected.md", suggestion: "Project: old" });
+  assert.deepEqual(state.commands, []);
+  WorkstreamDialog.prototype.linkChoice.call(dialog, false, {});
+  await pending;
   assert.doesNotMatch(state.files.get("/vault/a.md"), /  - old/);
   assert.doesNotMatch(state.files.get("/vault/b.md"), /  - old/);
   assert.match(state.files.get("/vault/selected.md"), /"old"/);
-  assert.equal(dialog.view, "link-confirm");
-  assert.equal(dialog.pendingLink.suggestion, "Project: old");
-  assert.equal(dialog.pendingLink.linked, true);
-  assert.deepEqual(state.commands, []);
 });
 
 test("a failed replacement restores old links", async () => {
@@ -160,19 +167,67 @@ test("a failed replacement restores old links", async () => {
     if (path === "/vault/selected.md") throw new Error("write failed");
     return write.call(this, path, text, expected);
   };
-  await assert.rejects(linkWorkstream("old", "/vault/selected.md", ["/vault"]), /write failed/);
+  await assert.rejects(linkWorkstream(space, "/vault/selected.md", ["/vault"]), /write failed/);
   assert.equal(state.files.get("/vault/a.md"), original("old"));
   assert.equal(state.files.get("/vault/b.md"), original("old"));
+});
+
+test("linking refuses a disappeared space before scanning", async () => {
+  const state = fixture();
+  state.spaces = [];
+  state.exec = () => { throw new Error("unexpected scan"); };
+  await assert.rejects(linkWorkstream(space, "/vault/a.md", ["/vault"]), /no longer exists/);
+  assert.deepEqual(state.writes, []);
+});
+
+test("linking rolls back all notes if the space changes during writes", async () => {
+  const state = fixture(), write = state.write;
+  state.files.set("/vault/selected.md", "---\n---\nbody\n");
+  state.write = async function(path, text, expected) {
+    await write.call(this, path, text, expected);
+    if (this.writes.length === 1) this.spaces = [{ ...space, name: "renamed" }];
+  };
+  await assert.rejects(linkWorkstream(space, "/vault/selected.md", ["/vault"]), /name changed/);
+  assert.equal(state.files.get("/vault/a.md"), original("old"));
+  assert.equal(state.files.get("/vault/b.md"), original("old"));
+  assert.equal(state.files.get("/vault/selected.md"), "---\n---\nbody\n");
+});
+
+test("renaming after note selection changes both in one transaction", async () => {
+  const state = fixture();
+  state.files.set("/vault/selected.md", '---\nproject: "[[Project]]"\n---\nbody\n');
+  state.files.set("/vault/collision.md", original("Project: old"));
+  let pending;
+  const dialog = {
+    busy: false, alive: () => true, view: "picker", pickKind: "note", at: 0, space,
+    p: { note: { file: "a", path: "/vault/a.md" }, dirs: ["/vault"], notes: [{ file: "Project", type: "project-index" }] },
+    filtered: () => [{ path: "/vault/selected.md" }],
+    perform(_cx, work) { pending = work(); return pending; }, confirm(view) { this.view = view; },
+  };
+  await WorkstreamDialog.prototype.submit.call(dialog, {});
+  assert.deepEqual(state.writes, []);
+  WorkstreamDialog.prototype.linkChoice.call(dialog, true, {});
+  await pending;
+  assert.match(state.files.get("/vault/selected.md"), /"Project: old"/);
+  assert.doesNotMatch(state.files.get("/vault/a.md"), /  - old/);
+  assert.doesNotMatch(state.files.get("/vault/collision.md"), /Project: old/);
+  assert.equal(state.commands[0].name, "space.rename");
 });
 
 test("unlink asks first and removes the space from every note", async () => {
   const state = fixture();
   const dialog = {
     p: { note: { file: "a" }, dirs: ["/vault"] }, space, alive: () => true, busy: false,
-    confirm(view) { this.view = view; }, perform(_cx, work) { return work(); },
+    close() {}, open: WorkstreamDialog.prototype.open, perform(_cx, work) { return work(); },
   };
-  WorkstreamDialog.prototype.choose.call(dialog, "unlink", { notify() {} });
-  assert.equal(dialog.view, "unlink-confirm");
+  WorkstreamDialog.prototype.choose.call(dialog, "unlink", {});
+  const [overlay] = state.overlays;
+  assert.equal(overlay.kind, "dialog");
+  assert.equal(overlay.width, 440);
+  assert.equal(overlay.height, 180);
+  const confirm = new WorkstreamDialog(overlay.props, { focus_handle: () => ({ focus() {} }) });
+  assert.equal(confirm.view, "unlink-confirm");
+  dialog.view = confirm.view;
   assert.deepEqual(state.writes, []);
   await WorkstreamDialog.prototype.submit.call(dialog, {});
   assert.doesNotMatch(state.files.get("/vault/a.md"), /  - old/);

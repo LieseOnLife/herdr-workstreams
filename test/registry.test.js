@@ -96,6 +96,15 @@ test("project grouping ignores leading emoji and prefers the note's emoji for di
   assert.equal(suggestedSpaceName('other', linked, [note]), '🎱 FAFO: other');
 });
 
+test("emoji-only projects and prefixes remain distinct", () => {
+  const notes = [parseNote('/🔥.md', '---\ntype: project-index\nherdr_prefix: "🔥"\n---\n', true),
+    parseNote('/🧪.md', '---\ntype: project-index\nherdr_prefix: "🧪"\n---\n', true)];
+  const groups = groupSpaces([{ id: '1', name: '🔥: one' }, { id: '2', name: '🧪: two' }], notes);
+  assert.equal(groups.find(group => group.name === '🔥').items[0].label, 'one');
+  assert.equal(groups.find(group => group.name === '🧪').items[0].label, 'two');
+  assert.equal(groups.length, 2);
+});
+
 test("explicit emoji prefixes are used exactly for suggestions and matched without emoji", () => {
   const note = parseNote('/🎱 Pooling.md', '---\ntype: project-index\nherdr_prefix: "🧪 Pool"\n---\n', true);
   assert.equal(suggestedSpaceName('old', note, []), '🧪 Pool: old');

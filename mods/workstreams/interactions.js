@@ -173,15 +173,17 @@ export async function renameWorkstream(space, name, dirs, alive = active) {
   });
 }
 
-export async function linkWorkstream(name, selected, dirs, alive = active) {
-  const paths = await matchedNotes(dirs, [name], alive);
+export async function linkWorkstream(space, selected, dirs, alive = active) {
+  requireSpace(space);
+  const paths = await matchedNotes(dirs, [space.name], alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
     for (const path of paths) if (path !== selected) {
-      await updateNote(path, text => parseNote(path, text)?.spaces.includes(name) ? editSpaces(text, { remove: name }) : text, journal, alive);
+      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { remove: space.name }) : text, journal, alive);
       ensureActive(alive);
     }
-    await updateNote(selected, text => editSpaces(text, { add: name }), journal, alive);
+    await updateNote(selected, text => editSpaces(text, { add: space.name }), journal, alive);
+    requireSpace(space);
     ensureActive(alive);
   });
 }
@@ -267,6 +269,7 @@ export class WorkstreamDialog {
     else if (p.menu === "move") this.pick("move", cx);
     else if (p.menu === "move-new") this.prompt("project", cx);
     else if (p.menu === "pr-new") this.prompt("pr-new", cx);
+    else if (p.menu === "unlink") this.confirm("unlink-confirm");
     else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
   }
 
@@ -415,7 +418,7 @@ export class WorkstreamDialog {
 
   open(menu) {
     this.close();
-    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: ["new", "rename", "move-new", "pr-new"].includes(menu) ? 180 : 500,
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: ["new", "rename", "move-new", "pr-new", "unlink"].includes(menu) ? 180 : 500,
       props: { ...this.p, overlay: undefined, menu } });
   }
 
@@ -435,7 +438,7 @@ export class WorkstreamDialog {
       else this.perform(cx, () => startPrAgent(this.p.pr, this.p.repo, this.space, this.p.locations, null, this.alive));
       return;
     }
-    if (action === "unlink") { this.confirm("unlink-confirm"); cx.notify(); return; }
+    if (action === "unlink") { this.open("unlink"); return; }
     if (["new", "rename", "link", "link-project", "move"].includes(action)) {
       this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
     } else if (action === "close") { this.close(); run("space.close", { id: this.space.id }); }
@@ -471,11 +474,8 @@ export class WorkstreamDialog {
   linkChoice(rename, cx) {
     if (this.busy || !this.alive()) return;
     const { path, suggestion } = this.pendingLink;
-    if (this.pendingLink.linked) {
-      if (rename) this.perform(cx, () => renameWorkstream(this.space, suggestion, this.p.dirs, this.alive));
-      else this.close();
-    } else this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive)
-      : linkWorkstream(this.space.name, path, this.p.dirs, this.alive));
+    this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive)
+      : linkWorkstream(this.space, path, this.p.dirs, this.alive));
   }
 
   moveTo(project, own, cx) {
@@ -545,13 +545,12 @@ export class WorkstreamDialog {
           }
         }
         const suggestion = suggestedSpaceName(this.space.name, note, projects);
-        if (this.p.note) await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
         if (suggestion) {
-          this.pendingLink = { path: choice.path, suggestion, linked: Boolean(this.p.note) };
+          this.pendingLink = { path: choice.path, suggestion };
           this.confirm("link-confirm");
           return false;
         }
-        if (!this.p.note) await linkWorkstream(this.space.name, choice.path, this.p.dirs, this.alive);
+        await linkWorkstream(this.space, choice.path, this.p.dirs, this.alive);
       });
     }
     const name = this.input.value().trim();
