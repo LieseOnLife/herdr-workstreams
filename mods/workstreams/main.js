@@ -1,12 +1,12 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
+import { adjacentSpace, groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
-import { terminalSource } from "./movement.js";
+import { drainTerminalMoves, terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -127,14 +127,18 @@ export default class Workstreams extends View {
     if (checking()) return;
     this.scanRegistry(cx);
     for (const dir of this.dirs) this.watch(dir, cx);
+    this.startTerminalMoves(cx);
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
+        if (command === "execute-terminal-move") { this.startTerminalMoves(cx); continue; }
         if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
+        else if (command === "next" || command === "prev") this.stepSpace(command === "next" ? 1 : -1);
       }
     });
     cx.timer.every(500, cx => {
       const visible = Boolean(window()?.visible);
+      if (this.drag && !window()?.active) this.cancelDrag(cx);
       if (visible && !this.wasVisible) cx.notify();
       this.wasVisible = visible;
       this.pump(cx);
@@ -144,6 +148,19 @@ export default class Workstreams extends View {
       if (window()?.visible) this.scanRegistry(cx);
     });
     cx.timer.every(GLANCE_INTERVAL, cx => { if (window()?.visible) cx.notify(); });
+  }
+
+  startTerminalMoves(cx) {
+    const queue = shared("workstreams.terminalMoves");
+    if (this.drainingMoves || !Array.isArray(queue) || !queue.length) return;
+    this.drainingMoves = true;
+    cx.spawn(async cx => {
+      try { await drainTerminalMoves(cx); }
+      finally {
+        this.drainingMoves = false;
+        this.startTerminalMoves(cx);
+      }
+    });
   }
 
   watch(dir, cx) {
@@ -369,6 +386,7 @@ export default class Workstreams extends View {
     return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${state}` : "");
   }
   openDialog(menu, details = {}) {
+    this.cancelDrag();
     const popup = ["project", "space", "tasks", "pull", "terminal"].includes(menu);
     const menuRows = menu === "terminal" ? 1 : menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides());
@@ -402,10 +420,17 @@ export default class Workstreams extends View {
     }
   }
 
+  stepSpace(delta) {
+    const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
+    const id = adjacentSpace(this.sidebarOrder ?? [], current?.id, delta);
+    if (id) run("space.select", { id });
+  }
+
 
   terminalControls(element, address) {
     return element.on_mouse_down("left", (event) => {
       this.suppressClick = false;
+      this.hoveredDrop = null;
       this.drag = { terminal: address, start: event.position, moving: false, focus: focused() };
     }).on_mouse_down("right", (_event, cx) => {
       cx.stop_propagation();
@@ -441,7 +466,8 @@ export default class Workstreams extends View {
     this.drag = null;
     this.hoveredDrop = null;
     if (previous?.pane && panes().some(pane => pane.pane === previous.pane)) run("pane.focus", { pane: previous.pane });
-    cx.notify();
+    else if (previous && !previous.pane && previous.terminal && terminals().some(terminal => terminal.address === previous.terminal && terminal.state === "live")) run("pane.focus", { terminal: previous.terminal });
+    cx?.notify();
   }
 
   drop(cx) {
@@ -640,6 +666,7 @@ export default class Workstreams extends View {
     groups.sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     const displayed = [];
+    const order = [];
     const rows = [];
     const visible = !checking() && window()?.visible;
     const allLocations = [], locationsBySpace = new Map(), requested = new Set();
@@ -667,6 +694,7 @@ export default class Workstreams extends View {
       for (const item of group.items) {
         const locations = locationsBySpace.get(item.space.id) ?? [];
         const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !isFolded, allLocations, orchestrators, all, project, pullOverrides);
+        order.push({ id: item.space.id, hidden: isFolded && !rail });
         if (isFolded && !rail) continue;
         const members = bySpace.get(item.space.id) ?? [];
         if (rail) {
@@ -703,6 +731,7 @@ export default class Workstreams extends View {
         rows.push(...pullRows);
       }
     }
+    this.sidebarOrder = order;
     const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
     if (!checking() && this.badge !== badge) { this.badge = badge; setBadge(badge); }
     if (!checking()) setAgentOrder(displayed);
@@ -711,6 +740,7 @@ export default class Workstreams extends View {
     return v_flex().id("root").track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
       .on_window_mouse_move((event, cx) => this.dragMove(event, cx))
       .on_window_mouse_up("left", (_event, cx) => this.drop(cx))
+      .on_mouse_down_out((_event, cx) => this.cancelDrag(cx))
       .on_key_down((event, cx) => { if (event.key === "escape" && this.drag?.moving) { this.cancelDrag(cx); cx.stop_propagation(); } })
       .on_size_change((size, cx) => { this.width = size.width; if (rail !== (size.width < 160)) cx.notify(); })
       .child(h_flex().h(31).pl(rail ? 0 : 16).pr(rail ? 0 : 10).flex_none().items_center().gap(2)

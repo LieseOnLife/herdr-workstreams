@@ -18,6 +18,8 @@ Drag an agent or terminal row onto a workstream, or onto a project header to pic
 
 The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source workstream, so the dialog asks before doing so. A source that closes cannot be restored as the shown space.
 
+If a move fails after the terminal leaves its pane, the sidebar returns it to its source, recreating the source workstream if it closed. If recovery also fails, the error includes a command for keeping the still-running terminal again.
+
 The terminal menu reproduces Herdr's shipped menu, including terminals without tab panes, and adds the move action. When upgrading Herdr, compare it with the shipped `mods/menu` for new or changed items.
 
 ## Registry
@@ -56,6 +58,8 @@ Use `+` to name a space directly: `FAFO: herdr-mods` creates the FAFO group, whi
 Right-click a PR chip to jump to a matching top-level agent, start an OMP agent on the PR, move the PR to a workstream or project, reset its placement, or open it on GitHub. Matching uses both the repository and branch. A new agent starts in an existing worktree when available; otherwise it starts in the main checkout and is asked to create one. Project-level PRs start in a newly named workstream, and a PR pinned to the project moves to that workstream. Placement overrides affect only the selected PR, not its stack, and are removed when their workstream disappears or the PR has been merged for more than 30 days.
 
 Bind `workstreams.new`, `workstreams.rename`, and `workstreams.link` in `keys.json` (e.g. `"cmd-shift-n": "workstreams.new"` under `global`) to create a workstream, rename the current space, or link it to a note.
+
+`workstreams.next` and `workstreams.prev` step to the next or previous space in sidebar order, wrapping at the ends and skipping spaces in collapsed groups. Herdr's `space.next`/`space.prev` follow Herdr's own space order instead, so bind these in a `layout:<name>` section of the layout that shows this mod, e.g. `"layout:workstreams": { "cmd-alt-]": "workstreams.next", "cmd-alt-[": "workstreams.prev" }`; other layouts keep the built-in keys.
 
 The mod watches the registry directories and also rescans them once a minute. Git is queried for each pane's current branch and GitHub origin, including SSH aliases resolved through that machine's SSH config. Per repository, the most recent 40 open and 30 merged PRs are cached for 90 seconds; only open PRs include review and check details. A transient GitHub 5xx is retried once. Explicitly linked PRs outside those results remain clickable without a status. Unresolved review threads whose last comment came from someone else mark a PR ✍️; the tooltip gives the count. The badge counts distinct PRs needing a response or changes plus blocked orchestrators. If the thread query fails, the last known thread counts remain in place.
 
