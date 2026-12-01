@@ -7,9 +7,18 @@ A clickable sidebar for projects, Herdr spaces, their orchestrators, and pull re
 ```sh
 ./install.sh
 herdr-app check ~/.config/herdr-app/mods/workstreams
+herdr-app check ~/.config/herdr-app/mods/workstreams-menu
 ```
 
-The installer copies the mod into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copy; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout. A sidebar around 268–300 px wide works well; the mod does not modify layouts or key bindings.
+The installer copies both mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout and set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
+
+## Move windows
+
+Drag an agent or terminal row onto a workstream, or onto a project header to pick a workstream in that project. You can also right-click a row or a terminal and choose **Move to workstream…**. The picker groups existing workstreams like the sidebar and can create a new one. Shell panes appear alongside orchestrators so they can be moved too; subagents remain hidden.
+
+The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source workstream, so the dialog asks before doing so. A source that closes cannot be restored as the shown space.
+
+The terminal menu reproduces Herdr's shipped menu, including terminals without tab panes, and adds the move action. When upgrading Herdr, compare it with the shipped `mods/menu` for new or changed items.
 
 ## Registry
 

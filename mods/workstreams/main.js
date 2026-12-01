@@ -6,6 +6,7 @@ import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./gla
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -89,6 +90,9 @@ function statusOf(list) {
 export default class Workstreams extends View {
   init(_props, cx) {
     if (props()?.dialog) { this.dialog = new WorkstreamDialog(props(), cx); return; }
+    this.dragHandle = cx.focus_handle();
+    this.drag = null;
+    this.hoveredDrop = null;
     this.notes = [];
     this.places = {};
     this.paneBranches = new Map();
@@ -126,7 +130,7 @@ export default class Workstreams extends View {
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
-        if (["new", "rename", "link"].includes(command)) this.command(command);
+        if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
       }
     });
     cx.timer.every(500, cx => {
@@ -365,8 +369,8 @@ export default class Workstreams extends View {
     return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${state}` : "");
   }
   openDialog(menu, details = {}) {
-    const popup = ["project", "space", "tasks", "pull"].includes(menu);
-    const menuRows = menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
+    const popup = ["project", "space", "tasks", "pull", "terminal"].includes(menu);
+    const menuRows = menu === "terminal" ? 1 : menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
     for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
@@ -383,6 +387,12 @@ export default class Workstreams extends View {
   }
 
   command(command) {
+    if (command === "move-terminal") {
+      const terminal = shared("workstreams.moveTerminal");
+      setShared("workstreams.moveTerminal", null);
+      if (typeof terminal === "string") this.openDialog("terminal-pick", { terminal });
+      return;
+    }
     const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
     const group = groupSpaces(all, this.notes, projectOverrides()).find(group => group.items.some(item => item.space.id === current?.id));
     if (command === "new") this.openDialog("new");
@@ -393,8 +403,64 @@ export default class Workstreams extends View {
   }
 
 
+  terminalControls(element, address) {
+    return element.on_mouse_down("left", (event) => {
+      this.suppressClick = false;
+      this.drag = { terminal: address, start: event.position, moving: false, focus: focused() };
+    }).on_mouse_down("right", (_event, cx) => {
+      cx.stop_propagation();
+      this.openDialog("terminal", { terminal: address });
+    });
+  }
+
+  dropTarget(element, target) {
+    const source = this.drag?.moving ? terminalSource(this.drag.terminal, panes(), spaces()) : null;
+    const valid = !target.space || !source || (source.machine === target.space.machine && source.space?.id !== target.space.id);
+    const selected = valid && this.drag?.moving && this.hoveredDrop?.key === target.key;
+    return element.when(selected, el => el.bg(theme().selected)).on_hover((hovered, cx) => {
+      if (hovered && valid) this.hoveredDrop = target;
+      else if (this.hoveredDrop?.key === target.key) this.hoveredDrop = null;
+      if (this.drag?.moving) cx.notify();
+    });
+  }
+
+  dragMove(event, cx) {
+    if (!this.drag) return;
+    if (event.pressed_button !== "left") { this.cancelDrag(cx); return; }
+    if (!this.drag.moving && Math.hypot(event.position.x - this.drag.start.x, event.position.y - this.drag.start.y) >= 5) {
+      this.drag.moving = true;
+      this.suppressClick = true;
+      this.dragHandle.focus();
+      cx.notify();
+    }
+  }
+
+  cancelDrag(cx) {
+    if (!this.drag) return;
+    const previous = this.drag?.moving && this.drag.focus;
+    this.drag = null;
+    this.hoveredDrop = null;
+    if (previous?.pane && panes().some(pane => pane.pane === previous.pane)) run("pane.focus", { pane: previous.pane });
+    cx.notify();
+  }
+
+  drop(cx) {
+    const drag = this.drag, target = this.hoveredDrop;
+    this.cancelDrag(cx);
+    if (!drag?.moving || !target) return;
+    const source = terminalSource(drag.terminal, panes(), spaces());
+    if (target.space && (source.machine !== target.space.machine || source.space?.id === target.space.id)) return;
+    if (target.space) this.openDialog("terminal-destination", { terminal: drag.terminal, destination: target.space });
+    else this.openDialog("terminal-pick", { terminal: drag.terminal, filterGroup: target.group, project: target.project });
+  }
+
+  terminalClick(action) {
+    if (this.suppressClick) { this.suppressClick = false; return; }
+    action();
+  }
+
   projectRow(group, folded, t) {
-    return h_flex().id(group.tasks ? "project-tasks" : `project-name-${group.name}`).h(28).px(8).pt(4).flex_none().gap(5).items_center()
+    return this.dropTarget(h_flex().id(group.tasks ? "project-tasks" : `project-name-${group.name}`).h(28).px(8).pt(4).flex_none().gap(5).items_center()
       .rounded(7).text_size(11).font_medium().text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog(group.tasks ? "tasks" : "project", { project: { name: group.name, note: group.projectNote } }); })
@@ -406,29 +472,42 @@ export default class Workstreams extends View {
         setShared("workstreams.collapsed", [...keys]);
       })
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())
-      .child(div().flex_1().min_w(0).truncate().child(group.name));
+      .child(div().flex_1().min_w(0).truncate().child(group.name)), { key: `group:${group.name}`, group: group.name, project: group.tasks ? null : { name: group.name, note: group.projectNote } });
   }
 
   spaceRow(item, members, t) {
     const state = statusOf(members), space = item.space;
-    return h_flex().id(`space-${space.id}`).h(30).pl(16).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+    return this.dropTarget(h_flex().id(`space-${space.id}`).h(30).pl(16).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: space.id }))
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("space", { space, note: item.note }); })
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).tooltip(`${space.name}${item.moved ? " · moved" : ""}`).child(item.label))
-      .child(this.status(t, state));
+      .child(this.status(t, state)), { key: `space:${space.id}`, space });
   }
 
   agentRow(agent, terminal, t) {
     const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
     const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
-    return v_flex().id(`agent-${agent.address}`).pl(28).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
+    return this.terminalControls(v_flex().id(`agent-${agent.address}`).pl(28).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
       .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
-      .on_click(() => run("agent.focus", { terminal: agent.address }))
+      .on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
       .child(h_flex().h(24).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().tooltip(label).text_color(t.foreground).child(label))
         .child(this.status(t, agent.status)))
-      .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line)));
+      .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line))), agent.address);
+  }
+
+  shellRow(pane, terminal, space, t, rail = false) {
+    const label = pane.name || terminal?.name || pane.title || pane.terminal;
+    const row = h_flex().id(`terminal-${pane.terminal}`).h(rail ? 25 : 30).pl(rail ? 0 : 28).pr(rail ? 0 : 8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+      .when(pane.focused, el => el.bg(t.selected)).when(!pane.focused, el => el.hover(s => s.bg(t.hover)))
+      .tooltip(label).on_click(() => this.terminalClick(() => {
+        run("space.select", { id: space.id });
+        run("tab.select", { id: pane.tab });
+        run("pane.focus", { terminal: pane.terminal });
+      }))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(label));
+    return this.terminalControls(row, pane.terminal);
   }
 
   pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides) {
@@ -523,6 +602,14 @@ export default class Workstreams extends View {
       if (!bySpace.has(agent.space)) bySpace.set(agent.space, []);
       bySpace.get(agent.space).push(agent);
     }
+    const agentAddresses = new Set(orchestrators.map(agent => agent.address));
+    const shellsBySpace = new Map();
+    for (const pane of ps) {
+      const space = tabSpaces.get(pane.tab), terminal = terminalByAddress.get(pane.terminal);
+      if (!space || !pane.terminal || agentAddresses.has(pane.terminal) || terminal?.parent) continue;
+      if (!shellsBySpace.has(space.id)) shellsBySpace.set(space.id, []);
+      shellsBySpace.get(space.id).push(pane);
+    }
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
     const folded = new Set((Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
@@ -584,24 +671,25 @@ export default class Workstreams extends View {
         const members = bySpace.get(item.space.id) ?? [];
         if (rail) {
           const state = statusOf(members);
-          rows.push(h_flex().justify_center().flex_none().child(h_flex().id(`space-${item.space.id}`).w(32).h(28).items_center().justify_center().rounded(6).cursor_pointer()
+          rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(h_flex().id(`space-${item.space.id}`).w(32).h(28).items_center().justify_center().rounded(6).cursor_pointer()
             .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
             .tooltip(`${group.name} · ${item.space.name}${state ? ` · ${state}` : ""}${item.moved ? " · moved" : ""}`)
             .on_click(() => run("space.select", { id: item.space.id }))
             .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("space", { space: item.space, note: item.note }); })
             .child(div().text_color(t.muted).child(String(item.space.index)))
-            .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")))));
+            .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●"))), { key: `space:${item.space.id}`, space: item.space })));
           for (const agent of members) {
             displayed.push(agent.address);
             const terminal = terminalByAddress.get(agent.address);
             const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
-            rows.push(h_flex().justify_center().flex_none().child(h_flex().id(`agent-${agent.address}`).w(32).h(25).gap(2)
+            rows.push(h_flex().justify_center().flex_none().child(this.terminalControls(h_flex().id(`agent-${agent.address}`).w(32).h(25).gap(2)
               .items_center().justify_center().rounded(6).cursor_pointer()
               .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
-              .tooltip(`${label} · ${agent.status}`).on_click(() => run("agent.focus", { terminal: agent.address }))
+              .tooltip(`${label} · ${agent.status}`).on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
               .child(div().max_w(18).truncate().text_size(10).text_color(t.muted).child(label))
-              .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●"))));
+              .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●")), agent.address)));
           }
+          for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
           continue;
         }
         rows.push(this.spaceRow(solo ? { ...item, label: group.name } : item, members, t));
@@ -611,6 +699,7 @@ export default class Workstreams extends View {
           if (visible) this.requestGlance(agent, terminalByAddress.get(agent.address), item.space.machine);
           rows.push(this.agentRow(agent, terminalByAddress.get(agent.address), t));
         }
+        for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t));
         rows.push(...pullRows);
       }
     }
@@ -619,7 +708,10 @@ export default class Workstreams extends View {
     if (!checking()) setAgentOrder(displayed);
     const button = (id, text, tip, action) => div().id(id).h(26).px(5).flex_none().flex().items_center().justify_center().rounded(6)
       .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(action).child(text);
-    return v_flex().id("root").size_full().min_h(0).bg(t.chrome).text_size(13)
+    return v_flex().id("root").track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
+      .on_window_mouse_move((event, cx) => this.dragMove(event, cx))
+      .on_window_mouse_up("left", (_event, cx) => this.drop(cx))
+      .on_key_down((event, cx) => { if (event.key === "escape" && this.drag?.moving) { this.cancelDrag(cx); cx.stop_propagation(); } })
       .on_size_change((size, cx) => { this.width = size.width; if (rail !== (size.width < 160)) cx.notify(); })
       .child(h_flex().h(31).pl(rail ? 0 : 16).pr(rail ? 0 : 10).flex_none().items_center().gap(2)
         .when(!rail, el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Workstreams")))
