@@ -439,7 +439,7 @@ export default class Workstreams extends View {
   }
   openDialog(menu, details = {}) {
     this.cancelDrag();
-    const popup = ["project", "space", "pull", "terminal"].includes(menu);
+    const popup = ["add", "project", "space", "pull", "terminal"].includes(menu);
     const menuRows = popup ? WorkstreamDialog.prototype.menuItems.call({ menu, p: details, project: details.project }).length : 0;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides(), promotedProjects());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
@@ -890,7 +890,7 @@ export default class Workstreams extends View {
         .when(!rail, el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Workstreams")))
         .when(rail, el => el.justify_center())
         .child(button("github", rail ? "P" : "PRs", "Open GitHub pull requests", () => run("mod.open", { name: "github" })))
-        .child(button("new-space", "+", "New workstream", () => this.openDialog("new"))))
+        .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows));
   }
 

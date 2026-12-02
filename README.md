@@ -1,6 +1,6 @@
 # Workstreams for Herdr
 
-A clickable sidebar for projects, Herdr spaces, their orchestrators, and pull request stacks. It groups spaces using Obsidian frontmatter, shows agent status, and opens an agent, space, or pull request when clicked. Project headings collapse; the compact rail appears below 160 px. The PRs button opens the Herdr GitHub mod, and `+` starts a new space.
+A clickable sidebar for projects, Herdr spaces, their orchestrators, and pull request stacks. It groups spaces using Obsidian frontmatter, shows agent status, and opens an agent, space, or pull request when clicked. Project headings collapse; the compact rail appears below 160 px. The PRs button opens the Herdr GitHub mod, and **+ New** offers a new project, workstream (in a project or under any space), or task.
 
 ## Install
 

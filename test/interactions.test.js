@@ -27,7 +27,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createWorkstream, linkWorkstream, pendingRenames, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { createProject, createWorkstream, linkWorkstream, pendingRenames, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
 
@@ -557,6 +557,52 @@ test("any space's New workstream… nests under it; a main row uses its project 
   assert.equal(prefill({ parent: "Pooling: fallback" }, null), "Pooling: fallback: ");
   assert.equal(prefill({ parent: null }, { name: "🎱 CAVM Account Pooling", note: { type: "project-index", file: "🎱 CAVM Account Pooling", prefix: "Pooling" } }), "Pooling: ");
   assert.equal(prefill({}, null), "");
+});
+
+test("+ New offers a project, a workstream and a task, each opening its own dialog", () => {
+  const state = fixture();
+  const menu = WorkstreamDialog.prototype.menuItems.call({ menu: "add", p: {} });
+  assert.deepEqual(menu.map(item => [item.label, item.action]), [["New project…", "new-project"], ["New workstream…", "new-workstream"], ["New task…", "new-task"]]);
+  for (const { action } of menu) {
+    WorkstreamDialog.prototype.choose.call({ p: {}, open: WorkstreamDialog.prototype.open, close() {} }, action, {});
+    assert.equal(state.overlays.at(-1).props.menu, action);
+  }
+  assert.deepEqual(state.overlays.map(overlay => overlay.height), [180, 500, 180]);
+});
+
+test("New workstream… in a project or under a space prefills the right prefix", () => {
+  fixture();
+  const project = { name: "🎱 CAVM Account Pooling", note: { type: "project-index", file: "🎱 CAVM Account Pooling", prefix: "Pooling" } };
+  const pick = choice => {
+    const dialog = { p: { projects: [project], workstreams: [{ space: { id: "m", name: "MAZE enforce" }, group: "Tasks" }] }, inputFor(value) { this.value = value; },
+      filtered() { return this.choices; }, alive: () => true, prompt: WorkstreamDialog.prototype.prompt };
+    WorkstreamDialog.prototype.pick.call(dialog, "parent", { notify() {} });
+    dialog.view = "picker"; dialog.at = dialog.choices.findIndex(choice);
+    WorkstreamDialog.prototype.submit.call(dialog, { notify() {} });
+    return dialog;
+  };
+  const inProject = pick(choice => choice.project);
+  assert.deepEqual(inProject.choices.map(choice => [choice.label, choice.detail]), [["🎱 CAVM Account Pooling", "Project"], ["MAZE enforce", "Task"]]);
+  assert.equal(inProject.promptKind, "new");
+  assert.equal(inProject.value, "Pooling: ");
+  assert.equal(pick(choice => choice.space).value, "MAZE enforce: ");
+});
+
+test("a new project is a space that is its own project; a taken name is refused", async () => {
+  const state = fixture();
+  state.run = function(name, args) { this.commands.push({ name, args }); if (name === "space.new") this.spaces = [...this.spaces, { id: "new", name: args.name, machine: null }]; };
+  state.shared["workstreams.projects"] = { other: "Other" };
+  await createProject("FAFO", () => true, { sleep: async () => {} });
+  assert.deepEqual(state.commands, [{ name: "space.new", args: { name: "FAFO", folder: "/home" } }]);
+  assert.deepEqual(state.shared["workstreams.projects"], { other: "Other", new: "FAFO" });
+  await assert.rejects(createProject("FAFO", () => true), /already exists/);
+  assert.equal(state.commands.length, 1);
+});
+
+test("a new project whose space never appears says how to finish it", async () => {
+  const state = fixture();
+  await assert.rejects(createProject("Late", () => true, { sleep: async () => {} }), /Move to project… → Its own project/);
+  assert.equal(state.shared["workstreams.projects"], undefined);
 });
 
 test("moving a main or renaming a non-main never changes a project note's prefix", async () => {
