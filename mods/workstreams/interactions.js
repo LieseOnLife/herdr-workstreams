@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
-import { editPrefix, editSpaces, groupSpaces, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedPrefixName, suggestedSpaceName } from "./registry.js";
+import { editPrefix, editSpaces, groupSpaces, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName } from "./registry.js";
 import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
 import { availableWorkstreams, closesWorkstream, terminalSource } from "./movement.js";
 
@@ -570,7 +570,7 @@ export class WorkstreamDialog {
 
   filtered() {
     const query = (this.input?.value() ?? "").trim().toLowerCase();
-    return (this.choices ?? []).filter(choice => !query || `${choice.label} ${choice.detail ?? ""} ${choice.relative ?? ""}`.toLowerCase().includes(query));
+    return (this.choices ?? []).filter(choice => !query || `${choice.label} ${choice.detail ?? ""} ${choice.relative ?? ""} ${choice.space?.name ?? ""} ${choice.project?.note?.prefix ?? ""}`.toLowerCase().includes(query));
   }
 
   confirm(view) {
@@ -654,10 +654,11 @@ export class WorkstreamDialog {
     if (!this.alive()) return;
     const prefix = project && (project.note?.prefix || (project.note?.type === "project-index" ? project.note.file : project.name));
     const name = this.space.name;
-    const last = name.lastIndexOf(": ");
-    const suggestion = !own && project && name !== prefix && projectLabel(name) !== projectLabel(project.name)
-      ? name.startsWith(`${prefix}: `) && last > prefix.length ? `${prefix}: ${name.slice(last + 2)}` : suggestedPrefixName(name, prefix)
-      : null;
+    // Moved into a project, a space becomes `<prefix>: <its last segment>`: a nested one lifts to the top level.
+    const leaf = (name.match(/^.+:\s+(\S.*)$/)?.[1] ?? name).trim();
+    const next = prefix ? `${prefix}: ${leaf}` : null;
+    const isMain = [prefix, project?.name].some(value => value && projectLabel(value) === projectLabel(name));
+    const suggestion = !own && next && !isMain && projectLabel(next) !== projectLabel(name) ? next : null;
     this.pendingMove = { project, suggestion };
     if (suggestion) { this.confirm("move-confirm"); cx.notify(); }
     else this.moveChoice(false, cx);

@@ -174,6 +174,34 @@ test("moving a top-level workstream or its main to the same project does not sug
   }
 });
 
+test("a move into a project suggests <prefix>: <last segment> whatever prefix or emoji the space had", () => {
+  const project = { name: '🎱 Account Pooling', note: { file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pooling', spaces: [], links: [] } };
+  const suggest = (name, target = project) => {
+    fixture();
+    const dialog = { space: { id: 's', name, machine: null }, p: { notes: [] }, alive: () => true, confirm() {}, moveChoice() {}, close() {} };
+    WorkstreamDialog.prototype.moveTo.call(dialog, target, false, { notify() {} });
+    return dialog.pendingMove.suggestion;
+  };
+  assert.equal(suggest('🎱 Pooling: fallback: rms'), 'Pooling: rms');
+  assert.equal(suggest('Account Pooling: fallback: rms'), 'Pooling: rms');
+  assert.equal(suggest('Other: fallback: rms'), 'Pooling: rms');
+  assert.equal(suggest('Pooling: fallback:  rms'), 'Pooling: rms');
+  assert.equal(suggest('MAZE enforce'), 'Pooling: MAZE enforce');
+  for (const name of ['🎱 Pooling: rms', '🎱 Pooling', '🎱 Account Pooling']) assert.equal(suggest(name), null, name);
+  const emoji = { name: 'Account Pooling', note: { file: 'Account Pooling', type: 'project-index', prefix: '🎱 Pooling', spaces: [], links: [] } };
+  assert.equal(suggest('Pooling', emoji), null);
+  assert.equal(suggest('Pooling: fallback: rms', emoji), '🎱 Pooling: rms');
+  assert.equal(suggest('Pooling: rms', emoji), null);
+});
+
+test("pickers find a project's main by its space name or note prefix", () => {
+  const dialog = { input: { value: () => 'cavm' }, choices: [
+    { label: '🎱 Cloud Account Vending (project)', space: { name: 'CAVM' } },
+    { label: 'Cloud Account Vending', project: { note: { prefix: 'CAVM' } } },
+    { label: 'Rituals', space: { name: 'Rituals' } }] };
+  assert.deepEqual(WorkstreamDialog.prototype.filtered.call(dialog).map(choice => choice.label), ['🎱 Cloud Account Vending (project)', 'Cloud Account Vending']);
+});
+
 test("note picker marks and preselects the linked note", async () => {
   fixture();
   const scrolled = [];
