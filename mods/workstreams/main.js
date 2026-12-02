@@ -5,7 +5,7 @@ import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, 
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { pendingRenames, projectOverrides, promotedProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
@@ -770,7 +770,7 @@ export default class Workstreams extends View {
     }
     const groups = groupSpaces(ss, this.notes, overrides, promotedProjects());
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) this.promote(groups, ss, cx);
-    if (!checking()) reconcilePrPlacements(ss);
+    if (!checking()) { reconcilePrPlacements(ss); reconcilePendingProjects(ss); }
     const savedPulls = shared("workstreams.prs");
     const pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
     if (!checking()) {

@@ -172,21 +172,39 @@ export async function createWorkstream(name, _project, alive = active) {
   run("space.new", { name, folder: home() });
 }
 
-// A new project is a space that is its own project, so it shows as one before it has a note.
-export async function createProject(name, alive = active, cx = null) {
+// A new project is a local space that is its own project, so it shows as one before it has a note.
+// space.new returns before the space reaches spaces(), so the override waits in
+// `workstreams.pendingProjects` until reconcilePendingProjects sees it; closing the dialog can't lose it.
+export function createProject(name, notes = [], alive = active) {
   ensureActive(alive);
   requireLocalLayout();
-  if (spaces().some(space => space.name === name)) throw new Error(`A space named "${name}" already exists`);
-  const before = new Set(spaces().map(space => space.id));
-  run("space.new", { name, folder: home() });
-  for (let tries = 0; tries < 50; tries++) {
-    const created = spaces().find(space => !before.has(space.id) && space.name === name);
-    if (created) { setShared("workstreams.projects", { ...projectOverrides(), [created.id]: name }); return; }
-    if (!cx) break;
-    await cx.sleep(100);
-    ensureActive(alive);
+  const label = projectLabel(name);
+  if (spaces().some(space => projectLabel(space.name) === label)) throw new Error(`A space named "${name}" already exists`);
+  if (Object.values(projectOverrides()).some(project => typeof project === "string" && projectLabel(project) === label)
+      || notes.some(note => (note.type === "project-index" && projectLabel(note.file) === label) || (note.prefix && projectLabel(note.prefix) === label)))
+    throw new Error(`"${name}" is already a project; use New workstream… in it`);
+  const saved = shared("workstreams.pendingProjects");
+  const pending = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  setShared("workstreams.pendingProjects", { ...pending, [name]: { previous: spaces().map(space => space.id), expires: Date.now() + 60000 } });
+  try { run("space.new", { name, folder: home(), machine: "" }); }
+  catch (error) { setShared("workstreams.pendingProjects", pending); throw error; }
+  reconcilePendingProjects(spaces());
+}
+
+export function reconcilePendingProjects(all, now = Date.now()) {
+  const saved = shared("workstreams.pendingProjects");
+  if (!saved || typeof saved !== "object" || Array.isArray(saved) || !Object.keys(saved).length) return;
+  const pending = { ...saved };
+  let overrides = null, changed = false;
+  for (const [name, request] of Object.entries(saved)) {
+    const live = request?.expires > now && Array.isArray(request.previous);
+    const matches = live ? all.filter(space => !space.machine && space.name === name && !request.previous.includes(space.id)) : [];
+    if (live && matches.length !== 1) continue;
+    if (matches.length === 1) (overrides ??= { ...projectOverrides() })[matches[0].id] = name;
+    delete pending[name]; changed = true;
   }
-  throw new Error(`"${name}" was created as a task; right-click it → Move to project… → Its own project`);
+  if (overrides) setShared("workstreams.projects", overrides);
+  if (changed) setShared("workstreams.pendingProjects", pending);
 }
 
 function renameSpace(space, name, followOwn = true) {
@@ -744,7 +762,7 @@ export class WorkstreamDialog {
     if (!name) return;
     if (this.promptKind === "terminal-new") return this.requestTerminalMove({ name }, cx);
     if (this.promptKind === "project") return this.moveTo({ name, note: null }, false, cx);
-    if (this.promptKind === "new-project") return this.perform(cx, cx => createProject(name, this.alive, cx));
+    if (this.promptKind === "new-project") return this.perform(cx, () => createProject(name, this.p.notes ?? [], this.alive));
     if (this.promptKind === "new-task") return this.perform(cx, () => createWorkstream(name, null, this.alive));
     if (this.promptKind === "pr-new") return this.perform(cx, () => startPrAgent(this.p.pr, this.p.repo, null, this.p.locations, name, this.alive, this.project));
     if (this.promptKind === "rename") return this.perform(cx, () => renameWorkstream(this.space, name, this.p.dirs, this.alive, this.p.notes));

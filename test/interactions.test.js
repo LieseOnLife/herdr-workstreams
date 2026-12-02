@@ -27,7 +27,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createProject, createWorkstream, linkWorkstream, pendingRenames, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { createProject, createWorkstream, linkWorkstream, pendingRenames, reconcilePendingProjects, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
 
@@ -588,21 +588,46 @@ test("New workstream… in a project or under a space prefills the right prefix"
   assert.equal(pick(choice => choice.space).value, "MAZE enforce: ");
 });
 
-test("a new project is a space that is its own project; a taken name is refused", async () => {
+test("a new project is a local space that is its own project", () => {
   const state = fixture();
   state.run = function(name, args) { this.commands.push({ name, args }); if (name === "space.new") this.spaces = [...this.spaces, { id: "new", name: args.name, machine: null }]; };
   state.shared["workstreams.projects"] = { other: "Other" };
-  await createProject("FAFO", () => true, { sleep: async () => {} });
-  assert.deepEqual(state.commands, [{ name: "space.new", args: { name: "FAFO", folder: "/home" } }]);
+  createProject("FAFO", [], () => true);
+  assert.deepEqual(state.commands, [{ name: "space.new", args: { name: "FAFO", folder: "/home", machine: "" } }]);
   assert.deepEqual(state.shared["workstreams.projects"], { other: "Other", new: "FAFO" });
-  await assert.rejects(createProject("FAFO", () => true), /already exists/);
-  assert.equal(state.commands.length, 1);
+  assert.deepEqual(state.shared["workstreams.pendingProjects"], {});
 });
 
-test("a new project whose space never appears says how to finish it", async () => {
+test("a new project's override lands when its space appears, even after the dialog closed", () => {
   const state = fixture();
-  await assert.rejects(createProject("Late", () => true, { sleep: async () => {} }), /Move to project… → Its own project/);
+  createProject("Late", [], () => true);
   assert.equal(state.shared["workstreams.projects"], undefined);
+  assert.ok(state.shared["workstreams.pendingProjects"].Late);
+  const remote = { id: "ws/late", name: "Late", machine: "ws" }, local = { id: "late", name: "Late", machine: null };
+  reconcilePendingProjects([space, remote]);
+  assert.equal(state.shared["workstreams.projects"], undefined);
+  reconcilePendingProjects([space, remote, local]);
+  assert.deepEqual(state.shared["workstreams.projects"], { late: "Late" });
+  assert.deepEqual(state.shared["workstreams.pendingProjects"], {});
+});
+
+test("a pending project that never appears expires without an override", () => {
+  const state = fixture();
+  state.shared["workstreams.pendingProjects"] = { Gone: { previous: [], expires: 1 } };
+  reconcilePendingProjects([space, { id: "g", name: "Gone", machine: null }], 2);
+  assert.equal(state.shared["workstreams.projects"], undefined);
+  assert.deepEqual(state.shared["workstreams.pendingProjects"], {});
+});
+
+test("a new project can't take a space's, project's or note prefix's name, emoji or not", () => {
+  const state = fixture();
+  state.spaces = [space, { id: "e", name: "🎱 Foo", machine: null }];
+  state.shared["workstreams.projects"] = { x: "🧪 FAFO" };
+  const notes = [{ type: "project-index", file: "🎱 CAVM Account Pooling", prefix: "Pooling" }, { type: "project-index", file: "📽️ Transfer" }];
+  assert.throws(() => createProject("Foo", notes), /space named "Foo"/);
+  for (const name of ["FAFO", "Pooling", "CAVM Account Pooling", "Transfer"]) assert.throws(() => createProject(name, notes), /already a project/);
+  assert.equal(state.commands.length, 0);
+  assert.equal(state.shared["workstreams.pendingProjects"], undefined);
 });
 
 test("moving a main or renaming a non-main never changes a project note's prefix", async () => {
