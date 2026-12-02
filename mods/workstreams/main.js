@@ -1,11 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { adjacentSpace, groupSpaces, parseNote, projectLabel, promotions, registryEventMatches, reparentName, treeOrder, treeStatus } from "./registry.js";
+import { adjacentSpace, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, treeOrder, treeStatus } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { pendingRenames, projectOverrides, reconcilePrPlacements, registryPaths, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { pendingRenames, projectOverrides, promotedProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
@@ -226,20 +226,47 @@ export default class Workstreams extends View {
     for (const [id, request] of this.promoting) {
       if (!all.some(space => space.id === id && space.name === request.original) || request.expires <= now) this.promoting.delete(id);
     }
-    if (!this.registryReady || this.registryBusy) return;
+    if (!this.registryReady || this.registryBusy || shared("workstreams.dialog")) return;
     const saved = shared("workstreams.renaming"), pending = pendingRenames(all, now);
     if (saved && Object.keys(saved).length !== Object.keys(pending).length) setShared("workstreams.renaming", pending);
     const locked = new Set(Object.values(pending).flatMap(request => request.ids));
-    for (const change of promotions(groups)) {
+    const promoted = promotedProjects();
+    let next = promoted;
+    for (const group of groups) {
+      const main = mainItem(group), key = projectLabel(group.name);
+      if (main && !Object.prototype.hasOwnProperty.call(next, key)) next = { ...next, [key]: main.space.id };
+    }
+    if (next !== promoted) setShared("workstreams.promoted", next);
+    const candidates = promotions(groups);
+    if (!candidates.length) return;
+    const reserved = new Set(all.map(space => space.name));
+    for (const change of candidates) {
       const group = groups.find(item => item.items.some(member => member.space.id === change.space.id));
-      if (group.items.some(item => this.promoting.has(item.space.id) || locked.has(item.space.id))) continue;
+      const failed = shared("workstreams.promotionFailures")?.[change.space.id];
+      if (Object.prototype.hasOwnProperty.call(next, projectLabel(group.name)) || reserved.has(change.name)
+          || (failed?.from === change.space.name && failed?.to === change.name)
+          || group.items.some(item => this.promoting.has(item.space.id) || locked.has(item.space.id))) continue;
+      reserved.add(change.name);
       const request = { original: change.space.name, expires: Infinity };
       this.promoting.set(change.space.id, request);
       cx.spawn(async cx => {
-        const ready = () => { const layouts = machines(); return !checking() && layouts.length > 0 && layouts.every(machine => machine.layout === "ready"); };
-        try { await renameWorkstream(change.space, change.name, this.dirs, ready, this.notes, null, false); }
-        catch (error) { notify({ title: "Couldn't promote workstream", body: String(error?.message ?? error), level: "error" }); }
-        finally { request.expires = Date.now() + 60000; cx.notify(); }
+        const ready = () => { const layouts = machines(); return !checking() && !shared("workstreams.dialog") && layouts.length > 0 && layouts.every(machine => machine.layout === "ready"); };
+        let completed = false;
+        try {
+          await renameWorkstream(change.space, change.name, this.dirs, ready, this.notes, null, false);
+          rememberProject(group.name, change.space.id);
+          completed = true;
+        } catch (error) {
+          if (ready()) {
+            const failures = shared("workstreams.promotionFailures") ?? {};
+            setShared("workstreams.promotionFailures", { ...failures, [change.space.id]: { from: change.space.name, to: change.name } });
+            notify({ title: "Couldn't promote workstream", body: String(error?.message ?? error), level: "error" });
+          }
+        } finally {
+          if (!completed && !ready()) this.promoting.delete(change.space.id);
+          else request.expires = Date.now() + 60000;
+          cx.notify();
+        }
       });
     }
   }
@@ -413,8 +440,8 @@ export default class Workstreams extends View {
   openDialog(menu, details = {}) {
     this.cancelDrag();
     const popup = ["project", "space", "tasks", "pull", "terminal"].includes(menu);
-    const menuRows = menu === "terminal" ? 1 : menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : 9;
-    const groups = groupSpaces(spaces(), this.notes, projectOverrides());
+    const menuRows = popup ? WorkstreamDialog.prototype.menuItems.call({ menu, p: details, project: details.project }).length : 0;
+    const groups = groupSpaces(spaces(), this.notes, projectOverrides(), promotedProjects());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
     for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
       projects.push({ name: note.file, note });
@@ -437,7 +464,7 @@ export default class Workstreams extends View {
       return;
     }
     const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
-    const group = groupSpaces(all, this.notes, projectOverrides()).find(group => group.items.some(item => item.space.id === current?.id));
+    const group = groupSpaces(all, this.notes, projectOverrides(), promotedProjects()).find(group => group.items.some(item => item.space.id === current?.id));
     if (command === "new") this.openDialog("new");
     else if (current) {
       const item = group?.items.find(item => item.space.id === current.id);
@@ -463,16 +490,21 @@ export default class Workstreams extends View {
     });
   }
 
-  dropTarget(element, target) {
+  validDrop(target) {
+    if (this.drag?.space) return Boolean(target.space && !this.containsNode(this.drag.node, target.space.id)
+      && reparentName(this.drag.space, target.space, this.drag.parent));
     const source = this.drag?.moving && this.drag.terminal ? terminalSource(this.drag.terminal, panes(), spaces()) : null;
-    const spaceDrag = this.drag?.space;
-    const inside = (node, id) => node.item.space.id === id || node.children.some(child => inside(child, id));
-    const valid = spaceDrag ? Boolean(target.space && !inside(this.drag.node, target.space.id)
-      && reparentName(spaceDrag, target.space, this.drag.parent))
-      : !target.space || !source || (source.machine === target.space.machine && source.space?.id !== target.space.id);
-    const selected = valid && this.drag?.moving && this.hoveredDrop?.key === target.key;
+    return !target.space || !source || (source.machine === target.space.machine && source.space?.id !== target.space.id);
+  }
+
+  containsNode(node, id) {
+    return node.item.space.id === id || node.children.some(child => this.containsNode(child, id));
+  }
+
+  dropTarget(element, target) {
+    const selected = this.validDrop(target) && this.drag?.moving && this.hoveredDrop?.key === target.key;
     return element.when(selected, el => el.bg(theme().selected)).on_hover((hovered, cx) => {
-      if (hovered && valid) this.hoveredDrop = target;
+      if (hovered && this.drag?.moving && this.validDrop(target)) this.hoveredDrop = target;
       else if (this.hoveredDrop?.key === target.key) this.hoveredDrop = null;
       if (this.drag?.moving) cx.notify();
     });
@@ -503,7 +535,8 @@ export default class Workstreams extends View {
     const drag = this.drag, target = this.hoveredDrop;
     this.cancelDrag(cx);
     if (!drag?.moving || !target) return;
-    if (drag.space && target.space) {
+    if (drag.space) {
+      if (!target.space || this.containsNode(drag.node, target.space.id)) return;
       const name = reparentName(drag.space, target.space, drag.parent);
       if (!name) return;
       cx.spawn(async () => {
@@ -538,15 +571,17 @@ export default class Workstreams extends View {
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none());
   }
 
-  projectRow(group, folded, t) {
+  projectRow(group, folded, t, rail = false) {
     const key = projectLabel(group.name);
-    return this.dropTarget(h_flex().id(`project-name-${group.name}`).h(45).px(8).pt(4).flex_none().gap(6).items_center()
-      .rounded(7).text_size(20).line_height("26px").font_black().text_color(t.accent).cursor_pointer().hover(s => s.bg(t.hover))
-      .tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
+    const row = h_flex().id(`project-name-${group.name}`).flex_none().items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
+      .when(rail, el => el.w(48).h(28).gap(2).justify_center().text_size(11))
+      .when(!rail, el => el.h(45).px(8).pt(4).gap(6).text_size(20).line_height("26px").font_black())
+      .text_color(t.accent).tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote } }); })
       .on_click(() => this.toggleFold(key))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())
-      .child(div().flex_1().min_w(0).truncate().child(group.name)), { key: `group:${group.name}`, group: group.name, project: { name: group.name, note: group.projectNote } });
+      .child(div().min_w(0).truncate().when(!rail, el => el.flex_1()).child(rail ? key.slice(0, 1) : group.name));
+    return this.dropTarget(row, { key: `group:${group.name}`, group: group.name, project: { name: group.name, note: group.projectNote } });
   }
 
   spaceControls(element, entry, group, project) {
@@ -712,7 +747,7 @@ export default class Workstreams extends View {
       const entries = Object.entries(overrides).filter(([id]) => ids.has(id));
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
-    const groups = groupSpaces(ss, this.notes, overrides);
+    const groups = groupSpaces(ss, this.notes, overrides, promotedProjects());
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) this.promote(groups, ss, cx);
     if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
@@ -755,16 +790,15 @@ export default class Workstreams extends View {
     for (const group of groups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const entries = treeOrder(group, folded);
-      if (!entries.length && project) {
+      if (project && !mainItem(group)) {
         const closed = folded.has(projectLabel(group.name));
-        if (!rail) rows.push(this.projectRow(group, closed, t));
+        if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
         rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides));
       }
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
         const locations = locationsBySpace.get(item.space.id) ?? [];
-        const effectiveItem = item.note || !entry.inheritedNote ? item : { ...item, note: entry.inheritedNote };
-        const pullRows = this.pullRows(effectiveItem, locations, t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth);
+        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth);
         const projectPullRows = project && depth === 0
           ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
         order.push({ id: item.space.id, hidden });

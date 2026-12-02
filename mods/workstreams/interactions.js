@@ -15,12 +15,26 @@ export const projectOverrides = () => {
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
 
+export const promotedProjects = () => {
+  const stored = shared("workstreams.promoted");
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+};
+
+export function rememberProject(name, id) {
+  if (!name) return;
+  const key = projectLabel(name), saved = promotedProjects();
+  if (!Object.prototype.hasOwnProperty.call(saved, key)) setShared("workstreams.promoted", { ...saved, [key]: id });
+}
+
+const activeRenames = new Map();
+
 // A rename is visible in the model asynchronously, after its command returns.
 export function pendingRenames(all, now = Date.now()) {
   const saved = shared("workstreams.renaming");
   if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
-  return Object.fromEntries(Object.entries(saved).filter(([, request]) => request.expires > now && (request.running
-    || request.changes.some(change => all.some(space => space.id === change.id && space.name !== change.name)))));
+  return Object.fromEntries(Object.entries(saved).filter(([id, request]) => request.expires > now && (request.running
+    ? activeRenames.get(id) === request.started
+    : request.changes.some(change => all.some(space => space.id === change.id && space.name !== change.name)))));
 }
 
 export function showWorkstreamOverlay(spec) {
@@ -169,7 +183,7 @@ function renameSpace(space, name, followOwn = true) {
 export async function renameWorkstream(space, name, dirs, alive = active, notes = [], destination = null, cascade = true, linkTo = null) {
   if (name === space.name) return;
   requireSpace(space);
-  const groups = groupSpaces(spaces(), notes, projectOverrides());
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects());
   const group = groups.find(item => item.items.some(member => member.space.id === space.id));
   const findNode = nodes => {
     for (const node of nodes) {
@@ -183,13 +197,16 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   const main = cascade && group && mainItem(group)?.space.id === space.id;
   const prefix = main ? group.prefix || space.name : space.name;
   const changes = node && cascade ? subtreeRenames(node, name, prefix) : [{ space, name }];
-  const prefixNotes = notes.filter(note => note.type === "project-index" && (note.prefix === space.name
-    || (main && note.path === group.projectNote?.path && note.prefix === group.prefix)
-    || (!note.prefix && projectLabel(note.file) === projectLabel(space.name))));
+  const projectNote = group?.projectNote;
+  const prefixNotes = main && !destination && !linkTo && !/:\s/.test(name) && projectNote?.type === "project-index"
+    && (projectNote.prefix ? group.prefix && projectLabel(projectNote.prefix) === projectLabel(group.prefix)
+      : projectLabel(projectNote.file) === projectLabel(space.name)) ? [projectNote] : [];
+  if (main) rememberProject(group.name, space.id);
   const pending = pendingRenames(spaces());
   const ids = group && !group.tasks ? group.items.map(item => item.space.id) : [space.id];
   if (Object.values(pending).some(item => item.ids.some(id => ids.includes(id)))) throw new Error("A workstream in this project is already being renamed");
   const request = { started: Date.now(), ids, running: true, expires: Date.now() + 300000, changes: changes.map(change => ({ id: change.space.id, name: change.name })) };
+  activeRenames.set(space.id, request.started);
   setShared("workstreams.renaming", { ...pending, [space.id]: request });
   let completed = false, startedCommands = false;
   try {
@@ -255,9 +272,10 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     if (current[space.id]?.started === request.started) {
       const next = { ...current };
       if (!completed && !startedCommands) delete next[space.id];
-      else next[space.id] = { ...request, running: !completed, expires: Date.now() + 60000 };
+      else next[space.id] = { ...request, running: false, changes: completed ? request.changes : changes.map(change => ({ id: change.space.id, name: change.space.name })), expires: Date.now() + 60000 };
       setShared("workstreams.renaming", next);
     }
+    if (activeRenames.get(space.id) === request.started) activeRenames.delete(space.id);
   }
 }
 
@@ -536,7 +554,7 @@ export class WorkstreamDialog {
     if (["new", "rename", "link", "link-project", "move"].includes(action)) {
       this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
     } else if (action === "close") {
-      const group = groupSpaces(spaces(), this.p.notes ?? [], projectOverrides()).find(item => item.items.some(member => member.space.id === this.space.id));
+      const group = groupSpaces(spaces(), this.p.notes ?? [], projectOverrides(), promotedProjects()).find(item => item.items.some(member => member.space.id === this.space.id));
       const hasChildren = nodes => nodes.some(node => node.item.space.id === this.space.id ? node.children.length > 0 : hasChildren(node.children));
       if (group && hasChildren(spaceTree(group))) { notify({ title: "Can't close workstream", body: "Move or close its children first.", level: "error" }); return; }
       this.close(); run("space.close", { id: this.space.id });
@@ -572,25 +590,40 @@ export class WorkstreamDialog {
 
   linkChoice(rename, cx) {
     if (this.busy || !this.alive()) return;
-    const { path, suggestion } = this.pendingLink;
-    this.perform(cx, () => rename ? renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive, this.p.notes)
-      : linkWorkstream(this.space, path, this.p.dirs, this.alive));
+    const { path, suggestion, projectName } = this.pendingLink;
+    this.perform(cx, async () => {
+      if (rename) await renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive, this.p.notes);
+      else {
+        await linkWorkstream(this.space, path, this.p.dirs, this.alive);
+        rememberProject(projectName, this.space.id);
+      }
+    });
   }
 
   moveTo(project, own, cx) {
     if (!this.alive()) return;
-    const overrides = projectOverrides();
-    setShared("workstreams.projects", { ...overrides, [this.space.id]: project?.name ?? null });
     const prefix = project && (project.note?.prefix || (project.note?.type === "project-index" ? project.note.file : project.name));
     const suggestion = !own && project ? suggestedPrefixName(this.space.name, prefix) : null;
-    if (suggestion) { this.pendingMove = suggestion; this.confirm("move-confirm"); cx.notify(); }
-    else this.close();
+    this.pendingMove = { project, suggestion };
+    if (suggestion) { this.confirm("move-confirm"); cx.notify(); }
+    else this.moveChoice(false, cx);
   }
 
   moveChoice(rename, cx) {
     if (this.busy || !this.alive()) return;
-    if (!rename) { this.close(); return; }
-    this.perform(cx, () => renameWorkstream(this.space, this.pendingMove, this.p.dirs, this.alive, this.p.notes));
+    const { project, suggestion } = this.pendingMove;
+    if (!rename) {
+      const group = groupSpaces(spaces(), this.p.notes ?? [], projectOverrides(), promotedProjects()).find(item => item.items.some(member => member.space.id === this.space.id));
+      if (group && mainItem(group)?.space.id === this.space.id) rememberProject(group.name, this.space.id);
+      if (project) rememberProject(project.name, this.space.id);
+      setShared("workstreams.projects", { ...projectOverrides(), [this.space.id]: project?.name ?? null });
+      this.close();
+      return;
+    }
+    this.perform(cx, async () => {
+      await renameWorkstream(this.space, suggestion, this.p.dirs, this.alive, this.p.notes, project.name);
+      rememberProject(project.name, this.space.id);
+    });
   }
 
   requestTerminalMove(destination, cx) {
@@ -667,7 +700,7 @@ export class WorkstreamDialog {
         }
         const suggestion = suggestedSpaceName(this.space.name, note, projects);
         if (suggestion) {
-          this.pendingLink = { path: choice.path, suggestion };
+          this.pendingLink = { path: choice.path, suggestion, projectName: note?.type === "project-index" ? note.file : target };
           this.confirm("link-confirm");
           return false;
         }
@@ -750,7 +783,7 @@ export class WorkstreamDialog {
       .when(this.view === "link-confirm", el => el.child(div().text_size(15).font_semibold().child(`Rename to “${this.pendingLink.suggestion}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep", "Keep name", (_e, cx) => this.linkChoice(false, cx)))
           .child(button("workstreams-rename", "Rename", (_e, cx) => this.linkChoice(true, cx)))))
-      .when(this.view === "move-confirm", el => el.child(div().text_size(15).font_semibold().child(`Also rename to “${this.pendingMove}”?`))
+      .when(this.view === "move-confirm", el => el.child(div().text_size(15).font_semibold().child(`Also rename to “${this.pendingMove.suggestion}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep-move", "Keep name", (_e, cx) => this.moveChoice(false, cx)))
           .child(button("workstreams-rename-move", "Rename", (_e, cx) => this.moveChoice(true, cx)))))
       .when(this.view === "unlink-confirm", el => el.child(div().text_size(15).font_semibold().child(`Unlink from “${this.p.note.file}”?`))

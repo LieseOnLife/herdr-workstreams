@@ -116,8 +116,8 @@ test("new projects keep their emoji and moves suggest that emoji in the prefix",
   const state = fixture();
   const dialog = { space, alive: () => true, confirm(view) { this.view = view; }, close() {} };
   WorkstreamDialog.prototype.moveTo.call(dialog, { name: "🧪 FAFO", note: null }, false, { notify() {} });
-  assert.deepEqual(state.shared["workstreams.projects"], { s1: "🧪 FAFO" });
-  assert.equal(dialog.pendingMove, "🧪 FAFO: old");
+  assert.equal(state.shared["workstreams.projects"], undefined);
+  assert.equal(dialog.pendingMove.suggestion, "🧪 FAFO: old");
   assert.equal(dialog.view, "move-confirm");
 });
 
@@ -156,13 +156,14 @@ test("changing a linked note waits for confirmation before replacing association
   assert.deepEqual(state.writes, []);
   assert.equal(dialog.view, "link-confirm");
   assert.equal(dialog.pendingLink.suggestion, "Project: old");
-  assert.deepEqual(dialog.pendingLink, { path: "/vault/selected.md", suggestion: "Project: old" });
+  assert.deepEqual(dialog.pendingLink, { path: "/vault/selected.md", suggestion: "Project: old", projectName: "Project" });
   assert.deepEqual(state.commands, []);
   WorkstreamDialog.prototype.linkChoice.call(dialog, false, {});
   await pending;
   assert.doesNotMatch(state.files.get("/vault/a.md"), /  - old/);
   assert.doesNotMatch(state.files.get("/vault/b.md"), /  - old/);
   assert.match(state.files.get("/vault/selected.md"), /"old"/);
+  assert.deepEqual(state.shared["workstreams.promoted"], { Project: "s1" });
 });
 
 test("a failed replacement restores old links", async () => {
@@ -544,4 +545,71 @@ test("a main space keeps both workstream and project menu actions", () => {
   assert.ok(menu.some(item => item.action === 'link-project'));
   assert.ok(menu.some(item => item.action === 'link'));
   assert.ok(menu.some(item => item.action === 'rename'));
+});
+
+test("moving a main or renaming a non-main never changes a project note's prefix", async () => {
+  const project = { path: '/vault/project.md', type: 'project-index', file: 'Project', prefix: 'Pool', spaces: [], links: [] };
+  const originalNote = '---\ntype: project-index\nherdr_prefix: Pool\n---\n';
+  for (const mode of ['reparent', 'link', 'non-main', 'promotion', 'colon', 'tab']) {
+    const state = fixture();
+    const parent = { id: 'p', name: 'Pool', machine: null }, child = { id: 'c', name: 'Pool: child', machine: null };
+    state.spaces = [parent, child];
+    state.files = new Map([['/vault/project.md', originalNote], ['/vault/link.md', '---\n---\n']]);
+    if (mode === 'non-main') state.shared['workstreams.projects'] = { p: null };
+    const source = mode === 'promotion' ? child : parent;
+    await renameWorkstream(source, mode === 'colon' ? 'Q: Pool' : mode === 'tab' ? 'Q:\tPool' : 'Other', ['/vault'], undefined, [project], mode === 'reparent' ? 'Q' : null, mode !== 'promotion', mode === 'link' ? '/vault/link.md' : null);
+    assert.equal(state.files.get('/vault/project.md'), originalNote, mode);
+  }
+});
+
+test("move choice commits only after confirmation and preserves an explicit keep", async () => {
+  const state = fixture();
+  const project = { name: 'P', note: null };
+  let closed = false;
+  const dialog = { space, p: { notes: [], dirs: ['/vault'] }, alive: () => true,
+    confirm(view) { this.view = view; }, close() { closed = true; }, moveChoice: WorkstreamDialog.prototype.moveChoice };
+  WorkstreamDialog.prototype.moveTo.call(dialog, project, false, { notify() {} });
+  assert.equal(state.shared['workstreams.projects'], undefined);
+  assert.equal(state.shared['workstreams.promoted'], undefined);
+  WorkstreamDialog.prototype.moveChoice.call(dialog, false, {});
+  assert.equal(closed, true);
+  assert.deepEqual(state.shared['workstreams.projects'], { s1: 'P' });
+  assert.deepEqual(state.shared['workstreams.promoted'], { P: 's1' });
+  assert.deepEqual(state.commands, []);
+});
+
+test("abandoned running rename guards do not survive a restart", () => {
+  const state = fixture();
+  state.shared['workstreams.renaming'] = { stale: { started: 1, running: true, expires: Date.now() + 300000, ids: ['s1'], changes: [{ id: 's1', name: 'new' }] } };
+  assert.deepEqual(pendingRenames(state.spaces), {});
+});
+
+test("a failed cascade clears the running guard while rollback propagates", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'c', name: 'P: child', machine: null }];
+  state.files = new Map();
+  state.run = function(name, args) {
+    if (args.id === 'c') throw new Error('unavailable');
+    this.commands.push({ name, args });
+  };
+  await assert.rejects(renameWorkstream(state.spaces[0], 'Q', ['/vault']), /unavailable/);
+  assert.equal(state.shared['workstreams.renaming'].p.running, false);
+  state.spaces[0] = { ...state.spaces[0], name: 'Q' };
+  assert.ok(pendingRenames(state.spaces).p);
+  state.spaces[0] = { ...state.spaces[0], name: 'P' };
+  assert.deepEqual(pendingRenames(state.spaces), {});
+});
+
+test("confirmed rename moves the workstream without an early override", async () => {
+  const state = fixture();
+  let pending;
+  const dialog = { space, p: { notes: [], dirs: ['/vault'] }, alive: () => true,
+    confirm() {}, close() {}, perform(_cx, work) { pending = work(); }, moveChoice: WorkstreamDialog.prototype.moveChoice };
+  WorkstreamDialog.prototype.moveTo.call(dialog, { name: 'P', note: null }, false, { notify() {} });
+  assert.equal(state.shared['workstreams.projects'], undefined);
+  WorkstreamDialog.prototype.moveChoice.call(dialog, true, {});
+  await pending;
+  assert.deepEqual(state.commands.map(command => command.args.name), ['P: old']);
+  assert.deepEqual(state.shared['workstreams.projects'], { s1: 'P' });
+  assert.deepEqual(state.shared['workstreams.promoted'], { P: 's1' });
 });

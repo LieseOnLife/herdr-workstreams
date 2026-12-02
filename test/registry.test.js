@@ -250,3 +250,37 @@ test("a moved, differently prefixed member does not redefine its project's prefi
   assert.equal(group.items[0].label, 'Other: work');
   assert.deepEqual(promotions([group]), [{ space: member, name: 'Project' }]);
 });
+
+test("non-prefixed children can themselves have named descendants", () => {
+  const spaces = [{ id: 'p', name: 'P' }, { id: 'a', name: 'External' }, { id: 'b', name: 'External: child' }];
+  const group = groupSpaces(spaces, [], { a: 'P', b: 'P' })[0];
+  const entries = treeOrder(group, new Set());
+  assert.deepEqual(entries.map(entry => [entry.item.label, entry.depth]), [['P', 0], ['External', 1], ['child', 2]]);
+  assert.deepEqual(subtreeRenames(entries[1], 'Moved').map(change => change.name), ['Moved', 'Moved: child']);
+});
+
+test("rename cascades match either main or note prefix without an emoji", () => {
+  const note = parseNote('/🎱 Account Pooling.md', '---\ntype: project-index\nherdr_prefix: Pool\n---\n', true);
+  const spaces = [{ id: 'p', name: 'Account Pooling' }, { id: 'a', name: '🎱 Pool: child' },
+    { id: 'b', name: 'Pool: child: leaf' }, { id: 'c', name: 'Account Pooling: direct' }];
+  const root = spaceTree(groupSpaces(spaces, [note])[0])[0];
+  assert.deepEqual(subtreeRenames(root, 'New Pool', 'Pool').map(change => change.name),
+    ['New Pool', 'New Pool: child', 'New Pool: child: leaf', 'New Pool: direct']);
+});
+
+test("previously promoted projects remain headers when their main leaves", () => {
+  const space = { id: 'a', name: 'P: remaining' };
+  assert.equal(groupSpaces([space], [])[0].tasks, true);
+  const group = groupSpaces([space], [], {}, { P: 'old-main' })[0];
+  assert.equal(group.tasks, false);
+  assert.equal(mainItem(group), null);
+  assert.deepEqual(treeOrder(group, new Set()).map(entry => [entry.depth, entry.hidden]), [[1, false]]);
+  assert.equal(treeOrder(group, new Set(['P']))[0].hidden, true);
+});
+
+test("nested names with whitespace separators follow parent renames", () => {
+  const spaces = [{ id: 'p', name: 'P' }, { id: 'a', name: 'P:\tchild' }, { id: 'b', name: 'P:\tchild: leaf' }];
+  const group = groupSpaces(spaces, [])[0], entries = treeOrder(group, new Set());
+  assert.deepEqual(entries.map(entry => [entry.item.label, entry.depth]), [['P', 0], ['child', 1], ['leaf', 2]]);
+  assert.deepEqual(subtreeRenames(entries[0], 'Q').map(change => change.name), ['Q', 'Q:\tchild', 'Q:\tchild: leaf']);
+});

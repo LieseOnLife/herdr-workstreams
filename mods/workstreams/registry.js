@@ -200,7 +200,7 @@ export function suggestedPrefixName(name, prefix) {
   return `${prefix}: ${name.replace(/^.+?:\s+/, "")}`;
 }
 
-export function groupSpaces(spaces, notes, overrides = {}) {
+export function groupSpaces(spaces, notes, overrides = {}, promoted = {}) {
   const prefixes = new Map(), matches = new Map(), projects = new Map();
   for (const note of notes) if (note.type === "project-index") {
     const key = projectLabel(note.file), existing = projects.get(key);
@@ -253,7 +253,7 @@ export function groupSpaces(spaces, notes, overrides = {}) {
   const result = [], tasks = groups.get("\0tasks") ?? { name: "Tasks", tasks: true, projectNote: null, items: [] };
   for (const group of groups.values()) {
     if (group.tasks) continue;
-    if (!group.explicit && group.items.length === 1) {
+    if (!group.explicit && group.items.length === 1 && !Object.prototype.hasOwnProperty.call(promoted, projectLabel(group.name))) {
       const item = group.items[0];
       tasks.items.push({ ...item, label: item.space.name });
     } else result.push(group);
@@ -282,24 +282,26 @@ export function promotions(groups) {
 // Keep each item's original order while attaching only existing name ancestors.
 export function spaceTree(group) {
   if (group.tasks) return group.items.map(item => ({ item, children: [] }));
-  const main = mainItem(group) ?? group.items[0];
-  if (!main) return [];
-  const root = { item: main, children: [] }, nodes = new Map();
+  const main = mainItem(group), roots = [], nodes = new Map();
   for (const item of group.items) {
-    if (item === main || item.label === item.space.name) continue;
-    if (!nodes.has(item.label)) nodes.set(item.label, { item, children: [] });
+    const key = projectLabel(item.space.name);
+    if (!nodes.has(key)) nodes.set(key, { item, children: [] });
   }
+  const root = main && nodes.get(projectLabel(main.space.name));
+  if (root) roots.push(root);
   for (const item of group.items) {
     if (item === main) continue;
-    const node = nodes.get(item.label)?.item === item ? nodes.get(item.label) : { item, children: [] };
-    const cut = item.label.lastIndexOf(": ");
-    const parent = item.label !== item.space.name && cut >= 0 ? nodes.get(item.label.slice(0, cut)) : null;
+    const existing = nodes.get(projectLabel(item.space.name));
+    const node = existing.item === item ? existing : { item, children: [] };
+    const split = item.space.name.match(/^(.*):\s+(.+)$/);
+    const parent = split ? nodes.get(projectLabel(split[1])) : null;
     if (parent && parent !== node) {
-      node.item = { ...item, label: item.label.slice(cut + 2) };
+      node.item = { ...item, label: split[2] };
       parent.children.push(node);
-    } else root.children.push(node);
+    } else if (root) root.children.push(node);
+    else roots.push(node);
   }
-  return [root];
+  return roots;
 }
 
 export function treeOrder(group, folded) {
@@ -311,7 +313,8 @@ export function treeOrder(group, folded) {
     order.push({ ...node, depth, hidden, parent, closed, inheritedNote });
     for (const child of node.children) visit(child, depth + 1, hidden || closed, node, note);
   };
-  for (const node of spaceTree(group)) visit(node, 0, false, null, group.tasks ? null : group.projectNote);
+  const hasMain = !group.tasks && Boolean(mainItem(group));
+  for (const node of spaceTree(group)) visit(node, group.tasks || hasMain ? 0 : 1, !group.tasks && !hasMain && folded.has(projectLabel(group.name)), null, group.tasks ? null : group.projectNote);
   return order;
 }
 
@@ -330,11 +333,20 @@ export function treeStatus(node, bySpace, descendants = false) {
 
 // Rename a whole named subtree; non-prefix members retain their own names.
 export function subtreeRenames(node, name, prefix = node.item.space.name) {
-  const changes = [];
+  const changes = [], prefixes = new Set([prefix, node.item.space.name].map(projectLabel));
   const visit = current => {
     const space = current.item.space;
     if (current === node) changes.push({ space, name });
-    else if (space.name.startsWith(`${prefix}: `)) changes.push({ space, name: name + space.name.slice(prefix.length) });
+    else {
+      const separators = /:\s+/g;
+      let separator;
+      while ((separator = separators.exec(space.name))) {
+        if (prefixes.has(projectLabel(space.name.slice(0, separator.index)))) {
+          changes.push({ space, name: name + space.name.slice(separator.index) });
+          break;
+        }
+      }
+    }
     for (const child of current.children) visit(child);
   };
   visit(node);
