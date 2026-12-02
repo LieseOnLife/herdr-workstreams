@@ -27,7 +27,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createWorkstream, linkWorkstream, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { createWorkstream, linkWorkstream, pendingRenames, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
 
@@ -205,7 +205,7 @@ test("renaming after note selection changes both in one transaction", async () =
   let pending;
   const dialog = {
     busy: false, alive: () => true, view: "picker", pickKind: "note", at: 0, space,
-    p: { note: { file: "a", path: "/vault/a.md" }, dirs: ["/vault"], notes: [{ file: "Project", type: "project-index" }] },
+    p: { note: { file: "a", path: "/vault/a.md" }, dirs: ["/vault"], notes: [{ file: "Project", type: "project-index", spaces: [], links: [] }] },
     filtered: () => [{ path: "/vault/selected.md" }],
     perform(_cx, work) { pending = work(); return pending; }, confirm(view) { this.view = view; },
   };
@@ -417,4 +417,131 @@ test("moving and resetting a PR preserves other placements", () => {
   assert.deepEqual(state.shared["workstreams.prs"], { "org/repo#8": { project: "Other" }, "org/repo#7": { space: "s1" } });
   WorkstreamDialog.prototype.placePr.call(dialog, null);
   assert.deepEqual(state.shared["workstreams.prs"], { "org/repo#8": { project: "Other" } });
+});
+
+test("renaming a parent updates descendant spaces, linked notes and the project prefix", async () => {
+  const state = fixture();
+  const parent = { id: 'p', name: 'Pool', machine: null };
+  const child = { id: 'c', name: 'Pool: child', machine: null };
+  const grandchild = { id: 'g', name: 'Pool: child: leaf', machine: null };
+  state.spaces = [parent, child, grandchild];
+  state.files = new Map([
+    ['/vault/project.md', '---\ntype: project-index\nherdr_prefix: Pool\nherdr_spaces: [Pool]\n---\n'],
+    ['/vault/child.md', original('Pool: child')],
+    ['/vault/leaf.md', original('Pool: child: leaf')],
+  ]);
+  const note = { path: '/vault/project.md', type: 'project-index', file: 'Project', prefix: 'Pool', spaces: ['Pool'], links: [] };
+  await renameWorkstream(parent, 'New Pool', ['/vault'], undefined, [note]);
+  assert.deepEqual(state.commands.map(command => command.args.name), ['New Pool', 'New Pool: child', 'New Pool: child: leaf']);
+  assert.match(state.files.get('/vault/project.md'), /herdr_prefix: "New Pool"/);
+  assert.match(state.files.get('/vault/child.md'), /New Pool: child/);
+  assert.match(state.files.get('/vault/leaf.md'), /New Pool: child: leaf/);
+});
+
+test("reparenting moves descendants and their associations to the target project", async () => {
+  const state = fixture();
+  const parent = { id: 'p', name: 'P', machine: null };
+  const child = { id: 'c', name: 'P: a', machine: null };
+  const leaf = { id: 'l', name: 'P: a: leaf', machine: null };
+  state.spaces = [parent, child, leaf];
+  state.files = new Map([['/vault/child.md', original('P: a')], ['/vault/leaf.md', original('P: a: leaf')]]);
+  await renameWorkstream(child, 'Q: a', ['/vault'], undefined, [], 'Q');
+  assert.deepEqual(state.commands.map(command => command.args.name), ['Q: a', 'Q: a: leaf']);
+  assert.deepEqual(state.shared['workstreams.projects'], { c: 'Q', l: 'Q' });
+  assert.match(state.files.get('/vault/leaf.md'), /Q: a: leaf/);
+});
+
+test("closing a parent is refused while it has children", () => {
+  const state = fixture();
+  const parent = { id: 'p', name: 'P', machine: null };
+  state.spaces = [parent, { id: 'c', name: 'P: child', machine: null }];
+  let closed = false;
+  const dialog = { p: { notes: [], hasChildren: true }, space: parent, close() { closed = true; } };
+  assert.match(WorkstreamDialog.prototype.menuItems.call({ menu: 'space', ...dialog }).at(-1).label, /children first/);
+  WorkstreamDialog.prototype.choose.call(dialog, 'close', {});
+  assert.equal(closed, false);
+  assert.match(state.notifications[0].body, /children first/);
+  assert.deepEqual(state.commands, []);
+});
+
+test("inherited notes can be opened but not unlinked as the child's own note", () => {
+  const menu = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: { inheritedNote: { path: '/vault/parent.md' } } });
+  assert.equal(menu[0].action, 'open-space');
+  assert.ok(menu.some(item => item.action === 'link'));
+  assert.ok(!menu.some(item => item.action === 'unlink'));
+});
+
+test("renaming a named main updates children using the project's distinct prefix", async () => {
+  const state = fixture();
+  const main = { id: 'p', name: 'Account Pooling', machine: null };
+  const child = { id: 'c', name: 'Pool: fallback', machine: null };
+  state.spaces = [main, child];
+  state.files = new Map([['/vault/project.md', '---\ntype: project-index\nherdr_prefix: Pool\n---\n']]);
+  const note = { path: '/vault/project.md', file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pool', spaces: [], links: [] };
+  await renameWorkstream(main, 'New Pool', ['/vault'], undefined, [note]);
+  assert.deepEqual(state.commands.map(command => command.args.name), ['New Pool', 'New Pool: fallback']);
+  assert.match(state.files.get('/vault/project.md'), /herdr_prefix: "New Pool"/);
+});
+
+test("renaming a prefix-only project retargets its explicit member overrides", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'c', name: 'P: child', machine: null }];
+  state.shared['workstreams.projects'] = { p: 'P', c: 'P' };
+  await renameWorkstream(state.spaces[0], 'Q', ['/vault']);
+  assert.deepEqual(state.shared['workstreams.projects'], { p: 'Q', c: 'Q' });
+  assert.deepEqual(state.commands.map(command => command.args.name), ['Q', 'Q: child']);
+});
+
+test("a later subtree rename failure restores earlier names, notes and overrides", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'c', name: 'P: child', machine: null }];
+  state.files = new Map([['/vault/child.md', original('P: child')]]);
+  state.shared['workstreams.projects'] = { p: 'P', c: 'P' };
+  state.run = function(name, args) {
+    if (args.id === 'c') throw new Error('machine unavailable');
+    this.commands.push({ name, args });
+  };
+  await assert.rejects(renameWorkstream(state.spaces[0], 'Q', ['/vault']), /machine unavailable/);
+  assert.deepEqual(state.commands.map(command => command.args.name), ['Q', 'P']);
+  assert.deepEqual(state.shared['workstreams.projects'], { p: 'P', c: 'P' });
+  assert.equal(state.files.get('/vault/child.md'), original('P: child'));
+});
+
+test("renaming an implicitly prefixed project preserves its note association", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'Pool', machine: null }, { id: 'c', name: 'Pool: child', machine: null }];
+  state.files = new Map([['/vault/project.md', '---\ntype: project-index\n---\n']]);
+  const note = { path: '/vault/project.md', file: '🎱 Pool', type: 'project-index', spaces: [], links: [] };
+  await renameWorkstream(state.spaces[0], 'New Pool', ['/vault'], undefined, [note]);
+  assert.match(state.files.get('/vault/project.md'), /herdr_prefix: "New Pool"/);
+  assert.deepEqual(state.commands.map(command => command.args.name), ['New Pool', 'New Pool: child']);
+});
+
+test("a project rename stays guarded until every renamed space propagates", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'c', name: 'P: child', machine: null }];
+  state.files = new Map();
+  let release, started;
+  const waiting = new Promise(resolve => { release = resolve; });
+  const startedScan = new Promise(resolve => { started = resolve; });
+  state.exec = async () => { started(); await waiting; return { code: 1, stdout: '', stderr: '' }; };
+  const operation = renameWorkstream(state.spaces[0], 'Q', ['/vault']);
+  await startedScan;
+  assert.ok(pendingRenames(state.spaces).p.running);
+  await assert.rejects(renameWorkstream(state.spaces[1], 'P: other', ['/vault']), /already being renamed/);
+  release();
+  await operation;
+  assert.ok(pendingRenames(state.spaces).p);
+  state.spaces[0] = { ...state.spaces[0], name: 'Q' };
+  assert.ok(pendingRenames(state.spaces).p);
+  state.spaces[1] = { ...state.spaces[1], name: 'Q: child' };
+  assert.deepEqual(pendingRenames(state.spaces), {});
+});
+
+test("a main space keeps both workstream and project menu actions", () => {
+  const menu = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: {}, project: { name: 'P', note: null } });
+  assert.ok(menu.some(item => item.action === 'new'));
+  assert.ok(menu.some(item => item.action === 'link-project'));
+  assert.ok(menu.some(item => item.action === 'link'));
+  assert.ok(menu.some(item => item.action === 'rename'));
 });

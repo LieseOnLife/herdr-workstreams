@@ -1,18 +1,17 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { adjacentSpace, groupSpaces, parseNote, projectLabel, registryEventMatches } from "./registry.js";
+import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { adjacentSpace, groupSpaces, parseNote, projectLabel, promotions, registryEventMatches, reparentName, treeOrder, treeStatus } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { projectOverrides, reconcilePrPlacements, registryPaths, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { pendingRenames, projectOverrides, reconcilePrPlacements, registryPaths, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
 const PR_INTERVAL = 90000;
 const GLANCE_INTERVAL = 30000;
-const RANK = { idle: 1, working: 2, done: 3, blocked: 4 };
 const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
 const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
 // Tokens stay in the subprocess environment, not in arguments or files.
@@ -83,9 +82,6 @@ function find(node, id) {
 }
 
 
-function statusOf(list) {
-  return list.reduce((best, a) => (RANK[a.status] ?? 0) > (RANK[best] ?? 0) ? a.status : best, null);
-}
 
 export default class Workstreams extends View {
   init(_props, cx) {
@@ -108,6 +104,8 @@ export default class Workstreams extends View {
     this.watchers = new Map();
     this.registryDue = 0;
     this.registryBusy = false;
+    this.registryReady = false;
+    this.promoting = new Map();
     this.width = null;
     this.registryRevision = shared("workstreams.registryRevision");
     this.badge = null;
@@ -142,6 +140,7 @@ export default class Workstreams extends View {
       if (visible && !this.wasVisible) cx.notify();
       this.wasVisible = visible;
       this.pump(cx);
+      for (const request of this.promoting.values()) if (request.expires <= Date.now()) { cx.notify(); break; }
       if (visible && this.registryDue && Date.now() >= this.registryDue) this.scanRegistry(cx);
     });
     cx.timer.every(REGISTRY_INTERVAL, cx => {
@@ -189,9 +188,10 @@ export default class Workstreams extends View {
   }
 
   scanRegistry(cx) {
-    if (!this.dirs.length) { this.notes = []; this.registryDue = 0; return; }
+    if (!this.dirs.length) { this.notes = []; this.registryDue = 0; this.registryReady = true; cx.notify(); return; }
     if (this.registryBusy) { this.registryDue = Date.now() + 500; return; }
     this.registryBusy = true;
+    this.registryReady = false;
     this.registryDue = 0;
     cx.spawn(async cx => {
       try {
@@ -200,10 +200,10 @@ export default class Workstreams extends View {
         await Promise.all(Array.from({ length: Math.min(6, unique.length) }, async () => {
           while (next < unique.length) {
             const path = unique[next++];
-            try {
-              const note = parseNote(path, await readTextFile(path), true);
-              if (note) notes.push({ path, note });
-            } catch { /* A note may disappear while an editor saves it. */ }
+            const text = await readTextFile(path);
+            if (text === null) throw new Error(`Note disappeared: ${path}`);
+            const note = parseNote(path, text, true);
+            if (note) notes.push({ path, note });
           }
         }));
         notes.sort((a, b) => a.path.localeCompare(b.path));
@@ -212,11 +212,36 @@ export default class Workstreams extends View {
           this.notes = nextNotes;
           cx.notify();
         }
+        this.registryReady = true;
+        cx.notify();
       } catch {
         // Keep the last good registry if the scanner cannot start or times out.
       }
       this.registryBusy = false;
     });
+  }
+
+  promote(groups, all, cx) {
+    const now = Date.now();
+    for (const [id, request] of this.promoting) {
+      if (!all.some(space => space.id === id && space.name === request.original) || request.expires <= now) this.promoting.delete(id);
+    }
+    if (!this.registryReady || this.registryBusy) return;
+    const saved = shared("workstreams.renaming"), pending = pendingRenames(all, now);
+    if (saved && Object.keys(saved).length !== Object.keys(pending).length) setShared("workstreams.renaming", pending);
+    const locked = new Set(Object.values(pending).flatMap(request => request.ids));
+    for (const change of promotions(groups)) {
+      const group = groups.find(item => item.items.some(member => member.space.id === change.space.id));
+      if (group.items.some(item => this.promoting.has(item.space.id) || locked.has(item.space.id))) continue;
+      const request = { original: change.space.name, expires: Infinity };
+      this.promoting.set(change.space.id, request);
+      cx.spawn(async cx => {
+        const ready = () => { const layouts = machines(); return !checking() && layouts.length > 0 && layouts.every(machine => machine.layout === "ready"); };
+        try { await renameWorkstream(change.space, change.name, this.dirs, ready, this.notes, null, false); }
+        catch (error) { notify({ title: "Couldn't promote workstream", body: String(error?.message ?? error), level: "error" }); }
+        finally { request.expires = Date.now() + 60000; cx.notify(); }
+      });
+    }
   }
 
   // A bounded shared queue keeps hundreds of panes from exhausting file descriptors.
@@ -388,7 +413,7 @@ export default class Workstreams extends View {
   openDialog(menu, details = {}) {
     this.cancelDrag();
     const popup = ["project", "space", "tasks", "pull", "terminal"].includes(menu);
-    const menuRows = menu === "terminal" ? 1 : menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : details.note ? 6 : 4;
+    const menuRows = menu === "terminal" ? 1 : menu === "pull" ? Math.max(1, details.matches?.length ?? 0) + 3 + (details.placement ? 1 : 0) : menu === "tasks" ? 1 : menu === "project" ? 2 : 9;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
     for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
@@ -439,8 +464,12 @@ export default class Workstreams extends View {
   }
 
   dropTarget(element, target) {
-    const source = this.drag?.moving ? terminalSource(this.drag.terminal, panes(), spaces()) : null;
-    const valid = !target.space || !source || (source.machine === target.space.machine && source.space?.id !== target.space.id);
+    const source = this.drag?.moving && this.drag.terminal ? terminalSource(this.drag.terminal, panes(), spaces()) : null;
+    const spaceDrag = this.drag?.space;
+    const inside = (node, id) => node.item.space.id === id || node.children.some(child => inside(child, id));
+    const valid = spaceDrag ? Boolean(target.space && !inside(this.drag.node, target.space.id)
+      && reparentName(spaceDrag, target.space, this.drag.parent))
+      : !target.space || !source || (source.machine === target.space.machine && source.space?.id !== target.space.id);
     const selected = valid && this.drag?.moving && this.hoveredDrop?.key === target.key;
     return element.when(selected, el => el.bg(theme().selected)).on_hover((hovered, cx) => {
       if (hovered && valid) this.hoveredDrop = target;
@@ -474,6 +503,15 @@ export default class Workstreams extends View {
     const drag = this.drag, target = this.hoveredDrop;
     this.cancelDrag(cx);
     if (!drag?.moving || !target) return;
+    if (drag.space && target.space) {
+      const name = reparentName(drag.space, target.space, drag.parent);
+      if (!name) return;
+      cx.spawn(async () => {
+        try { await renameWorkstream(drag.space, name, this.dirs, undefined, this.notes, target.group); }
+        catch (error) { notify({ title: "Couldn't move workstream", body: String(error?.message ?? error), level: "error" }); }
+      });
+      return;
+    }
     const source = terminalSource(drag.terminal, panes(), spaces());
     if (target.space && (source.machine !== target.space.machine || source.space?.id === target.space.id)) return;
     if (target.space) this.openDialog("terminal-destination", { terminal: drag.terminal, destination: target.space });
@@ -485,36 +523,64 @@ export default class Workstreams extends View {
     action();
   }
 
+  toggleFold(key) {
+    const current = shared("workstreams.collapsed");
+    const keys = new Set((Array.isArray(current) ? current : []).filter(value => typeof value === "string").map(value => value.startsWith("space:") || value === "\u0000tasks" ? value : projectLabel(value)));
+    keys.has(key) ? keys.delete(key) : keys.add(key);
+    setShared("workstreams.collapsed", [...keys]);
+  }
+
+  chevron(key, folded, hasChildren) {
+    if (!hasChildren) return div().w(15).flex_none();
+    return div().id(`fold-${key}`).w(15).flex_none().cursor_pointer()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFold(key); })
+      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none());
+  }
+
   projectRow(group, folded, t) {
-    return this.dropTarget(h_flex().id(group.tasks ? "project-tasks" : `project-name-${group.name}`).h(45).px(8).pt(4).flex_none().gap(6).items_center()
+    const key = projectLabel(group.name);
+    return this.dropTarget(h_flex().id(`project-name-${group.name}`).h(45).px(8).pt(4).flex_none().gap(6).items_center()
       .rounded(7).text_size(20).line_height("26px").font_black().text_color(t.accent).cursor_pointer().hover(s => s.bg(t.hover))
       .tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
-      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog(group.tasks ? "tasks" : "project", { project: { name: group.name, note: group.projectNote } }); })
-      .on_click(() => {
-        const current = shared("workstreams.collapsed");
-        const keys = new Set((Array.isArray(current) ? current : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
-        const key = group.tasks ? "\u0000tasks" : projectLabel(group.name);
-        keys.has(key) ? keys.delete(key) : keys.add(key);
-        setShared("workstreams.collapsed", [...keys]);
-      })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote } }); })
+      .on_click(() => this.toggleFold(key))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())
-      .child(div().flex_1().min_w(0).truncate().child(group.name)), { key: `group:${group.name}`, group: group.name, project: group.tasks ? null : { name: group.name, note: group.projectNote } });
+      .child(div().flex_1().min_w(0).truncate().child(group.name)), { key: `group:${group.name}`, group: group.name, project: { name: group.name, note: group.projectNote } });
   }
 
-  spaceRow(item, members, t) {
-    const state = statusOf(members), space = item.space;
-    return this.dropTarget(h_flex().id(`space-${space.id}`).h(30).pl(16).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+  spaceControls(element, entry, group, project) {
+    const space = entry.item.space;
+    return element.on_mouse_down("left", event => {
+      this.suppressClick = false;
+      this.hoveredDrop = null;
+      this.drag = { space, node: entry, parent: entry.parent?.item.space, start: event.position, moving: false, focus: focused() };
+    }).on_mouse_down("right", (_e, cx) => {
+      cx.stop_propagation();
+      this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project });
+    });
+  }
+
+  spaceRow(entry, group, project, state, t) {
+    const { item, depth, closed, children } = entry, space = item.space;
+    const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : `space:${space.id}`;
+    const label = top ? (group.tasks ? space.name : group.name) : item.label;
+    const row = h_flex().id(`space-${space.id}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+      .when(top, el => el.pt(4).text_size(20).line_height("26px").font_black().text_color(t.accent))
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
-      .on_click(() => run("space.select", { id: space.id }))
-      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("space", { space, note: item.note }); })
-      .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).tooltip(`${space.name}${item.moved ? " · moved" : ""}`).child(item.label))
-      .child(this.status(t, state)), { key: `space:${space.id}`, space });
+      .tooltip(`${space.name}${item.moved ? " · moved" : ""}`)
+      .on_click(() => this.terminalClick(() => run("space.select", { id: space.id })))
+      .child(this.chevron(key, closed, children.length > 0))
+      .child(div().flex_1().min_w(0).truncate().when(!top, el => el.text_color(t.foreground)).child(label))
+      .child(this.status(t, state));
+    return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null),
+      { key: `space:${space.id}`, space, group: group.tasks ? space.name : group.name, project });
   }
 
-  agentRow(agent, terminal, t) {
+  agentRow(agent, terminal, t, depth = 0) {
     const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
     const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
-    return this.terminalControls(v_flex().id(`agent-${agent.address}`).pl(28).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
+    return this.terminalControls(v_flex().id(`agent-${agent.address}`).pl(28 + 12 * depth).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
       .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
       .on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
       .child(h_flex().h(24).gap(6).items_center()
@@ -523,9 +589,9 @@ export default class Workstreams extends View {
       .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line))), agent.address);
   }
 
-  shellRow(pane, terminal, space, t, rail = false) {
+  shellRow(pane, terminal, space, t, rail = false, depth = 0) {
     const label = pane.name || terminal?.name || pane.title || pane.terminal;
-    const row = h_flex().id(`terminal-${pane.terminal}`).h(rail ? 25 : 30).pl(rail ? 0 : 28).pr(rail ? 0 : 8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+    const row = h_flex().id(`terminal-${pane.terminal}`).h(rail ? 25 : 30).pl(rail ? 0 : 28 + 12 * depth).pr(rail ? 0 : 8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(pane.focused, el => el.bg(t.selected)).when(!pane.focused, el => el.hover(s => s.bg(t.hover)))
       .tooltip(label).on_click(() => this.terminalClick(() => {
         run("space.select", { id: space.id });
@@ -536,7 +602,7 @@ export default class Workstreams extends View {
     return this.terminalControls(row, pane.terminal);
   }
 
-  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides) {
+  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0) {
     const linked = linkedPulls(item?.note);
     const repos = new Map();
     for (const location of locations) {
@@ -576,7 +642,7 @@ export default class Workstreams extends View {
         if (pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
           needsYou.add(`${key}#${pr.number}`);
       }
-      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${targetSpace ?? `project-${project.name}`}-${key}`).pl(28).pr(8).pb(4).gap(4).flex_wrap().flex_none()
+      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${targetSpace ?? `project-${project.name}`}-${key}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
         .children(pulls.map(pr => {
           const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
           const threads = count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : "";
@@ -595,7 +661,7 @@ export default class Workstreams extends View {
         })));
       if (data?.error && !error) error = data.error;
     }
-    if (draw && error) rows.push(div().pl(28).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
+    if (draw && error) rows.push(div().pl(28 + 12 * depth).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
       .tooltip(error).child("GitHub PRs unavailable"));
     return rows;
   }
@@ -638,7 +704,7 @@ export default class Workstreams extends View {
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
-    const folded = new Set((Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []).filter(value => typeof value === "string").map(value => value === "\u0000tasks" ? value : projectLabel(value)));
+    const folded = new Set((Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []).filter(value => typeof value === "string").map(value => value.startsWith("space:") || value === "\u0000tasks" ? value : projectLabel(value)));
     const overrides = projectOverrides();
     const layouts = machines();
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
@@ -647,6 +713,7 @@ export default class Workstreams extends View {
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
     const groups = groupSpaces(ss, this.notes, overrides);
+    if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) this.promote(groups, ss, cx);
     if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
     const pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
@@ -686,26 +753,36 @@ export default class Workstreams extends View {
       locationsBySpace.get(space.id).push(location);
     }
     for (const group of groups) {
-      const solo = !group.tasks && group.items.length === 1 && projectLabel(group.items[0].space.name) === projectLabel(group.name);
-      const isFolded = !solo && folded.has(group.tasks ? "\u0000tasks" : projectLabel(group.name));
-      if (!rail && !solo) rows.push(this.projectRow(group, isFolded, t));
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
-      if (project && (!solo || rail)) rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !solo && !isFolded, allLocations, orchestrators, all, project, pullOverrides));
-      for (const item of group.items) {
+      const entries = treeOrder(group, folded);
+      if (!entries.length && project) {
+        const closed = folded.has(projectLabel(group.name));
+        if (!rail) rows.push(this.projectRow(group, closed, t));
+        rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides));
+      }
+      for (const entry of entries) {
+        const { item, depth, hidden, closed } = entry;
         const locations = locationsBySpace.get(item.space.id) ?? [];
-        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !isFolded, allLocations, orchestrators, all, project, pullOverrides);
-        order.push({ id: item.space.id, hidden: isFolded && !rail });
-        if (isFolded && !rail) continue;
+        const effectiveItem = item.note || !entry.inheritedNote ? item : { ...item, note: entry.inheritedNote };
+        const pullRows = this.pullRows(effectiveItem, locations, t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth);
+        const projectPullRows = project && depth === 0
+          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
+        order.push({ id: item.space.id, hidden });
+        if (hidden) continue;
         const members = bySpace.get(item.space.id) ?? [];
+        const state = treeStatus(entry, bySpace, closed);
         if (rail) {
-          const state = statusOf(members);
-          rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(h_flex().id(`space-${item.space.id}`).w(32).h(28).items_center().justify_center().rounded(6).cursor_pointer()
+          const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
+          const row = h_flex().id(`space-${item.space.id}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
             .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
-            .tooltip(`${group.name} · ${item.space.name}${state ? ` · ${state}` : ""}${item.moved ? " · moved" : ""}`)
-            .on_click(() => run("space.select", { id: item.space.id }))
-            .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("space", { space: item.space, note: item.note }); })
+            .tooltip(`${item.space.name}${state ? ` · ${state}` : ""}${item.moved ? " · moved" : ""}`)
+            .on_click(() => this.terminalClick(() => run("space.select", { id: item.space.id })))
+            .child(this.chevron(key, closed, entry.children.length > 0))
             .child(div().text_color(t.muted).child(String(item.space.index)))
-            .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●"))), { key: `space:${item.space.id}`, space: item.space })));
+            .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")));
+          rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null),
+            { key: `space:${item.space.id}`, space: item.space, group: group.tasks ? item.space.name : group.name, project })));
+          if (closed) continue;
           for (const agent of members) {
             displayed.push(agent.address);
             const terminal = terminalByAddress.get(agent.address);
@@ -720,15 +797,15 @@ export default class Workstreams extends View {
           for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
           continue;
         }
-        rows.push(this.spaceRow(solo ? { ...item, label: group.name } : item, members, t));
-        if (project && solo) rows.push(...this.pullRows(null, [], t, visible, needsYou, true, allLocations, orchestrators, all, project, pullOverrides));
+        rows.push(this.spaceRow(entry, group, project, state, t));
+        if (closed) continue;
         for (const agent of members) {
           displayed.push(agent.address);
           if (visible) this.requestGlance(agent, terminalByAddress.get(agent.address), item.space.machine);
-          rows.push(this.agentRow(agent, terminalByAddress.get(agent.address), t));
+          rows.push(this.agentRow(agent, terminalByAddress.get(agent.address), t, depth));
         }
-        for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t));
-        rows.push(...pullRows);
+        for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth));
+        rows.push(...pullRows, ...projectPullRows);
       }
     }
     this.sidebarOrder = order;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { adjacentSpace, editPrefix, editSpaces, groupSpaces, parseNote, registryEventMatches, suggestedSpaceName } from "../mods/workstreams/registry.js";
+import { adjacentSpace, editPrefix, editSpaces, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
 
 test("adds a space without changing other frontmatter or the body", () => {
   const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';
@@ -65,8 +65,7 @@ test("groups arbitrary linked notes and strips emoji-free project prefixes", () 
   project.file = '🎱 Project';
   const groups = groupSpaces([{ id: '1', name: 'Project: work' }, { id: '2', name: 'MAZE: one' }, { id: '3', name: 'misc' }], [project, linked]);
   assert.equal(groups.find(group => group.name === '🎱 Project').items[0].label, 'work');
-  assert.equal(groups.find(group => group.name === 'MAZE').items[0].label, 'one');
-  assert.equal(groups.find(group => group.tasks).items[0].label, 'misc');
+  assert.deepEqual(groups.find(group => group.tasks).items.map(item => item.label), ['MAZE: one', 'misc']);
 });
 
 test("suggests a project prefix without silently renaming", () => {
@@ -166,4 +165,88 @@ test("stays put when no other space is visible", () => {
   assert.equal(adjacentSpace([], 'a', 1), null);
   assert.equal(adjacentSpace([{ id: 'a' }], 'a', 1), null);
   assert.equal(adjacentSpace([{ id: 'a' }, { id: 'b', hidden: true }], 'a', -1), null);
+});
+
+test("recognizes a main space by inferred prefix, note prefix, or emoji project name", () => {
+  const prefix = groupSpaces([{ id: 'a', name: 'FAFO: work' }, { id: 'b', name: 'FAFO' }], [])[0];
+  assert.equal(mainItem(prefix).space.id, 'b');
+  const note = parseNote('/🎱 Account Pooling.md', '---\ntype: project-index\nherdr_prefix: Pooling\n---\n', true);
+  const byPrefix = groupSpaces([{ id: '1', name: 'Pooling: work' }, { id: '2', name: 'Pooling' }], [note])[0];
+  assert.equal(byPrefix.name, '🎱 Account Pooling');
+  assert.equal(mainItem(byPrefix).space.id, '2');
+  const byName = groupSpaces([{ id: '1', name: 'Pooling: work' }, { id: '3', name: 'Account Pooling' }], [note])[0];
+  assert.equal(mainItem(byName).space.id, '3');
+  assert.deepEqual(promotions([prefix, byPrefix, byName]), []);
+});
+
+test("lone inferred prefix stays a task with its whole name", () => {
+  const spaces = [{ id: 'a', name: '#1907 CLOUDA-5004: Turn on the CAVM pool role' }, { id: 'b', name: 'A task' }];
+  const groups = groupSpaces(spaces, []);
+  assert.deepEqual(groups.flatMap(group => group.items.map(item => item.label)), spaces.map(space => space.name));
+  assert.ok(groups.every(group => group.tasks));
+  assert.deepEqual(promotions(groups), []);
+});
+
+test("promotion chooses the first member and the specified prefix", () => {
+  const note = parseNote('/🎱 Pooling.md', '---\ntype: project-index\nherdr_prefix: Pool\n---\n', true);
+  const first = { id: '1', name: 'Pool: first' }, second = { id: '2', name: 'Pool: second' };
+  assert.deepEqual(promotions(groupSpaces([first, second], [note])), [{ space: first, name: 'Pool' }]);
+  assert.deepEqual(promotions(groupSpaces([{ id: '1', name: 'P: first' }, { id: '2', name: 'P: second' }], [])), [{ space: { id: '1', name: 'P: first' }, name: 'P' }]);
+  assert.deepEqual(promotions([{ name: 'Empty', tasks: false, projectNote: null, items: [] }]), []);
+  const linked = parseNote('/task.md', '---\nproject: "[[🎱 Pooling]]"\nherdr_spaces: [freeform]\n---\n');
+  const noPrefix = parseNote('/🎱 Pooling.md', '---\ntype: project-index\n---\n', true);
+  assert.deepEqual(promotions(groupSpaces([{ id: '3', name: 'freeform' }], [noPrefix, linked])), [{ space: { id: '3', name: 'freeform' }, name: 'Pooling' }]);
+});
+
+test("tree nests existing name ancestors, preserves orphans, and navigates visible order", () => {
+  const names = ['P: a: b', 'P: orphan: x', 'P: a', 'P', 'P: a: b: c', 'P: z'];
+  const spaces = names.map((name, i) => ({ id: String(i), name }));
+  const group = groupSpaces(spaces, [])[0];
+  const entries = treeOrder(group, new Set());
+  assert.deepEqual(entries.map(entry => [entry.item.label, entry.depth]), [['P', 0], ['orphan: x', 1], ['a', 1], ['b', 2], ['c', 3], ['z', 1]]);
+  const folded = treeOrder(group, new Set(['space:2']));
+  assert.deepEqual(folded.filter(entry => !entry.hidden).map(entry => entry.item.space.id), ['3', '1', '2', '5']);
+  const order = folded.map(entry => ({ id: entry.item.space.id, hidden: entry.hidden }));
+  assert.equal(adjacentSpace(order, '2', 1), '5');
+  assert.equal(adjacentSpace(order, '4', -1), '2');
+  assert.deepEqual(treeOrder(group, new Set(['P'])).filter(entry => !entry.hidden).map(entry => entry.item.space.id), ['3']);
+});
+
+test("folded status rolls up all descendants with blocked most urgent", () => {
+  const group = groupSpaces([{ id: 'p', name: 'P' }, { id: 'a', name: 'P: a' }, { id: 'b', name: 'P: a: b' }], [])[0];
+  const root = spaceTree(group)[0];
+  const statuses = new Map([['p', [{ status: 'idle' }]], ['a', [{ status: 'done' }]], ['b', [{ status: 'blocked' }]]]);
+  assert.equal(treeStatus(root, statuses), 'idle');
+  assert.equal(treeStatus(root, statuses, true), 'blocked');
+  statuses.delete('b');
+  assert.equal(treeStatus(root, statuses, true), 'done');
+});
+
+test("children inherit the closest parent note without replacing their own", () => {
+  const project = parseNote('/P.md', '---\ntype: project-index\n---\n', true);
+  const child = parseNote('/child.md', '---\nherdr_spaces: ["P: a"]\n---\n');
+  const group = groupSpaces([{ id: 'p', name: 'P' }, { id: 'a', name: 'P: a' }, { id: 'b', name: 'P: a: b' }], [project, child])[0];
+  const entries = treeOrder(group, new Set());
+  assert.equal(entries[0].inheritedNote, project);
+  assert.equal(entries[1].item.note, child);
+  assert.equal(entries[2].inheritedNote, child);
+});
+
+test("reparenting rejects self, descendants and the current parent", () => {
+  const parent = { id: 'p', name: 'P' }, child = { id: 'a', name: 'P: a' }, descendant = { id: 'b', name: 'P: a: b' };
+  assert.equal(reparentName(child, child, parent), null);
+  assert.equal(reparentName(child, parent, parent), null);
+  assert.equal(reparentName(child, descendant, parent), null);
+  assert.equal(reparentName(child, { id: 'x', name: 'Other: x' }, parent), 'Other: x: a');
+  const group = groupSpaces([parent, child, descendant], [])[0];
+  const node = spaceTree(group)[0].children[0];
+  assert.deepEqual(subtreeRenames(node, 'Other: a').map(change => change.name), ['Other: a', 'Other: a: b']);
+});
+
+test("a moved, differently prefixed member does not redefine its project's prefix", () => {
+  const note = parseNote('/🎱 Project.md', '---\ntype: project-index\n---\n', true);
+  const member = { id: 'a', name: 'Other: work' };
+  const group = groupSpaces([member], [note], { a: 'Project' })[0];
+  assert.equal(group.items[0].label, 'Other: work');
+  assert.deepEqual(promotions([group]), [{ space: member, name: 'Project' }]);
 });
