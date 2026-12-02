@@ -59,14 +59,14 @@ function fixture(spaces) {
   return { state, view };
 }
 
-function renderFixture(view, state) {
+function renderFixture(view, state, width = 300) {
   state.machines = [];
   view.paneBranches = new Map();
   view.places = {};
   view.repos = {};
   view.movedPulls = {};
   view.glances = {};
-  view.width = 300;
+  view.width = width;
   return view.render({ notify() {}, spawn() {} });
 }
 
@@ -190,6 +190,30 @@ test('only siblings offer edge zones; the middle still nests', async () => {
   view.drop({ notify() {}, spawn(task) { work = task(); } });
   await work;
   assert.deepEqual(state.commands, [{ name: 'space.rename', args: { id: 'a', name: 'P: b: a' } }]);
+});
+
+test('nesting one task into another uses the destination task as its project in both layouts', async () => {
+  for (const width of [300, 100]) {
+    const spaces = [{ id: 'a', name: 'A', machine: null, tabs: [] }, { id: 'b', name: 'B', machine: null, tabs: [] }];
+    const { state, view } = fixture(spaces);
+    const root = renderFixture(view, state, width);
+    findElement(root, 'space-a').handlers.left(press);
+    root.handlers.on_window_mouse_move(move(116, 230, 26, 30), cx);
+    findElement(root, 'space-b').handlers.on_mouse_move(over(15), cx);
+    assert.equal(view.hoveredDrop.place, 'into');
+    state.machines = [{ name: null, layout: 'ready' }];
+    let work;
+    view.drop({ notify() {}, spawn(task) { work = task(); } });
+    await work;
+    assert.deepEqual(state.commands, [{ name: 'space.rename', args: { id: 'a', name: 'B: A' } }]);
+    assert.deepEqual(state.shared['workstreams.projects'], { a: 'B' });
+    const renamed = [{ ...spaces[0], name: 'B: A' }, spaces[1]];
+    const groups = groupSpaces(renamed, [], state.shared['workstreams.projects']);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].name, 'B');
+    const child = treeOrder(groups[0], new Set()).find(entry => entry.item.space.id === 'a');
+    assert.equal(child.parent.item.space.id, 'b');
+  }
 });
 
 test('rendered top-level rows follow anchor space order with empty headers last', () => {

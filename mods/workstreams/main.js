@@ -658,7 +658,7 @@ export default class Workstreams extends View {
       .child(div().flex_1().min_w(0).truncate().child(label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null, label),
-      { key: `space:${space.id}`, space, entry, group: group.name, project });
+      { key: `space:${space.id}`, space, entry, group: group.tasks ? space.name : group.name, project });
   }
 
   agentLabel(agent, terminal) {
@@ -885,7 +885,7 @@ export default class Workstreams extends View {
             .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")));
           const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
-            { key: `space:${item.space.id}`, space: item.space, entry, group: group.name, project })));
+            { key: `space:${item.space.id}`, space: item.space, entry, group: group.tasks ? item.space.name : group.name, project })));
           if (closed && entry.children.length) continue;
           for (const agent of members) {
             displayed.push(agent.address);
