@@ -121,6 +121,59 @@ test("new projects keep their emoji and moves suggest that emoji in the prefix",
   assert.equal(dialog.view, "move-confirm");
 });
 
+test("moving a nested space to its project offers to lift it and its children", async () => {
+  const state = fixture();
+  const parent = { id: 'p', name: 'Pooling', machine: null };
+  const branch = { id: 'b', name: 'Pooling: fallback', machine: null };
+  const nested = { id: 'n', name: 'Pooling: fallback: rms', machine: null };
+  const child = { id: 'c', name: 'Pooling: fallback: rms: child', machine: null };
+  state.spaces = [parent, branch, nested, child];
+  state.files = new Map([['/vault/nested.md', original(nested.name)], ['/vault/child.md', original(child.name)]]);
+  const project = { name: '🎱 Account Pooling', note: { file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pooling', spaces: [], links: [] } };
+  let pending;
+  const dialog = { space: nested, p: { dirs: ['/vault'], notes: [project.note] }, alive: () => true,
+    confirm(view) { this.view = view; }, perform(_cx, work) { pending = work(); } };
+  WorkstreamDialog.prototype.moveTo.call(dialog, project, false, { notify() {} });
+  assert.equal(dialog.view, 'move-confirm');
+  assert.equal(dialog.pendingMove.suggestion, 'Pooling: rms');
+  assert.deepEqual(state.commands, []);
+  WorkstreamDialog.prototype.moveChoice.call(dialog, true, {});
+  await pending;
+  assert.deepEqual(state.commands.map(command => command.args.name), ['Pooling: rms', 'Pooling: rms: child']);
+  assert.match(state.files.get('/vault/nested.md'), /Pooling: rms/);
+  assert.match(state.files.get('/vault/child.md'), /Pooling: rms: child/);
+});
+
+test("keeping a nested space's name preserves its name and project assignment", () => {
+  const state = fixture();
+  const nested = { id: 'n', name: 'Pooling: fallback: rms', machine: null };
+  state.spaces = [{ id: 'p', name: 'Pooling', machine: null }, nested];
+  const project = { name: 'Pooling', note: null };
+  const dialog = { space: nested, p: { notes: [] }, alive: () => true,
+    confirm(view) { this.view = view; }, close() { this.closed = true; } };
+  WorkstreamDialog.prototype.moveTo.call(dialog, project, false, { notify() {} });
+  assert.equal(dialog.view, 'move-confirm');
+  WorkstreamDialog.prototype.moveChoice.call(dialog, false, {});
+  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.shared['workstreams.projects'], { n: 'Pooling' });
+  assert.equal(dialog.closed, true);
+});
+
+test("moving a top-level workstream or its main to the same project does not suggest a rename", () => {
+  const project = { name: '🎱 Account Pooling', note: { file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pooling', spaces: [], links: [] } };
+  for (const name of ['Pooling: rms', 'Pooling', 'Account Pooling']) {
+    const state = fixture();
+    const target = { id: 's', name, machine: null };
+    state.spaces = [target];
+    const dialog = { space: target, p: { notes: [project.note] }, alive: () => true,
+      confirm() { assert.fail('unexpected rename confirmation'); }, moveChoice: WorkstreamDialog.prototype.moveChoice, close() {} };
+    WorkstreamDialog.prototype.moveTo.call(dialog, project, false, { notify() {} });
+    assert.equal(dialog.pendingMove.suggestion, null);
+    assert.deepEqual(state.commands, []);
+    assert.equal(state.shared['workstreams.projects'].s, project.name);
+  }
+});
+
 test("note picker marks and preselects the linked note", async () => {
   fixture();
   const scrolled = [];

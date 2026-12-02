@@ -488,18 +488,18 @@ export class WorkstreamDialog {
       const items = availableWorkstreams(this.p.workstreams ?? [], source);
       this.choices = [{ label: "New workstream…", group: "", newTerminal: true }, ...items
         .filter(item => !this.p.filterGroup || item.group === this.p.filterGroup)
-        .map(item => ({ label: item.space.name, group: item.group, detail: item.group, space: item.space }))];
+        .map(item => ({ label: item.main ? `${item.label} (project)` : item.space.name, group: item.group, detail: item.group, space: item.space }))];
       cx.notify();
       return;
     }
     if (kind === "parent") {
       this.choices = [...(this.p.projects ?? []).map(project => ({ label: project.name, detail: "Project", project })),
-        ...(this.p.workstreams ?? []).map(item => ({ label: item.space.name, detail: item.group === "Tasks" ? "Task" : item.group, space: item.space }))];
+        ...(this.p.workstreams ?? []).filter(item => !item.main).map(item => ({ label: item.space.name, detail: item.group === "Tasks" ? "Task" : item.group, space: item.space }))];
       cx.notify();
       return;
     }
     if (kind === "pr-space" || kind === "pr-project") {
-      this.choices = kind === "pr-space" ? (this.p.workstreams ?? []).map(item => ({ label: item.space.name, group: item.group, detail: item.group, space: item.space }))
+      this.choices = kind === "pr-space" ? (this.p.workstreams ?? []).map(item => ({ label: item.main ? `${item.label} (project)` : item.space.name, group: item.group, detail: item.group, space: item.space }))
         : (this.p.projects ?? []).map(project => ({ label: project.name, project }));
       cx.notify();
       return;
@@ -653,7 +653,11 @@ export class WorkstreamDialog {
   moveTo(project, own, cx) {
     if (!this.alive()) return;
     const prefix = project && (project.note?.prefix || (project.note?.type === "project-index" ? project.note.file : project.name));
-    const suggestion = !own && project ? suggestedPrefixName(this.space.name, prefix) : null;
+    const name = this.space.name;
+    const last = name.lastIndexOf(": ");
+    const suggestion = !own && project && name !== prefix && projectLabel(name) !== projectLabel(project.name)
+      ? name.startsWith(`${prefix}: `) && last > prefix.length ? `${prefix}: ${name.slice(last + 2)}` : suggestedPrefixName(name, prefix)
+      : null;
     this.pendingMove = { project, suggestion };
     if (suggestion) { this.confirm("move-confirm"); cx.notify(); }
     else this.moveChoice(false, cx);

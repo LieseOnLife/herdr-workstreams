@@ -450,7 +450,13 @@ export default class Workstreams extends View {
         projects.push({ name: placement.project, note: this.notes.find(note => note.type === "project-index" && projectLabel(note.file) === projectLabel(placement.project)) ?? null });
     }
     projects.sort((a, b) => a.name.localeCompare(b.name));
-    const workstreams = groups.flatMap(group => group.items.map(item => ({ space: item.space, group: group.name })));
+    const workstreams = groups.flatMap(group => {
+      const main = mainItem(group);
+      const items = main ? [main, ...group.items.filter(item => item !== main)] : group.items;
+      return items.map(item => item === main
+        ? { space: item.space, group: group.name, main: true, label: group.name }
+        : { space: item.space, group: group.name });
+    });
     const currentProject = groups.find(group => group.items.some(item => item.space.id === details.space?.id));
     showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 280, height: Math.min(400, menuRows * 31 + 10) } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
       props: { dialog: true, menu, notes: this.notes, projects, workstreams, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
@@ -811,8 +817,9 @@ export default class Workstreams extends View {
     }
     for (const group of groups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
+      const main = mainItem(group);
       const entries = treeOrder(group, folded, expanded);
-      if (project && !mainItem(group)) {
+      if (project && !main) {
         const closed = folded.has(projectLabel(group.name));
         if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
         rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides));
@@ -820,7 +827,10 @@ export default class Workstreams extends View {
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
         const locations = locationsBySpace.get(item.space.id) ?? [];
-        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth);
+        const projectNote = main === item && group.projectNote?.links?.length ? group.projectNote : null;
+        const pullItem = !projectNote || item.note === projectNote ? item : { ...item, note: item.note
+          ? { ...item.note, links: [...(item.note.links ?? []), ...(projectNote.links ?? [])] } : projectNote };
+        const pullRows = this.pullRows(pullItem, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth);
         const projectPullRows = project && depth === 0
           ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
         order.push({ id: item.space.id, hidden });

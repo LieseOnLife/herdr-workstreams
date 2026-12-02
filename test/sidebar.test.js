@@ -204,10 +204,39 @@ test("combined space menus size the popup to their actual actions", () => {
   assert.equal(state.overlays[0].height, Math.min(400, actions.length * 31 + 10));
 });
 
+test("destination pickers list project mains first and omit them as separate parents", () => {
+  const child = { id: 'c', name: 'Pooling: fallback', machine: null, tabs: [] };
+  const main = { id: 'p', name: 'Pooling', machine: null, tabs: [] };
+  const task = { id: 't', name: 'Loose task', machine: null, tabs: [] };
+  const { state, view } = fixture([child, main, task]);
+  view.notes = [{ path: '/vault/project.md', file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pooling', spaces: [], links: [] }];
+  view.openDialog('terminal-pick', { terminal: 'terminal' });
+  const props = state.overlays[0].props;
+  assert.deepEqual(props.workstreams, [
+    { space: main, group: '🎱 Account Pooling', main: true, label: '🎱 Account Pooling' },
+    { space: child, group: '🎱 Account Pooling' },
+    { space: task, group: 'Tasks' },
+  ]);
+  const pick = kind => {
+    const dialog = { p: props, inputFor() {} };
+    WorkstreamDialog.prototype.pick.call(dialog, kind, { notify() {} });
+    return dialog.choices;
+  };
+  for (const kind of ['terminal', 'pr-space']) {
+    const choices = pick(kind).filter(choice => choice.space);
+    assert.deepEqual(choices.map(choice => [choice.space.id, choice.label]), [
+      ['p', '🎱 Account Pooling (project)'], ['c', 'Pooling: fallback'], ['t', 'Loose task'],
+    ]);
+  }
+  assert.deepEqual(pick('parent').map(choice => [choice.label, choice.detail]), [
+    ['🎱 Account Pooling', 'Project'], ['Pooling: fallback', '🎱 Account Pooling'], ['Loose task', 'Task'],
+  ]);
+});
+
 test("inherited notes do not duplicate a parent's PRs on children", () => {
   const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: child', machine: null, tabs: [] }];
   const { state, view } = fixture(spaces);
-  view.notes = [{ path: '/vault/P.md', file: 'P', type: 'project-index', spaces: ['P'], links: ['https://github.com/a/b/pull/7'] }];
+  view.notes = [{ path: '/vault/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/7'] }];
   view.registryRevision = undefined;
   view.paneBranches = new Map();
   view.places = {};
@@ -220,4 +249,30 @@ test("inherited notes do not duplicate a parent's PRs on children", () => {
   visit(root);
   assert.ok(ids.includes('pull-p-a/b-7'));
   assert.ok(!ids.includes('pull-c-a/b-7'));
+});
+
+test("main row shows links from both its own note and its project note", () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: child', machine: null, tabs: [] }];
+  const { view } = fixture(spaces);
+  view.notes = [
+    { path: '/vault/main.md', file: 'Main', project: '[[P]]', spaces: ['P'], links: ['https://github.com/a/b/pull/8'] },
+    { path: '/vault/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/7'] },
+  ];
+  view.registryRevision = undefined;
+  view.paneBranches = new Map();
+  view.places = {};
+  view.repos = { 'a/b': { pulls: [
+    { number: 7, title: 'Project PR', state: 'OPEN', headRefName: 'project', url: 'https://github.com/a/b/pull/7' },
+    { number: 8, title: 'Main PR', state: 'OPEN', headRefName: 'main', url: 'https://github.com/a/b/pull/8' },
+  ], threads: {} } };
+  view.movedPulls = {};
+  view.width = 300;
+  const root = view.render({ notify() {}, spawn() {} });
+  const ids = [];
+  const visit = node => { if (!node || typeof node !== 'object') return; if (node.id) ids.push(node.id); for (const child of node.children ?? []) visit(child); };
+  visit(root);
+  assert.ok(ids.includes('pull-p-a/b-7'));
+  assert.ok(ids.includes('pull-p-a/b-8'));
+  assert.ok(!ids.includes('pull-c-a/b-7'));
+  assert.ok(!ids.includes('pull-c-a/b-8'));
 });
