@@ -192,6 +192,8 @@ test("a move into a project suggests <prefix>: <last segment> whatever prefix or
   assert.equal(suggest('Pooling', emoji), null);
   assert.equal(suggest('Pooling: fallback: rms', emoji), '🎱 Pooling: rms');
   assert.equal(suggest('Pooling: rms', emoji), null);
+  assert.equal(suggest('🧪: one', { name: '🔥', note: null }), '🔥: one');
+  assert.equal(suggest('🔥: one', { name: '🔥', note: null }), null);
 });
 
 test("pickers find a project's main by its space name or note prefix", () => {

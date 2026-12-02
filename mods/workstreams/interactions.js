@@ -655,10 +655,12 @@ export class WorkstreamDialog {
     const prefix = project && (project.note?.prefix || (project.note?.type === "project-index" ? project.note.file : project.name));
     const name = this.space.name;
     // Moved into a project, a space becomes `<prefix>: <its last segment>`: a nested one lifts to the top level.
-    const leaf = (name.match(/^.+:\s+(\S.*)$/)?.[1] ?? name).trim();
+    const split = name.match(/^(.+):\s+(\S.*)$/);
+    const leaf = (split?.[2] ?? name).trim();
     const next = prefix ? `${prefix}: ${leaf}` : null;
     const isMain = [prefix, project?.name].some(value => value && projectLabel(value) === projectLabel(name));
-    const suggestion = !own && next && !isMain && projectLabel(next) !== projectLabel(name) ? next : null;
+    const topLevel = Boolean(split && prefix && projectLabel(split[1]) === projectLabel(prefix));
+    const suggestion = !own && next && !isMain && !topLevel ? next : null;
     this.pendingMove = { project, suggestion };
     if (suggestion) { this.confirm("move-confirm"); cx.notify(); }
     else this.moveChoice(false, cx);
