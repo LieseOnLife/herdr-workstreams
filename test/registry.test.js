@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { adjacentSpace, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+import { adjacentSpace, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+
+test("drops an agent title's all-caps tag but keeps its glyphs and words", () => {
+  assert.equal(stripTitleTag("π ⢰ 🐄 HERDR: Complete agent updates"), "π ⢰ 🐄 Complete agent updates");
+  assert.equal(stripTitleTag("π > 🆚 CAVM: Check CAVM ownership"), "π > 🆚 Check CAVM ownership");
+  assert.equal(stripTitleTag("XFER-2: Review transfer"), "Review transfer");
+  for (const kept of ["Pooling: fallback", "A: one letter", "π 🐄 Fix PR #12: tests", "HERDR: ", "fb-pr7b", "~/dd/dd-source"]) assert.equal(stripTitleTag(kept), kept);
+});
 
 test("adds a space without changing other frontmatter or the body", () => {
   const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';

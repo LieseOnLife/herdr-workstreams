@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, treeOrder, treeStatus } from "./registry.js";
+import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -625,7 +625,7 @@ export default class Workstreams extends View {
   }
 
   agentLabel(agent, terminal) {
-    return terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
+    return stripTitleTag(terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address);
   }
 
   // A space's only agent sits right under its title, without a row or glance line of its own.
