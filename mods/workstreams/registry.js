@@ -262,12 +262,45 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}) {
       tasks.items.push({ ...item, label: item.space.name });
     } else result.push(group);
   }
-  result.sort((a, b) => a.name.localeCompare(b.name));
   if (tasks.items.length) {
-    tasks.items.sort((a, b) => a.space.name.localeCompare(b.space.name));
+    const indices = new Map(spaces.map((space, index) => [space.id, index]));
+    tasks.items.sort((a, b) => indices.get(a.space.id) - indices.get(b.space.id));
     result.push(tasks);
   }
-  return result;
+  return sortGroups(result, spaces);
+}
+
+// Projects use their main space as their position, or their first member if they have no main.
+export function sortGroups(groups, spaces) {
+  const indices = new Map(spaces.map((space, index) => [space.id, index]));
+  const position = group => indices.get((mainItem(group) ?? group.items[0])?.space.id) ?? Infinity;
+  return groups.sort((a, b) => position(a) - position(b) || a.name.localeCompare(b.name));
+}
+
+// space.move calls that make `block` (ids, in order) one contiguous run next to `target`'s anchor,
+// the space the sidebar sorts that row by: just before the run of `target`'s ids that ends at the
+// anchor, or just after the run that starts there. Other spaces keep their order, so no other
+// top-level row changes place.
+export function blockMoves(order, block, target, place, anchor = target[0]) {
+  const working = [...order], members = new Set(target), moves = [];
+  let previous = null;
+  for (const id of block) {
+    const was = working.indexOf(id);
+    if (was < 0) continue;
+    working.splice(was, 1);
+    let at;
+    if (previous !== null) at = working.indexOf(previous) + 1;
+    else {
+      at = working.indexOf(anchor);
+      if (at < 0) return [];
+      if (place === "before") while (at > 0 && members.has(working[at - 1])) at--;
+      else { while (at + 1 < working.length && members.has(working[at + 1])) at++; at++; }
+    }
+    working.splice(at, 0, id);
+    if (at !== was) moves.push({ id, index: at + 1 });
+    previous = id;
+  }
+  return moves;
 }
 
 // The prefix may differ from the note's display name, including its emoji.

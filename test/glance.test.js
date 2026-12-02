@@ -11,7 +11,7 @@ const modules = {
     export const terminals = () => state().terminals;
     export const hc = async (...args) => { state().reads.push(args); return state().result; };
     export const exec = async (...args) => { state().execs.push(args); return state().result; };
-    export const agents = () => {}, checking = () => {}, focused = () => {}, home = () => {}, layout = () => {}, machines = () => {}, nextCommand = () => {}, panes = () => {}, props = () => {}, readTextFile = () => {}, run = () => {}, setAgentOrder = () => {}, setBadge = () => {}, setShared = () => {}, shared = () => {}, spaces = () => {}, theme = () => {}, watchFolder = () => {}, window = () => {}, closeOverlay = () => {}, notify = () => {}, openOverlay = () => {}, writeTextFile = () => {};
+    export const agents = () => {}, checking = () => {}, focused = () => {}, home = () => {}, layout = () => {}, machines = () => {}, nextCommand = () => {}, panes = () => {}, props = () => {}, readTextFile = () => {}, run = () => {}, setAgentOrder = () => {}, setBadge = () => {}, setShared = () => {}, settings = () => {}, shared = () => {}, spaces = () => {}, theme = () => {}, watchFolder = () => {}, window = () => {}, closeOverlay = () => {}, notify = () => {}, openOverlay = () => {}, writeTextFile = () => {};
   `,
 };
 registerHooks({ resolve(specifier, context, next) {

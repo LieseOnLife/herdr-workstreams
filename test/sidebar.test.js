@@ -6,15 +6,15 @@ const modules = {
   "gpui-kit": `
     export class View {}
     function element() {
-      const target = { children: [], handlers: {} };
+      const target = { children: [], handlers: {}, styles: {} };
       const proxy = new Proxy(target, { get(object, key) {
         if (key === 'children') return new Proxy(children => { object.children.push(...children); return proxy; }, { get(_fn, property) { return object.children[property]; } });
         if (key in object) return object[key];
         if (key === 'child') return child => { object.children.push(child); return proxy; };
         if (key === 'when') return (condition, apply) => { if (condition) apply(proxy); return proxy; };
-        if (key === 'on_click' || key === 'on_hover') return handler => { object.handlers[key] = handler; return proxy; };
-        if (key === 'on_mouse_down') return (button, handler) => { object.handlers[button] = handler; return proxy; };
-        return (...args) => { if (key === 'id') object.id = args[0]; return proxy; };
+        if (key === 'on_click' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move') return handler => { object.handlers[key] = handler; return proxy; };
+        if (key === 'on_mouse_down' || key === 'on_window_mouse_up') return (button, handler) => { object.handlers[key === 'on_mouse_down' ? button : key] = handler; return proxy; };
+        return (...args) => { if (key === 'id') object.id = args[0]; else object.styles[key] = args; return proxy; };
       } });
       return proxy;
     }
@@ -28,6 +28,7 @@ const modules = {
     const state = () => globalThis.__sidebarTest;
     export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => [];
+    export const settings = () => state().settings ?? { zoom: 1 };
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
@@ -46,7 +47,7 @@ const { default: Workstreams } = await import("../mods/workstreams/main.js");
 const { groupSpaces, treeOrder } = await import("../mods/workstreams/registry.js");
 const { WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const { div } = await import("gpui-kit");
-const theme = { selected: "selected", hover: "hover", accent: "accent", foreground: "foreground", dim: "dim" };
+const theme = { selected: "selected", hover: "hover", accent: "accent", foreground: "foreground", dim: "dim", raised: "raised" };
 function fixture(spaces) {
   const state = globalThis.__sidebarTest = { spaces, shared: {}, commands: [], notifications: [], overlays: [] };
   const view = new Workstreams();
@@ -58,6 +59,264 @@ function fixture(spaces) {
   view.registryBusy = false;
   return { state, view };
 }
+
+function renderFixture(view, state, width = 300) {
+  state.machines = [];
+  view.paneBranches = new Map();
+  view.places = {};
+  view.repos = {};
+  view.movedPulls = {};
+  view.glances = {};
+  view.width = width;
+  return view.render({ notify() {}, spawn() {} });
+}
+
+function findElement(node, id) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const found = findElement(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+const cx = { notify() {} };
+const press = { position: { x: 110, y: 230 }, local_position: { x: 10, y: 5 }, bounds: { x: 100, y: 225, width: 180, height: 30 } };
+const move = (x, y, localX, localY) => ({ position: { x, y }, local_position: { x: localX, y: localY }, pressed_button: 'left' });
+const dragTo = move(116, 230, 26, 30);
+const over = y => ({ local_position: { x: 10, y }, bounds: { x: 100, y: 200, width: 180, height: 30 } });
+
+test('space and terminal drag previews follow root coordinates only after the threshold', () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: alpha', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  const group = groupSpaces(spaces, [])[0], entry = treeOrder(group, new Set()).find(item => item.item.space.id === 'a');
+  const check = (draw, sourceId, label) => {
+    draw().handlers.left(press);
+    renderFixture(view, state).handlers.on_window_mouse_move(move(113, 230, 23, 30), cx);
+    assert.equal(findElement(renderFixture(view, state), 'drag-preview'), null);
+    renderFixture(view, state).handlers.on_window_mouse_move(move(116, 230, 26, 30), cx);
+    const root = renderFixture(view, state), ghost = root.children.at(-1);
+    assert.equal(ghost.id, 'drag-preview');
+    assert.equal(ghost.children[0].children[0], label);
+    assert.deepEqual(ghost.styles.left, [16]);
+    assert.deepEqual(ghost.styles.top, [25]);
+    assert.deepEqual(ghost.styles.w, [180]);
+    assert.deepEqual(ghost.styles.h, [30]);
+    assert.deepEqual(ghost.handlers, {});
+    assert.ok('cursor_grabbing' in root.styles);
+    assert.deepEqual(draw().styles.opacity, [0.5]);
+    if (sourceId === 'space-a') assert.deepEqual(findElement(root, sourceId).styles.opacity, [0.5]);
+    root.handlers.on_window_mouse_move(move(145, 260, 55, 60), cx);
+    const moved = findElement(renderFixture(view, state), 'drag-preview');
+    assert.deepEqual(moved.styles.left, [45]);
+    assert.deepEqual(moved.styles.top, [55]);
+    view.cancelDrag(cx);
+    assert.equal(findElement(renderFixture(view, state), 'drag-preview'), null);
+  };
+  check(() => view.spaceRow(entry, group, null, null, theme), 'space-a', 'alpha');
+  check(() => view.soloAgentRow({ address: 't1', title: 'π HERDR: Fix it' }, null, theme), 'agent-t1', 'π Fix it');
+  check(() => view.shellRow({ terminal: 't2', name: 'Shell', tab: 'tab' }, null, spaces[0], theme), 'terminal-t2', 'Shell');
+});
+
+test('the drag preview stays under the pointer at any zoom', () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: alpha', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.settings = { zoom: 2 };
+  const group = groupSpaces(spaces, [])[0], entry = treeOrder(group, new Set()).find(item => item.item.space.id === 'a');
+  view.spaceRow(entry, group, null, null, theme).handlers.left(press);
+  renderFixture(view, state).handlers.on_window_mouse_move(move(116, 230, 26, 30), cx);
+  const ghost = findElement(renderFixture(view, state), 'drag-preview');
+  assert.deepEqual([ghost.styles.left, ghost.styles.top, ghost.styles.w, ghost.styles.h], [[8], [12.5], [90], [15]]);
+});
+
+test('entering a row does not undo the edge zone the pointer is in', () => {
+  const spaces = ['P', 'P: a', 'P: b', 'P: c'].map((name, i) => ({ id: String(i), name, machine: null }));
+  const { state, view } = fixture(spaces);
+  const group = groupSpaces(spaces, [])[0], entries = treeOrder(group, new Set());
+  const row = index => view.spaceRow(entries.find(entry => entry.item.space.id === String(index)), group, null, null, theme);
+  row(3).handlers.left(press);
+  view.dragMove(move(116, 230, 26, 30), cx);
+  row(1).handlers.on_mouse_move(over(1), cx);
+  row(1).handlers.on_hover(true, cx);
+  assert.equal(view.hoveredDrop.place, 'before');
+  view.drop(cx);
+  assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: '3', index: 2 } }]);
+});
+
+test('a sibling that cannot take the space as a child reorders from its middle', () => {
+  const spaces = [{ id: 'x', name: 'X', machine: null }, { id: 'xy', name: 'X: y', machine: null }];
+  for (const [y, place, moves] of [[13, 'before', []], [17, 'after', [{ name: 'space.move', args: { id: 'x', index: 2 } }]]]) {
+    const { state, view } = fixture(spaces);
+    state.shared['workstreams.projects'] = { xy: null };
+    const group = groupSpaces(spaces, [], { xy: null }).find(item => item.tasks), entries = treeOrder(group, new Set());
+    const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
+    row('x').handlers.left(press);
+    view.dragMove(move(116, 230, 26, 30), cx);
+    row('xy').handlers.on_hover(true, cx);
+    assert.equal(view.hoveredDrop, null);
+    row('xy').handlers.on_mouse_move(over(y), cx);
+    assert.equal(view.hoveredDrop.place, place);
+    view.drop(cx);
+    assert.deepEqual(state.commands, moves);
+  }
+});
+
+test('sibling edge drops move to the first and last positions without renaming', () => {
+  const spaces = ['P', 'P: a', 'P: b', 'P: c'].map((name, i) => ({ id: String(i), name, machine: null }));
+  for (const [from, target, y, expected] of [[3, 1, 1, 2], [1, 3, 29, 4], [2, 3, 1, 3], [3, 1, 29, 3]]) {
+    const { state, view } = fixture(spaces);
+    const group = groupSpaces(spaces, [])[0], entries = treeOrder(group, new Set());
+    const row = index => view.spaceRow(entries.find(entry => entry.item.space.id === String(index)), group, null, null, theme);
+    row(from).handlers.left(press);
+    view.dragMove(move(116, 230, 26, 30), cx);
+    row(target).handlers.on_mouse_move(over(y), cx);
+    assert.equal(view.hoveredDrop.place, y < 9 ? 'before' : 'after');
+    const line = row(target).children.at(-1);
+    if (y < 9) { assert.deepEqual(line.styles.h, [2]); assert.deepEqual(line.styles.top, [0]); }
+    else assert.notEqual(line?.styles?.h?.[0], 2);
+    view.drop(cx);
+    assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: String(from), index: expected } }]);
+  }
+});
+
+test('top-level drops move a project with all its spaces, and a task alone', () => {
+  const spaces = [{ id: 'child', name: 'Z: child', machine: null }, { id: 'task', name: 'task', machine: null },
+    { id: 'main', name: 'Z', machine: null }, { id: 'other', name: 'other', machine: null }];
+  const move = (id, index) => ({ name: 'space.move', args: { id, index } });
+  for (const [from, target, y, moves] of [['main', 'task', 1, [move('main', 2), move('child', 2)]], ['task', 'main', 29, [move('task', 3)]],
+    ['main', 'other', 29, [move('main', 4), move('child', 4)]]]) {
+    const { state, view } = fixture(spaces);
+    const groups = groupSpaces(spaces, []);
+    const row = id => {
+      const group = groups.find(item => item.items.some(member => member.space.id === id));
+      const entry = treeOrder(group, new Set()).find(item => item.item.space.id === id);
+      return view.spaceRow(entry, group, group.tasks ? null : { name: group.name }, null, theme);
+    };
+    row(from).handlers.left(press);
+    view.dragMove(dragTo, cx);
+    row(target).handlers.on_mouse_move(over(y), cx);
+    view.drop(cx);
+    assert.deepEqual(state.commands, moves);
+  }
+});
+
+test('a project without a main space drags and takes drops like any top-level row', () => {
+  const spaces = [{ id: 'a', name: 'Pooling: a', machine: null, tabs: [] }, { id: 't', name: 'T', machine: null, tabs: [] },
+    { id: 'b', name: 'Pooling: b', machine: null, tabs: [] }];
+  for (const [source, target, y, moves] of [['project-name-Pooling', 'space-t', 29, [{ name: 'space.move', args: { id: 'a', index: 2 } }]],
+    ['space-t', 'project-name-Pooling', 1, [{ name: 'space.move', args: { id: 't', index: 1 } }]]]) {
+    const { state, view } = fixture(spaces);
+    const root = renderFixture(view, state);
+    findElement(root, source).handlers.left(press);
+    root.handlers.on_window_mouse_move(dragTo, cx);
+    findElement(renderFixture(view, state), target).handlers.on_mouse_move(over(y), cx);
+    assert.equal(view.hoveredDrop.place, y < 9 ? 'before' : 'after');
+    view.drop(cx);
+    assert.deepEqual(state.commands, moves);
+  }
+});
+
+test('a project header with nothing to drag still folds on the first click after a drag elsewhere', () => {
+  const { state, view } = fixture([]);
+  view.suppressClick = true;
+  const header = view.projectRow({ name: 'Empty', tasks: false, projectNote: null, items: [] }, false, theme);
+  header.handlers.left(press);
+  header.handlers.on_click();
+  assert.deepEqual(state.shared['workstreams.collapsed'], ['Empty']);
+  assert.equal(view.drag, undefined);
+});
+
+test("an after-drop's line sits below the target's whole block, not between it and its children", () => {
+  const spaces = ['Pooling: a', 'Pooling: b', 'T', 'P', 'P: x', 'P: x: deep', 'P: y'].map(name => ({ id: name, name, machine: null, tabs: [] }));
+  const lineAfter = (source, target) => {
+    const { state, view } = fixture(spaces);
+    findElement(renderFixture(view, state), source).handlers.left(press);
+    renderFixture(view, state).handlers.on_window_mouse_move(dragTo, cx);
+    findElement(renderFixture(view, state), target).handlers.on_mouse_move(over(29), cx);
+    const ids = [...findElement(renderFixture(view, state), 'workstream-list').children].map(child => child.id).filter(Boolean);
+    assert.equal(ids.filter(id => id === 'drop-line').length, 1);
+    return ids[ids.indexOf('drop-line') - 1];
+  };
+  assert.equal(lineAfter('space-T', 'project-name-Pooling'), 'space-Pooling: b');
+  assert.equal(lineAfter('space-T', 'space-P'), 'space-P: y');
+  assert.equal(lineAfter('space-P: y', 'space-P: x'), 'space-P: x: deep');
+});
+
+test('top-level edge drops reach the first and last space positions', () => {
+  const spaces = ['first', 'middle', 'last'].map((name, i) => ({ id: String(i), name, machine: null }));
+  for (const [from, target, y, index] of [[2, 0, 1, 1], [0, 2, 29, 3]]) {
+    const { state, view } = fixture(spaces);
+    const group = groupSpaces(spaces, [])[0], entries = treeOrder(group, new Set());
+    const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === String(id)), group, null, null, theme);
+    row(from).handlers.left(press);
+    view.dragMove(move(116, 230, 26, 30), cx);
+    row(target).handlers.on_mouse_move(over(y), cx);
+    view.drop(cx);
+    assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: String(from), index } }]);
+  }
+});
+
+test('only siblings offer edge zones; the middle still nests', async () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null },
+    { id: 'b', name: 'P: b', machine: null }, { id: 'deep', name: 'P: b: deep', machine: null },
+    { id: 'remote', name: 'P: remote', machine: 'remote' }];
+  const { state, view } = fixture(spaces);
+  const group = groupSpaces(spaces, [])[0], entries = treeOrder(group, new Set());
+  const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
+  row('a').handlers.left(press);
+  view.dragMove(move(116, 230, 26, 30), cx);
+  for (const id of ['deep', 'remote']) {
+    for (const y of [1, 29]) {
+      row(id).handlers.on_mouse_move(over(y), cx);
+      assert.equal(view.hoveredDrop.place, 'into');
+    }
+  }
+  row('b').handlers.on_mouse_move(over(15), cx);
+  assert.equal(view.hoveredDrop.place, 'into');
+  let work;
+  view.drop({ notify() {}, spawn(task) { work = task(); } });
+  await work;
+  assert.deepEqual(state.commands, [{ name: 'space.rename', args: { id: 'a', name: 'P: b: a' } }]);
+});
+
+test('nesting one task into another uses the destination task as its project in both layouts', async () => {
+  for (const width of [300, 100]) {
+    const spaces = [{ id: 'a', name: 'A', machine: null, tabs: [] }, { id: 'b', name: 'B', machine: null, tabs: [] }];
+    const { state, view } = fixture(spaces);
+    const root = renderFixture(view, state, width);
+    findElement(root, 'space-a').handlers.left(press);
+    root.handlers.on_window_mouse_move(move(116, 230, 26, 30), cx);
+    findElement(root, 'space-b').handlers.on_mouse_move(over(15), cx);
+    assert.equal(view.hoveredDrop.place, 'into');
+    state.machines = [{ name: null, layout: 'ready' }];
+    let work;
+    view.drop({ notify() {}, spawn(task) { work = task(); } });
+    await work;
+    assert.deepEqual(state.commands, [{ name: 'space.rename', args: { id: 'a', name: 'B: A' } }]);
+    assert.deepEqual(state.shared['workstreams.projects'], { a: 'B' });
+    const renamed = [{ ...spaces[0], name: 'B: A' }, spaces[1]];
+    const groups = groupSpaces(renamed, [], state.shared['workstreams.projects']);
+    assert.equal(groups.length, 1);
+    assert.equal(groups[0].name, 'B');
+    const child = treeOrder(groups[0], new Set()).find(entry => entry.item.space.id === 'a');
+    assert.equal(child.parent.item.space.id, 'b');
+  }
+});
+
+test('rendered top-level rows follow anchor space order with empty headers last', () => {
+  const spaces = [{ id: 'c', name: 'Z: child', machine: null, tabs: [] }, { id: 't1', name: 'Task z', machine: null, tabs: [] },
+    { id: 'z', name: 'Z', machine: null, tabs: [] }, { id: 't2', name: 'Task a', machine: null, tabs: [] },
+    { id: 'h', name: 'A: child', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.promoted'] = { A: 'missing' };
+  state.shared['workstreams.prs'] = { one: { project: 'Empty Z' }, two: { project: 'Empty A' } };
+  const list = findElement(renderFixture(view, state), 'workstream-list');
+  const ids = [];
+  for (const row of list.children) if (row.id?.startsWith('space-') || row.id?.startsWith('project-name-')) ids.push(row.id);
+  assert.deepEqual(ids, ['space-t1', 'space-z', 'space-c', 'space-t2', 'project-name-A', 'space-h', 'project-name-Empty A', 'project-name-Empty Z']);
+  assert.deepEqual(view.sidebarOrder.map(item => item.id), ['t1', 'z', 'c', 't2', 'h']);
+});
 
 test("main row selects its space while its chevron folds without selecting", () => {
   const parent = { id: "p", name: "P", machine: null }, child = { id: "c", name: "P: child", machine: null };
