@@ -556,17 +556,17 @@ export default class Workstreams extends View {
     action();
   }
 
-  setFold(key, fold) {
-    const next = foldChange(foldKeys(shared("workstreams.collapsed")), foldKeys(shared("workstreams.expanded")), key, fold);
+  setFold(key, fold, defaultClosed = false) {
+    const next = foldChange(foldKeys(shared("workstreams.collapsed")), foldKeys(shared("workstreams.expanded")), key, fold, defaultClosed);
     setShared("workstreams.collapsed", next.collapsed);
     setShared("workstreams.expanded", next.expanded);
   }
 
-  chevron(key, folded, foldable) {
+  chevron(key, folded, foldable, defaultClosed = false) {
     if (!foldable) return div().w(15).flex_none();
     return div().id(`fold-${key}`).w(15).flex_none().cursor_pointer()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); this.setFold(key, !folded); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.setFold(key, !folded, defaultClosed); })
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none());
   }
 
@@ -611,7 +611,7 @@ export default class Workstreams extends View {
         if (closed && foldable) this.setFold(key, false);
         run("space.select", { id: space.id });
       }))
-      .child(this.chevron(key, closed, foldable))
+      .child(this.chevron(key, closed, foldable, entry.children.length === 0))
       .child(div().flex_1().min_w(0).truncate().child(label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null),

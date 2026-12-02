@@ -310,10 +310,12 @@ export function foldKeys(value) {
     .map(key => key.startsWith("space:") || key === "\u0000tasks" ? key : projectLabel(key)));
 }
 
-// Folding `key` records it in `collapsed`; opening it records it in `expanded`.
-export function foldChange(collapsed, expanded, key, fold) {
+// Opening `key` records it in `expanded`. Folding a row that starts open records it in `collapsed`;
+// folding one that starts folded (a leaf) just forgets it, so a child added later still shows.
+export function foldChange(collapsed, expanded, key, fold, defaultClosed = false) {
   const c = new Set(collapsed), e = new Set(expanded);
-  if (fold) { c.add(key); e.delete(key); } else { c.delete(key); e.add(key); }
+  if (!fold) { c.delete(key); e.add(key); }
+  else { e.delete(key); if (defaultClosed) c.delete(key); else c.add(key); }
   return { collapsed: [...c], expanded: [...e] };
 }
 

@@ -89,8 +89,9 @@ test("clicking a folded workstream opens and selects it; leaving it or clicking 
   assert.deepEqual(state.shared["workstreams.expanded"], ["space:c"]);
   assert.equal(state.commands.length, 2);
   view.spaceRow(open, group, null, null, theme, true).children[0].handlers.on_click({}, { stop_propagation() {} });
-  assert.deepEqual(state.shared["workstreams.collapsed"], ["space:c"]);
+  assert.deepEqual(state.shared["workstreams.collapsed"], []);
   assert.deepEqual(state.shared["workstreams.expanded"], []);
+  assert.equal(child([]).closed, true);
 });
 
 test("a row with nothing to fold shows no chevron and clicking it only selects", () => {

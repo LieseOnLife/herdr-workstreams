@@ -224,6 +224,17 @@ test("leaf rows start folded, open once expanded, and only rows with children hi
 test("fold changes move a key between folded and opened", () => {
   assert.deepEqual(foldChange(new Set(['space:a']), new Set(), 'space:a', false), { collapsed: [], expanded: ['space:a'] });
   assert.deepEqual(foldChange(new Set(['P']), new Set(['space:a']), 'space:a', true), { collapsed: ['P', 'space:a'], expanded: [] });
+  assert.deepEqual(foldChange(new Set(['space:a']), new Set(['space:a']), 'space:a', true, true), { collapsed: [], expanded: [] });
+});
+
+test("a re-folded leaf still shows a child added under it later", () => {
+  const { collapsed, expanded } = foldChange(new Set(), new Set(['space:a']), 'space:a', true, true);
+  const group = groupSpaces([{ id: 'p', name: 'P' }, { id: 'a', name: 'P: a' }, { id: 'b', name: 'P: a: b' }], [])[0];
+  const rows = treeOrder(group, new Set(collapsed), new Set(expanded));
+  assert.deepEqual(rows.map(entry => [entry.item.space.id, entry.hidden]), [['p', false], ['a', false], ['b', false]]);
+});
+
+test("fold keys normalize project labels and drop non-strings", () => {
   assert.deepEqual([...foldKeys(['🎱 Pooling', 'space:x', 7, '\u0000tasks'])], ['Pooling', 'space:x', '\u0000tasks']);
   assert.deepEqual([...foldKeys(undefined)], []);
 });
