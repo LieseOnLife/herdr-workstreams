@@ -3,6 +3,11 @@ export function publishedGlance(terminal) {
   return typeof line === "string" ? line.trim().slice(0, 140) : null;
 }
 
+// An agent whose turn ended on a question is waiting on the person, though Herdr calls it done or idle.
+export function agentStatus(agent, terminal) {
+  return (agent.status === "done" || agent.status === "idle") && publishedGlance(terminal)?.startsWith("❓") ? "blocked" : agent.status;
+}
+
 export function sessionPath(terminal) {
   const path = terminal?.labels?.["omp.session"];
   return typeof path === "string" && path.startsWith("/") && path.endsWith(".jsonl") ? path : null;
