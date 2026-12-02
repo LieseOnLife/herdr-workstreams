@@ -2,7 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
-import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
+import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
@@ -14,6 +14,8 @@ const PR_INTERVAL = 90000;
 const GLANCE_INTERVAL = 30000;
 const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
 const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
+// Herdr's "blocked" means the agent is waiting on the person; say so.
+const statusWord = state => state === "blocked" ? "needs you" : state;
 // Tokens stay in the subprocess environment, not in arguments or files.
 const FETCH_LOGIN = String.raw`
 set +x
@@ -435,7 +437,7 @@ export default class Workstreams extends View {
   }
 
   status(t, state) {
-    return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${state}` : "");
+    return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${statusWord(state)}` : "");
   }
   openDialog(menu, details = {}) {
     this.cancelDrag();
@@ -822,7 +824,10 @@ export default class Workstreams extends View {
     }
     this.paneBranches = paneBranches;
     const terminalByAddress = new Map(all.map(terminal => [terminal.address, terminal]));
-    const orchestrators = agents().filter(agent => !terminalByAddress.get(agent.address)?.parent);
+    const orchestrators = agents().filter(agent => !terminalByAddress.get(agent.address)?.parent).map(agent => {
+      const status = agentStatus(agent, terminalByAddress.get(agent.address));
+      return status === agent.status ? agent : { ...agent, status };
+    });
     const bySpace = new Map();
     for (const agent of orchestrators) {
       if (!bySpace.has(agent.space)) bySpace.set(agent.space, []);
@@ -940,7 +945,7 @@ export default class Workstreams extends View {
             rows.push(h_flex().justify_center().flex_none().child(this.terminalControls(h_flex().id(`agent-${agent.address}`).w(32).h(25).gap(2)
               .items_center().justify_center().rounded(6).cursor_pointer()
               .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
-              .tooltip(`${label} · ${agent.status}`).on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
+              .tooltip(`${label} · ${statusWord(agent.status)}`).on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
               .child(div().max_w(18).truncate().text_size(10).text_color(t.muted).child(label))
               .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●")), agent.address, label)));
           }
