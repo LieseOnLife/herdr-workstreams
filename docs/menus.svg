@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <!-- Right-click and + New menus. Drawn from the herdr-pink theme's colors with made-up projects; not a screenshot. -->
+  <rect x="0" y="0" width="1100" height="330" rx="12" fill="#f6dbe7"/>
+  <text x="30" y="34" font-size="14" fill="#3b2130" font-weight="700">Right-click any space</text>
+  <text x="400" y="34" font-size="14" fill="#3b2130" font-weight="700">+ New</text>
+  <text x="770" y="34" font-size="14" fill="#3b2130" font-weight="700">Right-click a PR chip</text>
+  <g>
+  <rect x="30" y="48" width="300" height="30" rx="8" fill="#e0a9c2"/>
+  <polyline points="43,58 48,63 43,68" fill="none" stroke="#b0306f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="59" y="68" font-size="15" fill="#b0306f" font-weight="700">Checkout redesign</text>
+  <text x="322" y="67" font-size="11" fill="#d6337a" text-anchor="end">● needs you</text>
+  </g>
+  <path d="M150 66 l0 17 l4.5 -4 l3 7 l2.8 -1.2 l-3 -6.8 l6 0 z" fill="#3b2130" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+  <rect x="140" y="86" width="220" height="227" rx="10" fill="#fff8fb" stroke="#d9a2ba"/>
+  <rect x="145" y="91" width="210" height="31" rx="7" fill="#e0a9c2"/>
+  <text x="156" y="112" font-size="12.8" fill="#3b2130">Open note</text>
+  <text x="156" y="143" font-size="12.8" fill="#3b2130">New workstream…</text>
+  <text x="156" y="174" font-size="12.8" fill="#3b2130">Rename…</text>
+  <text x="156" y="205" font-size="12.8" fill="#3b2130">Move to project…</text>
+  <text x="156" y="236" font-size="12.8" fill="#3b2130">Change linked note…</text>
+  <text x="156" y="267" font-size="12.8" fill="#3b2130">Unlink note</text>
+  <text x="156" y="298" font-size="12.8" fill="#3b2130">Close…</text>
+  <rect x="400" y="48" width="300" height="31" rx="8" fill="#efc9da"/>
+  <text x="412" y="68" font-size="11.5" fill="#755062">Workstreams</text>
+  <text x="636" y="68" font-size="11" fill="#755062" text-anchor="end">PRs</text>
+  <rect x="646" y="54" width="46" height="20" rx="6" fill="#e6b6cb"/>
+  <text x="688" y="68" font-size="11" fill="#3b2130" text-anchor="end">+ New</text>
+  <path d="M672 66 l0 17 l4.5 -4 l3 7 l2.8 -1.2 l-3 -6.8 l6 0 z" fill="#3b2130" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+  <rect x="460" y="86" width="240" height="103" rx="10" fill="#fff8fb" stroke="#d9a2ba"/>
+  <rect x="465" y="91" width="230" height="31" rx="7" fill="#e0a9c2"/>
+  <text x="476" y="112" font-size="12.8" fill="#3b2130">New project…</text>
+  <text x="476" y="143" font-size="12.8" fill="#3b2130">New workstream…</text>
+  <text x="476" y="174" font-size="12.8" fill="#3b2130">New task…</text>
+  <rect x="770" y="52" width="66" height="20" rx="5" fill="#fbe8f0"/>
+  <text x="776" y="66" font-size="11.5" fill="#6a4757">#415 ✍️</text>
+  <path d="M810 64 l0 17 l4.5 -4 l3 7 l2.8 -1.2 l-3 -6.8 l6 0 z" fill="#3b2130" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
+  <rect x="790" y="86" width="300" height="134" rx="10" fill="#fff8fb" stroke="#d9a2ba"/>
+  <rect x="795" y="91" width="290" height="31" rx="7" fill="#e0a9c2"/>
+  <text x="806" y="112" font-size="12.8" fill="#3b2130">Go to π Wire the new cart API</text>
+  <text x="806" y="143" font-size="12.8" fill="#3b2130">Move to workstream…</text>
+  <text x="806" y="174" font-size="12.8" fill="#3b2130">Move to project…</text>
+  <text x="806" y="205" font-size="12.8" fill="#3b2130">Open on GitHub</text>
+</svg>
