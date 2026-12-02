@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
+import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -485,20 +485,28 @@ export default class Workstreams extends View {
   }
 
 
-  terminalControls(element, address) {
-    return element.on_mouse_down("left", (event) => {
-      this.suppressClick = false;
-      this.hoveredDrop = null;
-      this.drag = { terminal: address, start: event.position, moving: false, focus: focused() };
-    }).on_mouse_down("right", (_event, cx) => {
-      cx.stop_propagation();
-      this.openDialog("terminal", { terminal: address });
-    });
+  terminalControls(element, address, label) {
+    return element.when(this.drag?.moving && this.drag.terminal === address, el => el.opacity(0.5))
+      .on_mouse_down("left", (event) => {
+        this.suppressClick = false;
+        this.hoveredDrop = null;
+        this.drag = { terminal: address, label, start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
+      }).on_mouse_down("right", (_event, cx) => {
+        cx.stop_propagation();
+        this.openDialog("terminal", { terminal: address });
+      });
+  }
+
+  siblings(target, drag = this.drag) {
+    if (!drag?.space || !target.space || !target.entry || drag.space.id === target.space.id
+        || (drag.space.machine ?? null) !== (target.space.machine ?? null)) return false;
+    if (drag.depth === 0 || target.entry.depth === 0) return drag.depth === 0 && target.entry.depth === 0;
+    return drag.group === target.group && (drag.parent?.id ?? null) === (target.entry.parent?.item.space.id ?? null);
   }
 
   validDrop(target) {
     if (this.drag?.space) return Boolean(target.space && !this.containsNode(this.drag.node, target.space.id)
-      && reparentName(this.drag.space, target.space, this.drag.parent));
+      && (this.siblings(target) || reparentName(this.drag.space, target.space, this.drag.parent)));
     const source = this.drag?.moving && this.drag.terminal ? terminalSource(this.drag.terminal, panes(), spaces()) : null;
     return !target.space || !source || (source.machine === target.space.machine && source.space?.id !== target.space.id);
   }
@@ -509,11 +517,26 @@ export default class Workstreams extends View {
 
   dropTarget(element, target) {
     const selected = this.validDrop(target) && this.drag?.moving && this.hoveredDrop?.key === target.key;
-    return element.when(selected, el => el.bg(theme().selected)).on_hover((hovered, cx) => {
-      if (hovered && this.drag?.moving && this.validDrop(target)) this.hoveredDrop = target;
-      else if (this.hoveredDrop?.key === target.key) this.hoveredDrop = null;
-      if (this.drag?.moving) cx.notify();
-    });
+    const place = selected ? this.hoveredDrop.place ?? "into" : null;
+    const update = (event, cx) => {
+      if (!this.drag?.moving || !this.validDrop(target)) return;
+      const fraction = event.local_position.y / event.bounds.height;
+      const next = this.siblings(target) && fraction < 0.3 ? "before"
+        : this.siblings(target) && fraction > 0.7 ? "after" : "into";
+      if (this.hoveredDrop?.key !== target.key || this.hoveredDrop.place !== next) {
+        this.hoveredDrop = { ...target, place: next };
+        cx.notify();
+      }
+    };
+    return element.relative().when(place === "into", el => el.bg(theme().selected))
+      .when(place === "before" || place === "after", el => el.child(
+        div().absolute().left(0).right(0).h(2).bg(theme().accent)
+          .when(place === "before", line => line.top(0)).when(place === "after", line => line.bottom(0))))
+      .on_mouse_move(update).on_hover((hovered, cx) => {
+        if (hovered && this.drag?.moving && this.validDrop(target)) this.hoveredDrop = { ...target, place: "into" };
+        else if (!hovered && this.hoveredDrop?.key === target.key) this.hoveredDrop = null;
+        if (this.drag?.moving) cx.notify();
+      });
   }
 
   dragMove(event, cx) {
@@ -523,6 +546,9 @@ export default class Workstreams extends View {
       this.drag.moving = true;
       this.suppressClick = true;
       this.dragHandle.focus();
+    }
+    if (this.drag.moving) {
+      this.drag.position = event.local_position;
       cx.notify();
     }
   }
@@ -543,6 +569,15 @@ export default class Workstreams extends View {
     if (!drag?.moving || !target) return;
     if (drag.space) {
       if (!target.space || this.containsNode(drag.node, target.space.id)) return;
+      if (target.place === "before" || target.place === "after") {
+        if (!this.siblings(target, drag)) return;
+        const all = spaces(), from = all.findIndex(space => space.id === drag.space.id);
+        const over = all.findIndex(space => space.id === target.space.id);
+        if (from < 0 || over < 0) return;
+        const index = over - Number(from < over) + Number(target.place === "after") + 1;
+        run("space.move", { id: drag.space.id, index });
+        return;
+      }
       const name = reparentName(drag.space, target.space, drag.parent);
       if (!name) return;
       cx.spawn(async () => {
@@ -590,16 +625,18 @@ export default class Workstreams extends View {
     return rail ? h_flex().justify_center().flex_none().child(target) : target;
   }
 
-  spaceControls(element, entry, group, project) {
+  spaceControls(element, entry, group, project, label) {
     const space = entry.item.space;
-    return element.on_mouse_down("left", event => {
-      this.suppressClick = false;
-      this.hoveredDrop = null;
-      this.drag = { space, node: entry, parent: entry.parent?.item.space, start: event.position, moving: false, focus: focused() };
-    }).on_mouse_down("right", (_e, cx) => {
-      cx.stop_propagation();
-      this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name });
-    });
+    return element.when(this.drag?.moving && this.drag.space?.id === space.id, el => el.opacity(0.5))
+      .on_mouse_down("left", event => {
+        this.suppressClick = false;
+        this.hoveredDrop = null;
+        this.drag = { space, node: entry, parent: entry.parent?.item.space, depth: entry.depth, group: group.name, label,
+          start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
+      }).on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name });
+      });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, PRs).
@@ -620,8 +657,8 @@ export default class Workstreams extends View {
       .child(this.chevron(key, closed, foldable, entry.children.length === 0))
       .child(div().flex_1().min_w(0).truncate().child(label))
       .child(this.status(t, state));
-    return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null),
-      { key: `space:${space.id}`, space, group: group.tasks ? space.name : group.name, project });
+    return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null, label),
+      { key: `space:${space.id}`, space, entry, group: group.name, project });
   }
 
   agentLabel(agent, terminal) {
@@ -636,7 +673,7 @@ export default class Workstreams extends View {
       .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
       .tooltip(line || label)
       .on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label)), agent.address);
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label)), agent.address, label);
   }
 
   agentRow(agent, terminal, t, depth = 0) {
@@ -648,7 +685,7 @@ export default class Workstreams extends View {
       .child(h_flex().h(24).gap(6).items_center()
         .child(div().flex_1().min_w(0).truncate().tooltip(label).text_color(t.foreground).child(label))
         .child(this.status(t, agent.status)))
-      .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line))), agent.address);
+      .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line))), agent.address, label);
   }
 
   shellRow(pane, terminal, space, t, rail = false, depth = 0) {
@@ -661,7 +698,7 @@ export default class Workstreams extends View {
         run("pane.focus", { terminal: pane.terminal });
       }))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(label));
-    return this.terminalControls(row, pane.terminal);
+    return this.terminalControls(row, pane.terminal, label);
   }
 
   pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0) {
@@ -793,7 +830,7 @@ export default class Workstreams extends View {
       const note = this.notes.find(note => note.type === "project-index" && projectLabel(note.file) === projectLabel(placement.project)) ?? null;
       groups.push({ name: note?.file ?? placement.project, tasks: false, projectNote: note, items: [] });
     }
-    groups.sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
+    const orderedGroups = sortGroups(groups.flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]), ss);
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     const displayed = [];
     const order = [];
@@ -815,7 +852,7 @@ export default class Workstreams extends View {
       if (!locationsBySpace.has(space.id)) locationsBySpace.set(space.id, []);
       locationsBySpace.get(space.id).push(location);
     }
-    for (const group of groups) {
+    for (const group of orderedGroups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const main = mainItem(group);
       const entries = treeOrder(group, folded, expanded);
@@ -846,8 +883,9 @@ export default class Workstreams extends View {
             .child(this.chevron(key, closed, entry.children.length > 0))
             .child(div().text_color(t.muted).child(String(item.space.index)))
             .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")));
-          rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null),
-            { key: `space:${item.space.id}`, space: item.space, group: group.tasks ? item.space.name : group.name, project })));
+          const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
+          rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
+            { key: `space:${item.space.id}`, space: item.space, entry, group: group.name, project })));
           if (closed && entry.children.length) continue;
           for (const agent of members) {
             displayed.push(agent.address);
@@ -858,7 +896,7 @@ export default class Workstreams extends View {
               .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
               .tooltip(`${label} · ${agent.status}`).on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
               .child(div().max_w(18).truncate().text_size(10).text_color(t.muted).child(label))
-              .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●")), agent.address)));
+              .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●")), agent.address, label)));
           }
           for (const pane of shells) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
           continue;
@@ -891,7 +929,8 @@ export default class Workstreams extends View {
     if (!checking()) setAgentOrder(displayed);
     const button = (id, text, tip, action) => div().id(id).h(26).px(5).flex_none().flex().items_center().justify_center().rounded(6)
       .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(action).child(text);
-    return v_flex().id("root").track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
+    return v_flex().id("root").relative().track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
+      .when(this.drag?.moving, el => el.cursor_grabbing())
       .on_window_mouse_move((event, cx) => this.dragMove(event, cx))
       .on_window_mouse_up("left", (_event, cx) => this.drop(cx))
       .on_mouse_down_out((_event, cx) => this.cancelDrag(cx))
@@ -902,7 +941,12 @@ export default class Workstreams extends View {
         .when(rail, el => el.justify_center())
         .child(button("github", rail ? "P" : "PRs", "Open GitHub pull requests", () => run("mod.open", { name: "github" })))
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
-      .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows));
+      .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))
+      .when(this.drag?.moving && this.drag.position, el => el.child(
+        h_flex().id("drag-preview").absolute().left(this.drag.position.x - this.drag.offset.x).top(this.drag.position.y - this.drag.offset.y)
+          .w(this.drag.bounds?.width ?? 100).h(this.drag.bounds?.height ?? 28).px(8).items_center().rounded(8)
+          .bg(t.raised).border_1().border_color(t.accent).opacity(0.92).text_color(t.foreground)
+          .child(div().flex_1().min_w(0).truncate().child(this.drag.label))));
   }
 
 }

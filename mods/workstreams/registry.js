@@ -262,12 +262,19 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}) {
       tasks.items.push({ ...item, label: item.space.name });
     } else result.push(group);
   }
-  result.sort((a, b) => a.name.localeCompare(b.name));
   if (tasks.items.length) {
-    tasks.items.sort((a, b) => a.space.name.localeCompare(b.space.name));
+    const indices = new Map(spaces.map((space, index) => [space.id, index]));
+    tasks.items.sort((a, b) => indices.get(a.space.id) - indices.get(b.space.id));
     result.push(tasks);
   }
-  return result;
+  return sortGroups(result, spaces);
+}
+
+// Projects use their main space as their position, or their first member if they have no main.
+export function sortGroups(groups, spaces) {
+  const indices = new Map(spaces.map((space, index) => [space.id, index]));
+  const position = group => indices.get((mainItem(group) ?? group.items[0])?.space.id) ?? Infinity;
+  return groups.sort((a, b) => position(a) - position(b) || a.name.localeCompare(b.name));
 }
 
 // The prefix may differ from the note's display name, including its emoji.
