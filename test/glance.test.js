@@ -30,11 +30,16 @@ function fixture(terminal) {
   return { state, sidebar };
 }
 
-test("an agent that finished on a question needs you, whatever Herdr calls it", () => {
-  const asking = { labels: { "workstreams.glance": " ❓ Want me to merge #13?" } };
-  const said = { labels: { "workstreams.glance": "Merged #13." } };
+test("an agent that finished on a question or parked needs you, whatever Herdr calls it", () => {
+  const glance = line => ({ labels: { "workstreams.glance": line } });
+  const asking = glance(" ❓ Want me to merge #13?");
+  const said = glance("Merged #13.");
   for (const [status, terminal, expected] of [["done", asking, "blocked"], ["idle", asking, "blocked"], ["working", asking, "working"],
-    ["blocked", asking, "blocked"], ["done", said, "done"], ["idle", said, "idle"], ["done", { labels: {} }, "done"], ["idle", undefined, "idle"]])
+    ["blocked", asking, "blocked"], ["done", said, "done"], ["idle", said, "idle"], ["done", { labels: {} }, "done"], ["idle", undefined, "idle"],
+    ["done", glance("🅿️ parked: pr3 waits on 1Password · needs you: 2"), "blocked"],
+    ["idle", glance("✅ done: pr8a opened · needs you: 1"), "blocked"],
+    ["done", glance("✅ done: pr8a opened · needs you: 0"), "done"],
+    ["done", glance("✅ done: the sidebar now says needs you when an agent asks"), "done"]])
     assert.equal(agentStatus({ status }, terminal), expected, `${status} ${JSON.stringify(terminal)}`);
 });
 

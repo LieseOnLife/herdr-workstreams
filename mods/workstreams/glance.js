@@ -3,9 +3,12 @@ export function publishedGlance(terminal) {
   return typeof line === "string" ? line.trim().slice(0, 140) : null;
 }
 
-// An agent whose turn ended on a question is waiting on the person, though Herdr calls it done or idle.
+// A glance that asks (❓ from the publishers) or reports a park or open asks (the AGENTS.md status
+// line `🅿️ parked: … · needs you: 2`) means the agent waits on the person, though Herdr says done or idle.
+const NEEDS_YOU = /^(?:❓|🅿)|needs you:\s*[1-9]/u;
 export function agentStatus(agent, terminal) {
-  return (agent.status === "done" || agent.status === "idle") && publishedGlance(terminal)?.startsWith("❓") ? "blocked" : agent.status;
+  // The whole label: the 140-character display cut could drop a trailing "needs you: 2".
+  return (agent.status === "done" || agent.status === "idle") && NEEDS_YOU.test(String(terminal?.labels?.["workstreams.glance"] ?? "").trim()) ? "blocked" : agent.status;
 }
 
 export function sessionPath(terminal) {
