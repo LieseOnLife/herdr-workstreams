@@ -439,7 +439,7 @@ export default class Workstreams extends View {
   }
   openDialog(menu, details = {}) {
     this.cancelDrag();
-    const popup = ["project", "space", "tasks", "pull", "terminal"].includes(menu);
+    const popup = ["project", "space", "pull", "terminal"].includes(menu);
     const menuRows = popup ? WorkstreamDialog.prototype.menuItems.call({ menu, p: details, project: details.project }).length : 0;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides(), promotedProjects());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
@@ -593,7 +593,7 @@ export default class Workstreams extends View {
       this.drag = { space, node: entry, parent: entry.parent?.item.space, start: event.position, moving: false, focus: focused() };
     }).on_mouse_down("right", (_e, cx) => {
       cx.stop_propagation();
-      this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project });
+      this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name });
     });
   }
 
@@ -603,11 +603,12 @@ export default class Workstreams extends View {
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
     const row = h_flex().id(`space-${space.id}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(top, el => el.pt(4).text_size(20).line_height("26px").font_black().text_color(t.accent))
+      .when(!top, el => el.text_size(15).font_bold().text_color(t.ansi5 ?? t.accent))
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
       .tooltip(`${space.name}${item.moved ? " · moved" : ""}`)
       .on_click(() => this.terminalClick(() => run("space.select", { id: space.id })))
       .child(this.chevron(key, closed, children.length > 0))
-      .child(div().flex_1().min_w(0).truncate().when(!top, el => el.text_color(t.foreground)).child(label))
+      .child(div().flex_1().min_w(0).truncate().child(label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null),
       { key: `space:${space.id}`, space, group: group.tasks ? space.name : group.name, project });

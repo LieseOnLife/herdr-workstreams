@@ -391,17 +391,15 @@ export class WorkstreamDialog {
       ...(this.p.placement ? [{ label: "Reset placement", action: "pr-reset" }] : []),
       { label: "Open on GitHub", action: "open-pr" },
     ];
-    if (this.menu === "tasks") return [{ label: "New workstream…", action: "new" }];
     if (this.menu === "project") return this.project.note
       ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
       : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }];
+    // Every space row gets the same menu; only a main row adds its project's note actions.
     return [
       ...(this.p.note || this.p.inheritedNote ? [{ label: "Open note", action: "open-space" }] : []),
-      ...(this.project ? [
-        ...(this.project.note && this.project.note.path !== (this.p.note ?? this.p.inheritedNote)?.path ? [{ label: "Open project note", action: "open-project" }] : []),
-        { label: "New workstream…", action: "new" },
-        ...(!this.project.note ? [{ label: "Link project to Obsidian note…", action: "link-project" }] : []),
-      ] : []),
+      ...(this.project?.note && this.project.note.path !== (this.p.note ?? this.p.inheritedNote)?.path ? [{ label: "Open project note", action: "open-project" }] : []),
+      { label: "New workstream…", action: "new" },
+      ...(this.project && !this.project.note ? [{ label: "Link project to Obsidian note…", action: "link-project" }] : []),
       { label: "Rename…", action: "rename" },
       { label: "Move to project…", action: "move" },
       ...(this.p.note ? [
@@ -425,7 +423,9 @@ export class WorkstreamDialog {
   prompt(kind, cx) {
     this.view = "prompt";
     this.promptKind = kind;
-    const prefix = this.project && (this.project.note?.prefix || (this.project.note?.type === "project-index" ? this.project.note.file : this.project.name));
+    // A main row's new workstream takes its project prefix; any other space nests under its own name.
+    const prefix = this.project ? (this.project.note?.prefix || (this.project.note?.type === "project-index" ? this.project.note.file : this.project.name))
+      : kind === "new" ? this.p?.parent ?? null : null;
     const value = kind === "rename" ? this.space.name : kind === "pr-new" ? `${prefix ? `${prefix}: ` : ""}${newWorkstreamName(this.p.pr?.headRefName)}` : (kind === "new" || kind === "terminal-new") && prefix ? `${prefix}: ` : "";
     this.inputFor(value, kind === "project" ? "Project name" : "Workstream name", cx, kind === "rename");
     cx.notify();

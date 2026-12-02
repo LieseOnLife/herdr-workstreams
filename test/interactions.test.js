@@ -105,9 +105,9 @@ test("creation never modifies a project note", async () => {
 
 test("linked and unlinked workstreams offer the correct note actions", () => {
   const linked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: { note: { file: "a" } } });
-  assert.deepEqual(linked.map(item => item.label), ["Open note", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "Close…"]);
+  assert.deepEqual(linked.map(item => item.label), ["Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "Close…"]);
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
-  assert.deepEqual(unlinked.map(item => item.label), ["Rename…", "Move to project…", "Link to Obsidian note…", "Close…"]);
+  assert.deepEqual(unlinked.map(item => item.label), ["New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "Close…"]);
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", project: { note: { file: "p" } } });
   assert.deepEqual(project.map(item => item.label), ["Open note", "New workstream…"]);
 });
@@ -545,6 +545,18 @@ test("a main space keeps both workstream and project menu actions", () => {
   assert.ok(menu.some(item => item.action === 'link-project'));
   assert.ok(menu.some(item => item.action === 'link'));
   assert.ok(menu.some(item => item.action === 'rename'));
+});
+
+test("any space's New workstream… nests under it; a main row uses its project prefix", () => {
+  const prefill = (p, project) => {
+    const dialog = { p, project, space: p.space, inputFor(value) { this.value = value; } };
+    WorkstreamDialog.prototype.prompt.call(dialog, "new", { notify() {} });
+    return dialog.value;
+  };
+  assert.equal(prefill({ parent: "MAZE enforce" }, null), "MAZE enforce: ");
+  assert.equal(prefill({ parent: "Pooling: fallback" }, null), "Pooling: fallback: ");
+  assert.equal(prefill({ parent: null }, { name: "🎱 CAVM Account Pooling", note: { type: "project-index", file: "🎱 CAVM Account Pooling", prefix: "Pooling" } }), "Pooling: ");
+  assert.equal(prefill({}, null), "");
 });
 
 test("moving a main or renaming a non-main never changes a project note's prefix", async () => {
