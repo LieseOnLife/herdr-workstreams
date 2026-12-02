@@ -180,11 +180,15 @@ export function createProject(name, notes = [], alive = active) {
   requireLocalLayout();
   const label = projectLabel(name);
   if (spaces().some(space => projectLabel(space.name) === label)) throw new Error(`A space named "${name}" already exists`);
-  if (Object.values(projectOverrides()).some(project => typeof project === "string" && projectLabel(project) === label)
-      || notes.some(note => (note.type === "project-index" && projectLabel(note.file) === label) || (note.prefix && projectLabel(note.prefix) === label)))
-    throw new Error(`"${name}" is already a project; use New workstream… in it`);
   const saved = shared("workstreams.pendingProjects");
   const pending = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  if (Object.entries(pending).some(([key, request]) => request?.expires > Date.now() && projectLabel(key) === label))
+    throw new Error(`"${name}" is already being created`);
+  if (Object.values(projectOverrides()).some(project => typeof project === "string" && projectLabel(project) === label)
+      || groupSpaces(spaces(), notes, projectOverrides(), promotedProjects()).some(group => !group.tasks && projectLabel(group.name) === label)
+      || notes.some(note => (note.type === "project-index" && projectLabel(note.file) === label) || (note.prefix && projectLabel(note.prefix) === label)
+        || (projectTarget(note.project) && projectLabel(projectTarget(note.project)) === label)))
+    throw new Error(`"${name}" is already a project; use New workstream… in it`);
   setShared("workstreams.pendingProjects", { ...pending, [name]: { previous: spaces().map(space => space.id), expires: Date.now() + 60000 } });
   try { run("space.new", { name, folder: home(), machine: "" }); }
   catch (error) { setShared("workstreams.pendingProjects", pending); throw error; }

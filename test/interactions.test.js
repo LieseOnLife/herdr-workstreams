@@ -621,11 +621,28 @@ test("a pending project that never appears expires without an override", () => {
 
 test("a new project can't take a space's, project's or note prefix's name, emoji or not", () => {
   const state = fixture();
-  state.spaces = [space, { id: "e", name: "🎱 Foo", machine: null }];
+  state.spaces = [space, { id: "e", name: "🎱 Foo", machine: null }, { id: "a", name: "Bar: a", machine: null }, { id: "b", name: "Bar: b", machine: null }];
   state.shared["workstreams.projects"] = { x: "🧪 FAFO" };
-  const notes = [{ type: "project-index", file: "🎱 CAVM Account Pooling", prefix: "Pooling" }, { type: "project-index", file: "📽️ Transfer" }];
+  const notes = [{ type: "project-index", file: "🎱 CAVM Account Pooling", prefix: "Pooling", spaces: [] }, { type: "project-index", file: "📽️ Transfer", spaces: [] },
+    { type: "task", file: "Ticket", project: "[[🧭 Roadmap]]", spaces: [] }];
   assert.throws(() => createProject("Foo", notes), /space named "Foo"/);
-  for (const name of ["FAFO", "Pooling", "CAVM Account Pooling", "Transfer"]) assert.throws(() => createProject(name, notes), /already a project/);
+  for (const name of ["FAFO", "Pooling", "CAVM Account Pooling", "Transfer", "Bar", "Roadmap"]) assert.throws(() => createProject(name, notes), /already a project/, name);
+});
+
+test("a second New project… with the same name waits for the first", () => {
+  const state = fixture();
+  createProject("Late", [], () => true);
+  assert.throws(() => createProject("🧪 Late", [], () => true), /already being created/);
+  assert.equal(state.commands.length, 1);
+  state.shared["workstreams.pendingProjects"].Late.expires = 0;
+  createProject("Late", [], () => true);
+  assert.equal(state.commands.length, 2);
+});
+
+test("a refused New project… leaves nothing behind", () => {
+  const state = fixture();
+  state.spaces = [space, { id: "e", name: "Foo", machine: null }];
+  assert.throws(() => createProject("Foo", []), /space named/);
   assert.equal(state.commands.length, 0);
   assert.equal(state.shared["workstreams.pendingProjects"], undefined);
 });

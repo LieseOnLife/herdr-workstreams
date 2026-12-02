@@ -761,6 +761,7 @@ export default class Workstreams extends View {
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
     const folded = foldKeys(shared("workstreams.collapsed")), expanded = foldKeys(shared("workstreams.expanded"));
+    if (!checking()) reconcilePendingProjects(ss);
     const overrides = projectOverrides();
     const layouts = machines();
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
@@ -770,7 +771,7 @@ export default class Workstreams extends View {
     }
     const groups = groupSpaces(ss, this.notes, overrides, promotedProjects());
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) this.promote(groups, ss, cx);
-    if (!checking()) { reconcilePrPlacements(ss); reconcilePendingProjects(ss); }
+    if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
     const pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
     if (!checking()) {
