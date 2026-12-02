@@ -98,7 +98,7 @@ export default class Tabs extends View {
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
     // Same rule as the workstreams sidebar's NEEDS_YOU (mods can't import each other): a glance that asks or is parked.
-    const asks = new Set(terminals().filter(x => /^(?:❓|🅿)|needs you:\s*[1-9]/u.test(String(x.labels?.["workstreams.glance"] ?? "").trim())).map(x => x.address));
+    const asks = new Set(terminals().filter(x => /^(?:❓|🅿)|needs you:\s*[1-9]/iu.test(String(x.labels?.["workstreams.glance"] ?? "").trim())).map(x => x.address));
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     if (selected !== this.selected || active !== this.selectedIndex) {

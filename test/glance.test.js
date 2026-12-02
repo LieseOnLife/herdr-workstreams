@@ -39,6 +39,8 @@ test("an agent that finished on a question or parked needs you, whatever Herdr c
     ["done", glance("🅿️ parked: pr3 waits on 1Password · needs you: 2"), "blocked"],
     ["idle", glance("✅ done: pr8a opened · needs you: 1"), "blocked"],
     ["done", glance("✅ done: pr8a opened · needs you: 0"), "done"],
+    ["done", glance("✅ done: pr8a opened · Needs you: 1"), "blocked"],
+    ["done", glance(`🔁 working: ${"x".repeat(150)} · needs you: 3`), "blocked"],
     ["done", glance("✅ done: the sidebar now says needs you when an agent asks"), "done"]])
     assert.equal(agentStatus({ status }, terminal), expected, `${status} ${JSON.stringify(terminal)}`);
 });
