@@ -304,11 +304,26 @@ export function spaceTree(group) {
   return roots;
 }
 
-export function treeOrder(group, folded) {
+// Fold keys as stored in `workstreams.collapsed` / `workstreams.expanded`.
+export function foldKeys(value) {
+  return new Set((Array.isArray(value) ? value : []).filter(key => typeof key === "string")
+    .map(key => key.startsWith("space:") || key === "\u0000tasks" ? key : projectLabel(key)));
+}
+
+// Folding `key` records it in `collapsed`; opening it records it in `expanded`.
+export function foldChange(collapsed, expanded, key, fold) {
+  const c = new Set(collapsed), e = new Set(expanded);
+  if (fold) { c.add(key); e.delete(key); } else { c.delete(key); e.add(key); }
+  return { collapsed: [...c], expanded: [...e] };
+}
+
+// A row with child spaces starts open; a leaf starts folded (only its title and a lone agent
+// show) until it is opened. Only rows with children hide spaces, so sidebar order is unchanged.
+export function treeOrder(group, folded, expanded = new Set()) {
   const order = [];
   const visit = (node, depth, hidden, parent, inheritedNote) => {
     const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${node.item.space.id}`;
-    const closed = folded.has(key) && node.children.length > 0;
+    const closed = folded.has(key) || (node.children.length === 0 && !expanded.has(key));
     const note = node.item.note ?? inheritedNote;
     order.push({ ...node, depth, hidden, parent, closed, inheritedNote });
     for (const child of node.children) visit(child, depth + 1, hidden || closed, node, note);

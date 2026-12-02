@@ -75,6 +75,44 @@ test("main row selects its space while its chevron folds without selecting", () 
   assert.equal(state.commands.length, 1);
 });
 
+test("clicking a folded workstream opens and selects it; leaving it or clicking again changes nothing", () => {
+  const { state, view } = fixture([{ id: "p", name: "P", machine: null }, { id: "c", name: "P: child", machine: null }]);
+  const group = groupSpaces(state.spaces, [])[0];
+  const child = expanded => treeOrder(group, new Set(state.shared["workstreams.collapsed"] ?? []), new Set(expanded)).find(entry => entry.item.space.id === "c");
+  assert.equal(child([]).closed, true);
+  view.spaceRow(child([]), group, null, null, theme, true).handlers.on_click();
+  assert.deepEqual(state.commands, [{ name: "space.select", args: { id: "c" } }]);
+  assert.deepEqual(state.shared["workstreams.expanded"], ["space:c"]);
+  const open = child(state.shared["workstreams.expanded"]);
+  assert.equal(open.closed, false);
+  view.spaceRow(open, group, null, null, theme, true).handlers.on_click();
+  assert.deepEqual(state.shared["workstreams.expanded"], ["space:c"]);
+  assert.equal(state.commands.length, 2);
+  view.spaceRow(open, group, null, null, theme, true).children[0].handlers.on_click({}, { stop_propagation() {} });
+  assert.deepEqual(state.shared["workstreams.collapsed"], ["space:c"]);
+  assert.deepEqual(state.shared["workstreams.expanded"], []);
+});
+
+test("a row with nothing to fold shows no chevron and clicking it only selects", () => {
+  const { state, view } = fixture([{ id: "t", name: "Task", machine: null }]);
+  const group = groupSpaces(state.spaces, [])[0], entry = treeOrder(group, new Set())[0];
+  const row = view.spaceRow(entry, group, null, null, theme, false);
+  assert.equal(row.children[0].handlers.on_click, undefined);
+  row.handlers.on_click();
+  assert.deepEqual(state.commands, [{ name: "space.select", args: { id: "t" } }]);
+  assert.equal(state.shared["workstreams.expanded"], undefined);
+});
+
+test("a space's only agent sits under its title and focuses that agent", () => {
+  const { state, view } = fixture([{ id: "p", name: "P", machine: null }]);
+  view.glances = {};
+  const row = view.soloAgentRow({ address: "t1", title: "π Fix it", focused: false, status: "idle" }, null, theme, 1);
+  assert.equal(row.id, "agent-t1");
+  assert.equal(row.children[0].children[0], "π Fix it");
+  row.handlers.on_click();
+  assert.deepEqual(state.commands, [{ name: "agent.focus", args: { terminal: "t1" } }]);
+});
+
 test("dropping a space onto another renames its subtree into that project", async () => {
   const spaces = [{ id: "p", name: "P", machine: null }, { id: "a", name: "P: a", machine: null },
     { id: "b", name: "P: a: b", machine: null }, { id: "q", name: "Q", machine: null }];

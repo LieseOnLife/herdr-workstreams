@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { adjacentSpace, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, treeOrder, treeStatus } from "./registry.js";
+import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, treeOrder, treeStatus } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -556,18 +556,17 @@ export default class Workstreams extends View {
     action();
   }
 
-  toggleFold(key) {
-    const current = shared("workstreams.collapsed");
-    const keys = new Set((Array.isArray(current) ? current : []).filter(value => typeof value === "string").map(value => value.startsWith("space:") || value === "\u0000tasks" ? value : projectLabel(value)));
-    keys.has(key) ? keys.delete(key) : keys.add(key);
-    setShared("workstreams.collapsed", [...keys]);
+  setFold(key, fold) {
+    const next = foldChange(foldKeys(shared("workstreams.collapsed")), foldKeys(shared("workstreams.expanded")), key, fold);
+    setShared("workstreams.collapsed", next.collapsed);
+    setShared("workstreams.expanded", next.expanded);
   }
 
-  chevron(key, folded, hasChildren) {
-    if (!hasChildren) return div().w(15).flex_none();
+  chevron(key, folded, foldable) {
+    if (!foldable) return div().w(15).flex_none();
     return div().id(`fold-${key}`).w(15).flex_none().cursor_pointer()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); this.toggleFold(key); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.setFold(key, !folded); })
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none());
   }
 
@@ -578,7 +577,7 @@ export default class Workstreams extends View {
       .when(!rail, el => el.h(45).px(8).pt(4).gap(6).text_size(20).line_height("26px").font_black())
       .text_color(t.accent).tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote } }); })
-      .on_click(() => this.toggleFold(key))
+      .on_click(() => this.setFold(key, !folded))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())
       .child(div().min_w(0).truncate().when(!rail, el => el.flex_1()).child(rail ? [...key][0] ?? "" : group.name));
     const target = this.dropTarget(row, { key: `group:${group.name}`, group: group.name, project: { name: group.name, note: group.projectNote } });
@@ -597,8 +596,10 @@ export default class Workstreams extends View {
     });
   }
 
-  spaceRow(entry, group, project, state, t) {
-    const { item, depth, closed, children } = entry, space = item.space;
+  // `foldable`: the row hides something when folded (child spaces, a second agent, shells, PRs).
+  // Clicking a folded row's title opens it; leaving it changes nothing.
+  spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0) {
+    const { item, depth, closed } = entry, space = item.space;
     const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : `space:${space.id}`;
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
     const row = h_flex().id(`space-${space.id}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
@@ -606,16 +607,34 @@ export default class Workstreams extends View {
       .when(!top, el => el.text_size(15).font_bold().text_color(t.ansi5 ?? t.accent))
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
       .tooltip(`${space.name}${item.moved ? " · moved" : ""}`)
-      .on_click(() => this.terminalClick(() => run("space.select", { id: space.id })))
-      .child(this.chevron(key, closed, children.length > 0))
+      .on_click(() => this.terminalClick(() => {
+        if (closed && foldable) this.setFold(key, false);
+        run("space.select", { id: space.id });
+      }))
+      .child(this.chevron(key, closed, foldable))
       .child(div().flex_1().min_w(0).truncate().child(label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null),
       { key: `space:${space.id}`, space, group: group.tasks ? space.name : group.name, project });
   }
 
+  agentLabel(agent, terminal) {
+    return terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
+  }
+
+  // A space's only agent sits right under its title, without a row or glance line of its own.
+  soloAgentRow(agent, terminal, t, depth = 0) {
+    const label = this.agentLabel(agent, terminal);
+    const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
+    return this.terminalControls(h_flex().id(`agent-${agent.address}`).h(20).pl(29 + 12 * depth).pr(8).mb(2).flex_none().items_center().rounded(6).cursor_pointer()
+      .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
+      .tooltip(line || label)
+      .on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label)), agent.address);
+  }
+
   agentRow(agent, terminal, t, depth = 0) {
-    const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
+    const label = this.agentLabel(agent, terminal);
     const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
     return this.terminalControls(v_flex().id(`agent-${agent.address}`).pl(28 + 12 * depth).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
       .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
@@ -741,7 +760,7 @@ export default class Workstreams extends View {
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
     const needsYou = new Set();
-    const folded = new Set((Array.isArray(shared("workstreams.collapsed")) ? shared("workstreams.collapsed") : []).filter(value => typeof value === "string").map(value => value.startsWith("space:") || value === "\u0000tasks" ? value : projectLabel(value)));
+    const folded = foldKeys(shared("workstreams.collapsed")), expanded = foldKeys(shared("workstreams.expanded"));
     const overrides = projectOverrides();
     const layouts = machines();
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
@@ -791,7 +810,7 @@ export default class Workstreams extends View {
     }
     for (const group of groups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
-      const entries = treeOrder(group, folded);
+      const entries = treeOrder(group, folded, expanded);
       if (project && !mainItem(group)) {
         const closed = folded.has(projectLabel(group.name));
         if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
@@ -800,13 +819,13 @@ export default class Workstreams extends View {
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
         const locations = locationsBySpace.get(item.space.id) ?? [];
-        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth);
+        const pullRows = this.pullRows(item, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth);
         const projectPullRows = project && depth === 0
-          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden && !closed, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
+          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
         order.push({ id: item.space.id, hidden });
         if (hidden) continue;
-        const members = bySpace.get(item.space.id) ?? [];
-        const state = treeStatus(entry, bySpace, closed);
+        const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];
+        const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
           const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
           const row = h_flex().id(`space-${item.space.id}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
@@ -818,11 +837,11 @@ export default class Workstreams extends View {
             .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")));
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null),
             { key: `space:${item.space.id}`, space: item.space, group: group.tasks ? item.space.name : group.name, project })));
-          if (closed) continue;
+          if (closed && entry.children.length) continue;
           for (const agent of members) {
             displayed.push(agent.address);
             const terminal = terminalByAddress.get(agent.address);
-            const label = terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address;
+            const label = this.agentLabel(agent, terminal);
             rows.push(h_flex().justify_center().flex_none().child(this.terminalControls(h_flex().id(`agent-${agent.address}`).w(32).h(25).gap(2)
               .items_center().justify_center().rounded(6).cursor_pointer()
               .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
@@ -830,17 +849,28 @@ export default class Workstreams extends View {
               .child(div().max_w(18).truncate().text_size(10).text_color(t.muted).child(label))
               .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●")), agent.address)));
           }
-          for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
+          for (const pane of shells) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
           continue;
         }
-        rows.push(this.spaceRow(entry, group, project, state, t));
-        if (closed) continue;
+        const solo = members.length === 1 ? members[0] : null;
+        const foldable = entry.children.length > 0 || members.length > 1 || shells.length > 0 || pullRows.length > 0 || projectPullRows.length > 0;
+        rows.push(this.spaceRow(entry, group, project, state, t, foldable));
+        if (solo) {
+          displayed.push(solo.address);
+          if (visible) this.requestGlance(solo, terminalByAddress.get(solo.address), item.space.machine);
+          rows.push(this.soloAgentRow(solo, terminalByAddress.get(solo.address), t, depth));
+        }
+        if (closed && foldable) {
+          for (const agent of members) if (agent !== solo) displayed.push(agent.address);
+          continue;
+        }
         for (const agent of members) {
+          if (agent === solo) continue;
           displayed.push(agent.address);
           if (visible) this.requestGlance(agent, terminalByAddress.get(agent.address), item.space.machine);
           rows.push(this.agentRow(agent, terminalByAddress.get(agent.address), t, depth));
         }
-        for (const pane of shellsBySpace.get(item.space.id) ?? []) rows.push(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth));
+        for (const pane of shells) rows.push(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth));
         rows.push(...pullRows, ...projectPullRows);
       }
     }

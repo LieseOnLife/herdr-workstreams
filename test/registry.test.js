@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { adjacentSpace, editPrefix, editSpaces, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+import { adjacentSpace, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
 
 test("adds a space without changing other frontmatter or the body", () => {
   const original = '---\ntype: project-index\n# keep\nherdr_spaces:\n  - Existing\nother: value\n---\nBody\n';
@@ -210,6 +210,22 @@ test("tree nests existing name ancestors, preserves orphans, and navigates visib
   assert.equal(adjacentSpace(order, '2', 1), '5');
   assert.equal(adjacentSpace(order, '4', -1), '2');
   assert.deepEqual(treeOrder(group, new Set(['P'])).filter(entry => !entry.hidden).map(entry => entry.item.space.id), ['3']);
+});
+
+test("leaf rows start folded, open once expanded, and only rows with children hide spaces", () => {
+  const group = groupSpaces([{ id: 'p', name: 'P' }, { id: 'a', name: 'P: a' }, { id: 'b', name: 'P: b' }], [])[0];
+  const rows = (folded, expanded) => treeOrder(group, new Set(folded), new Set(expanded)).map(entry => [entry.item.space.id, entry.closed, entry.hidden]);
+  assert.deepEqual(rows([], []), [['p', false, false], ['a', true, false], ['b', true, false]]);
+  assert.deepEqual(rows([], ['space:a']), [['p', false, false], ['a', false, false], ['b', true, false]]);
+  assert.deepEqual(rows(['P'], ['space:a']), [['p', true, false], ['a', false, true], ['b', true, true]]);
+  assert.deepEqual(rows(['space:a'], ['space:a'])[1], ['a', true, false]);
+});
+
+test("fold changes move a key between folded and opened", () => {
+  assert.deepEqual(foldChange(new Set(['space:a']), new Set(), 'space:a', false), { collapsed: [], expanded: ['space:a'] });
+  assert.deepEqual(foldChange(new Set(['P']), new Set(['space:a']), 'space:a', true), { collapsed: ['P', 'space:a'], expanded: [] });
+  assert.deepEqual([...foldKeys(['🎱 Pooling', 'space:x', 7, '\u0000tasks'])], ['Pooling', 'space:x', '\u0000tasks']);
+  assert.deepEqual([...foldKeys(undefined)], []);
 });
 
 test("folded status rolls up all descendants with blocked most urgent", () => {
