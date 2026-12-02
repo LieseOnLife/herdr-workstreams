@@ -593,10 +593,8 @@ export class WorkstreamDialog {
     const { path, suggestion, projectName } = this.pendingLink;
     this.perform(cx, async () => {
       if (rename) await renameAndLinkWorkstream(this.space, suggestion, path, this.p.dirs, this.alive, this.p.notes);
-      else {
-        await linkWorkstream(this.space, path, this.p.dirs, this.alive);
-        rememberProject(projectName, this.space.id);
-      }
+      else await linkWorkstream(this.space, path, this.p.dirs, this.alive);
+      rememberProject(projectName, this.space.id);
     });
   }
 

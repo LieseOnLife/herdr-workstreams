@@ -580,8 +580,9 @@ export default class Workstreams extends View {
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote } }); })
       .on_click(() => this.toggleFold(key))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())
-      .child(div().min_w(0).truncate().when(!rail, el => el.flex_1()).child(rail ? key.slice(0, 1) : group.name));
-    return this.dropTarget(row, { key: `group:${group.name}`, group: group.name, project: { name: group.name, note: group.projectNote } });
+      .child(div().min_w(0).truncate().when(!rail, el => el.flex_1()).child(rail ? [...key][0] ?? "" : group.name));
+    const target = this.dropTarget(row, { key: `group:${group.name}`, group: group.name, project: { name: group.name, note: group.projectNote } });
+    return rail ? h_flex().justify_center().flex_none().child(target) : target;
   }
 
   spaceControls(element, entry, group, project) {
