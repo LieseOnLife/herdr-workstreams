@@ -486,8 +486,8 @@ export default class Workstreams extends View {
   }
 
   projectRow(group, folded, t) {
-    return this.dropTarget(h_flex().id(group.tasks ? "project-tasks" : `project-name-${group.name}`).h(28).px(8).pt(4).flex_none().gap(5).items_center()
-      .rounded(7).text_size(11).font_medium().text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+    return this.dropTarget(h_flex().id(group.tasks ? "project-tasks" : `project-name-${group.name}`).h(45).px(8).pt(4).flex_none().gap(6).items_center()
+      .rounded(7).text_size(20).line_height("26px").font_black().text_color(t.accent).cursor_pointer().hover(s => s.bg(t.hover))
       .tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog(group.tasks ? "tasks" : "project", { project: { name: group.name, note: group.projectNote } }); })
       .on_click(() => {
@@ -497,7 +497,7 @@ export default class Workstreams extends View {
         keys.has(key) ? keys.delete(key) : keys.add(key);
         setShared("workstreams.collapsed", [...keys]);
       })
-      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())
+      .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())
       .child(div().flex_1().min_w(0).truncate().child(group.name)), { key: `group:${group.name}`, group: group.name, project: group.tasks ? null : { name: group.name, note: group.projectNote } });
   }
 
