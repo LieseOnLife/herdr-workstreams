@@ -929,7 +929,7 @@ export default class Workstreams extends View {
           const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
           const row = h_flex().id(`space-${item.space.id}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
             .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
-            .tooltip(`${item.space.name}${state ? ` · ${state}` : ""}${item.moved ? " · moved" : ""}`)
+            .tooltip(`${item.space.name}${state ? ` · ${statusWord(state)}` : ""}${item.moved ? " · moved" : ""}`)
             .on_click(() => this.terminalClick(() => run("space.select", { id: item.space.id })))
             .child(this.chevron(key, closed, entry.children.length > 0))
             .child(div().text_color(t.muted).child(String(item.space.index)))
