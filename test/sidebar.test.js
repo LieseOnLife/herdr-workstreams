@@ -217,6 +217,16 @@ test('a project without a main space drags and takes drops like any top-level ro
   }
 });
 
+test('a project header with nothing to drag still folds on the first click after a drag elsewhere', () => {
+  const { state, view } = fixture([]);
+  view.suppressClick = true;
+  const header = view.projectRow({ name: 'Empty', tasks: false, projectNote: null, items: [] }, false, theme);
+  header.handlers.left(press);
+  header.handlers.on_click();
+  assert.deepEqual(state.shared['workstreams.collapsed'], ['Empty']);
+  assert.equal(view.drag, undefined);
+});
+
 test("an after-drop's line sits below the target's whole block, not between it and its children", () => {
   const spaces = ['Pooling: a', 'Pooling: b', 'T', 'P', 'P: x', 'P: x: deep', 'P: y'].map(name => ({ id: name, name, machine: null, tabs: [] }));
   const lineAfter = (source, target) => {

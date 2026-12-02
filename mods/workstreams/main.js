@@ -510,11 +510,11 @@ export default class Workstreams extends View {
   // A top-level row's spaces on its anchor's machine, in sidebar order: what moves when the row moves.
   // Each task is its own row, so a task moves alone.
   topBlock(group, space = null) {
-    if (group.tasks) return space ? { machine: space.machine ?? null, ids: [space.id] } : null;
+    if (group.tasks) return space ? { machine: space.machine ?? null, anchor: space.id, ids: [space.id] } : null;
     const anchor = (mainItem(group) ?? group.items[0])?.space;
     if (!anchor) return null;
     const machine = anchor.machine ?? null;
-    return { machine, ids: treeOrder(group, new Set()).map(entry => entry.item.space).filter(member => (member.machine ?? null) === machine).map(member => member.id) };
+    return { machine, anchor: anchor.id, ids: treeOrder(group, new Set()).map(entry => entry.item.space).filter(member => (member.machine ?? null) === machine).map(member => member.id) };
   }
 
   validDrop(target) {
@@ -589,7 +589,7 @@ export default class Workstreams extends View {
     if (!drag?.moving || !target) return;
     if (drag.top && target.top && (target.place === "before" || target.place === "after")) {
       if (!this.siblings(target, drag)) return;
-      for (const move of blockMoves(spaces().map(space => space.id), drag.top.ids, target.top.ids, target.place)) run("space.move", move);
+      for (const move of blockMoves(spaces().map(space => space.id), drag.top.ids, target.top.ids, target.place, target.top.anchor)) run("space.move", move);
       return;
     }
     if (!drag.space && !drag.terminal) return;
@@ -644,12 +644,13 @@ export default class Workstreams extends View {
       .when(!rail, el => el.h(45).px(8).pt(4).gap(6).text_size(20).line_height("26px").font_black())
       .text_color(t.accent).tooltip(`${folded ? "Expand" : "Collapse"} ${group.name}`)
       .when(this.drag?.moving && this.drag.key === dragKey, el => el.opacity(0.5))
-      .when(Boolean(top), el => el.on_mouse_down("left", event => {
+      .on_mouse_down("left", event => {
         this.suppressClick = false;
+        if (!top) return;
         this.hoveredDrop = null;
         this.drag = { key: dragKey, top, group: group.name, label: group.name, depth: 0,
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
-      }))
+      })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote } }); })
       .on_click(() => this.terminalClick(() => this.setFold(key, !folded)))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())

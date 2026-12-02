@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { adjacentSpace, blockMoves, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+import { adjacentSpace, blockMoves, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
 
 test("block moves leave the block contiguous before or after the target, everything else in order", () => {
   const apply = (order, moves) => moves.reduce((list, { id, index }) => { const next = list.filter(item => item !== id); next.splice(index - 1, 0, id); return next; }, order);
@@ -13,6 +13,27 @@ test("block moves leave the block contiguous before or after the target, everyth
   for (const [order, block, target, place, expected] of cases) assert.deepEqual(apply(order, blockMoves(order, block, target, place)), expected, `${block} ${place} ${target}`);
   assert.deepEqual(blockMoves(['X', 'A'], ['X'], ['A'], 'before'), []);
   assert.deepEqual(blockMoves(['X', 'A'], ['X'], ['gone'], 'after'), []);
+});
+
+test("a top-level drop lands where the sidebar shows it even when projects' spaces are interleaved", () => {
+  const apply = (order, moves) => moves.reduce((list, { id, index }) => { const next = list.filter(item => item !== id); next.splice(index - 1, 0, id); return next; }, order);
+  const sidebar = ids => {
+    const spaces = ids.map(id => ({ id, name: id }));
+    const rows = groupSpaces(spaces, []).flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]);
+    return sortGroups(rows, spaces).map(group => group.tasks ? group.items[0].space.name : group.name);
+  };
+  const p = ['P', 'P: child'], pooling = ['Pooling: a', 'Pooling: b'];
+  for (const [order, block, target, place, expected] of [
+    [['P', 'T', 'P: child', 'U'], ['U'], p, 'after', ['P', 'U', 'T']],
+    [['P', 'T', 'U', 'P: child'], ['T'], p, 'after', ['P', 'T', 'U']],
+    [['P: child', 'T', 'P', 'U'], ['U'], p, 'before', ['T', 'U', 'P']],
+    [['Pooling: a', 'T', 'Pooling: b', 'U'], ['U'], pooling, 'after', ['Pooling', 'U', 'T']],
+    [['T', 'Pooling: a', 'U', 'Pooling: b'], pooling, ['T'], 'before', ['Pooling', 'T', 'U']],
+  ]) {
+    const moves = blockMoves(order, block, target, place, target[0]);
+    assert.deepEqual(sidebar(apply(order, moves)), expected, `${block} ${place} ${target[0]} in ${order}`);
+  }
+  assert.deepEqual(blockMoves(['P', 'T', 'U', 'P: child'], ['T'], p, 'after', 'P'), []);
 });
 
 test("drops an agent title's all-caps tag but keeps its glyphs and words", () => {

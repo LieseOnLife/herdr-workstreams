@@ -277,10 +277,12 @@ export function sortGroups(groups, spaces) {
   return groups.sort((a, b) => position(a) - position(b) || a.name.localeCompare(b.name));
 }
 
-// space.move calls that make `block` (ids, in order) one contiguous run just before the first of
-// `target`'s ids or just after the last, leaving every other space in its order.
-export function blockMoves(order, block, target, place) {
-  const working = [...order], moves = [];
+// space.move calls that make `block` (ids, in order) one contiguous run next to `target`'s anchor,
+// the space the sidebar sorts that row by: just before the run of `target`'s ids that ends at the
+// anchor, or just after the run that starts there. Other spaces keep their order, so no other
+// top-level row changes place.
+export function blockMoves(order, block, target, place, anchor = target[0]) {
+  const working = [...order], members = new Set(target), moves = [];
   let previous = null;
   for (const id of block) {
     const was = working.indexOf(id);
@@ -289,9 +291,10 @@ export function blockMoves(order, block, target, place) {
     let at;
     if (previous !== null) at = working.indexOf(previous) + 1;
     else {
-      const found = target.map(other => working.indexOf(other)).filter(index => index >= 0);
-      if (!found.length) return [];
-      at = place === "before" ? Math.min(...found) : Math.max(...found) + 1;
+      at = working.indexOf(anchor);
+      if (at < 0) return [];
+      if (place === "before") while (at > 0 && members.has(working[at - 1])) at--;
+      else { while (at + 1 < working.length && members.has(working[at + 1])) at++; at++; }
     }
     working.splice(at, 0, id);
     if (at !== was) moves.push({ id, index: at + 1 });
