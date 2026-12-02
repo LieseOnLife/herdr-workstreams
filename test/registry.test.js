@@ -1,6 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { adjacentSpace, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+import { adjacentSpace, blockMoves, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+
+test("block moves leave the block contiguous before or after the target, everything else in order", () => {
+  const apply = (order, moves) => moves.reduce((list, { id, index }) => { const next = list.filter(item => item !== id); next.splice(index - 1, 0, id); return next; }, order);
+  const cases = [
+    [['X', 'A', 'Y', 'B'], ['X', 'Y'], ['B'], 'after', ['A', 'B', 'X', 'Y']],
+    [['A', 'B', 'X', 'C', 'Y'], ['X', 'Y'], ['A'], 'before', ['X', 'Y', 'A', 'B', 'C']],
+    [['A', 'X', 'B', 'C', 'Y'], ['X', 'Y'], ['B', 'C'], 'after', ['A', 'B', 'C', 'X', 'Y']],
+    [['A', 'B', 'C', 'X'], ['X'], ['B', 'C'], 'before', ['A', 'X', 'B', 'C']],
+  ];
+  for (const [order, block, target, place, expected] of cases) assert.deepEqual(apply(order, blockMoves(order, block, target, place)), expected, `${block} ${place} ${target}`);
+  assert.deepEqual(blockMoves(['X', 'A'], ['X'], ['A'], 'before'), []);
+  assert.deepEqual(blockMoves(['X', 'A'], ['X'], ['gone'], 'after'), []);
+});
 
 test("drops an agent title's all-caps tag but keeps its glyphs and words", () => {
   assert.equal(stripTitleTag("π ⢰ 🐄 HERDR: Complete agent updates"), "π ⢰ 🐄 Complete agent updates");

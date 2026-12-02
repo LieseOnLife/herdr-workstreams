@@ -277,6 +277,29 @@ export function sortGroups(groups, spaces) {
   return groups.sort((a, b) => position(a) - position(b) || a.name.localeCompare(b.name));
 }
 
+// space.move calls that make `block` (ids, in order) one contiguous run just before the first of
+// `target`'s ids or just after the last, leaving every other space in its order.
+export function blockMoves(order, block, target, place) {
+  const working = [...order], moves = [];
+  let previous = null;
+  for (const id of block) {
+    const was = working.indexOf(id);
+    if (was < 0) continue;
+    working.splice(was, 1);
+    let at;
+    if (previous !== null) at = working.indexOf(previous) + 1;
+    else {
+      const found = target.map(other => working.indexOf(other)).filter(index => index >= 0);
+      if (!found.length) return [];
+      at = place === "before" ? Math.min(...found) : Math.max(...found) + 1;
+    }
+    working.splice(at, 0, id);
+    if (at !== was) moves.push({ id, index: at + 1 });
+    previous = id;
+  }
+  return moves;
+}
+
 // The prefix may differ from the note's display name, including its emoji.
 export function mainItem(group) {
   if (group.tasks) return null;
