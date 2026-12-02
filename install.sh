@@ -6,7 +6,7 @@ app_home=${HERDR_APP_HOME:-"$HOME/.config/herdr-app"}
 mods_dir=$app_home/mods
 
 # Check both destinations before replacing either managed copy.
-for mod in workstreams workstreams-menu; do
+for mod in workstreams workstreams-menu workstreams-tabs; do
   source_dir=$repo/mods/$mod
   dest=$mods_dir/$mod
   marker=$dest/.$mod-source
@@ -24,7 +24,7 @@ for mod in workstreams workstreams-menu; do
 done
 
 mkdir -p -- "$mods_dir"
-for mod in workstreams workstreams-menu; do
+for mod in workstreams workstreams-menu workstreams-tabs; do
   source_dir=$repo/mods/$mod
   dest=$mods_dir/$mod
   if [ ! -L "$dest" ] && [ -d "$dest" ] && [ "$(CDPATH= cd -- "$dest" && pwd -P)" = "$source_dir" ]; then

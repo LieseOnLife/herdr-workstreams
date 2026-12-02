@@ -188,6 +188,10 @@ export function projectTarget(link) {
 const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
 export const projectLabel = name => name.replace(EMOJI, "").trim() || name.trim();
 
+// "π ⢰ 🐄 HERDR: Fix X" -> "π ⢰ 🐄 Fix X": an all-caps tag before an agent title's first words
+// repeats the space it sits in. Keep in sync with stripTag in mods/workstreams-tabs/main.js.
+export const stripTitleTag = title => title.replace(/^((?:π|[^\p{L}\p{N}])*)\p{Lu}[\p{Lu}\p{N}_-]{1,15}:\s+(?=\S)/u, "$1");
+
 export function suggestedSpaceName(name, note, notes) {
   const target = projectTarget(note?.project);
   const project = note?.type === "project-index" ? note : target && notes.find(item => item.type === "project-index" && projectLabel(item.file) === projectLabel(target));
@@ -200,7 +204,7 @@ export function suggestedPrefixName(name, prefix) {
   return `${prefix}: ${name.replace(/^.+?:\s+/, "")}`;
 }
 
-export function groupSpaces(spaces, notes, overrides = {}) {
+export function groupSpaces(spaces, notes, overrides = {}, promoted = {}) {
   const prefixes = new Map(), matches = new Map(), projects = new Map();
   for (const note of notes) if (note.type === "project-index") {
     const key = projectLabel(note.file), existing = projects.get(key);
@@ -219,29 +223,162 @@ export function groupSpaces(spaces, notes, overrides = {}) {
     const prefix = projectLabel(note.file);
     if (prefix && !prefixes.has(prefix)) prefixes.set(prefix, note.file);
   }
+  for (const space of spaces) {
+    const prefix = space.name.match(/^(.+?):\s+(.+)$/)?.[1];
+    if (prefix && !prefixes.has(projectLabel(prefix))) prefixes.set(projectLabel(prefix), prefix);
+  }
+  for (const project of Object.values(overrides)) {
+    if (typeof project === "string" && !prefixes.has(projectLabel(project))) prefixes.set(projectLabel(project), project);
+  }
   const groups = new Map();
   for (const space of spaces) {
     const note = matches.get(space.name);
     const split = space.name.match(/^(.+?):\s+(.+)$/);
     const noteProject = note?.type === "project-index" ? note.file : projectTarget(note?.project);
     const overridden = Object.prototype.hasOwnProperty.call(overrides, space.id);
-    const project = overridden ? overrides[space.id] : noteProject || (split ? prefixes.get(projectLabel(split[1])) || split[1] : null);
+    const project = overridden ? overrides[space.id] : noteProject || (split ? prefixes.get(projectLabel(split[1])) || split[1] : prefixes.get(projectLabel(space.name)) || null);
     const normalized = project === null ? null : projectLabel(project);
     const key = normalized === null ? "\0tasks" : `project:${normalized}`;
     const projectNote = projects.get(normalized) ?? null;
+    const matchesPrefix = split && normalized !== null && projectLabel(prefixes.get(projectLabel(split[1])) || split[1]) === normalized;
     const noteName = projectNote?.type === "project-index" ? projectNote.file : null;
     const memberName = split && projectLabel(split[1]) === normalized ? split[1] : project;
     const display = noteName && EMOJI.test(noteName) ? noteName : project && EMOJI.test(project) ? project : memberName && EMOJI.test(memberName) ? memberName : noteName || project;
-    if (!groups.has(key)) groups.set(key, { name: display ?? "Tasks", tasks: normalized === null, projectNote, items: [] });
+    if (!groups.has(key)) groups.set(key, { name: display ?? "Tasks", tasks: normalized === null, projectNote, prefix: projectNote?.prefix || (matchesPrefix ? split[1] : null), explicit: false, items: [] });
     const group = groups.get(key);
     if (noteName && EMOJI.test(noteName)) group.name = noteName;
     else if (!EMOJI.test(group.name) && display && EMOJI.test(display)) group.name = display;
     if (!group.projectNote && projectNote) group.projectNote = projectNote;
-    let label = space.name;
-    if (split && normalized !== null && projectLabel(prefixes.get(projectLabel(split[1])) || split[1]) === normalized) label = split[2];
+    if (!group.prefix && matchesPrefix) group.prefix = split[1];
+    if (overridden || noteProject || projectNote) group.explicit = true;
+    const label = matchesPrefix ? split[2] : space.name;
     group.items.push({ space, label, note, moved: overridden && Boolean(noteProject) && (project === null || normalized !== projectLabel(noteProject)) });
   }
-  return [...groups.values()].sort((a, b) => Number(a.tasks) - Number(b.tasks) || a.name.localeCompare(b.name));
+  const result = [], tasks = groups.get("\0tasks") ?? { name: "Tasks", tasks: true, projectNote: null, items: [] };
+  for (const group of groups.values()) {
+    if (group.tasks) continue;
+    if (!group.explicit && group.items.length === 1 && !Object.prototype.hasOwnProperty.call(promoted, projectLabel(group.name))) {
+      const item = group.items[0];
+      tasks.items.push({ ...item, label: item.space.name });
+    } else result.push(group);
+  }
+  result.sort((a, b) => a.name.localeCompare(b.name));
+  if (tasks.items.length) {
+    tasks.items.sort((a, b) => a.space.name.localeCompare(b.space.name));
+    result.push(tasks);
+  }
+  return result;
+}
+
+// The prefix may differ from the note's display name, including its emoji.
+export function mainItem(group) {
+  if (group.tasks) return null;
+  const names = [group.prefix, group.name].filter(Boolean).map(projectLabel);
+  return group.items.find(item => names.includes(projectLabel(item.space.name))) ?? null;
+}
+
+export function promotions(groups) {
+  return groups.flatMap(group => !group.tasks && group.items.length && !mainItem(group)
+    ? [{ space: group.items[0].space, name: group.projectNote?.prefix || group.prefix || projectLabel(group.name) }]
+    : []);
+}
+
+// Keep each item's original order while attaching only existing name ancestors.
+export function spaceTree(group) {
+  if (group.tasks) return group.items.map(item => ({ item, children: [] }));
+  const main = mainItem(group), roots = [], nodes = new Map();
+  for (const item of group.items) {
+    const key = projectLabel(item.space.name);
+    if (!nodes.has(key)) nodes.set(key, { item, children: [] });
+  }
+  const root = main && nodes.get(projectLabel(main.space.name));
+  if (root) roots.push(root);
+  for (const item of group.items) {
+    if (item === main) continue;
+    const existing = nodes.get(projectLabel(item.space.name));
+    const node = existing.item === item ? existing : { item, children: [] };
+    const split = item.space.name.match(/^(.*):\s+(.+)$/);
+    const parent = split ? nodes.get(projectLabel(split[1])) : null;
+    if (parent && parent !== node) {
+      node.item = { ...item, label: split[2] };
+      parent.children.push(node);
+    } else if (root) root.children.push(node);
+    else roots.push(node);
+  }
+  return roots;
+}
+
+// Fold keys as stored in `workstreams.collapsed` / `workstreams.expanded`.
+export function foldKeys(value) {
+  return new Set((Array.isArray(value) ? value : []).filter(key => typeof key === "string")
+    .map(key => key.startsWith("space:") || key === "\u0000tasks" ? key : projectLabel(key)));
+}
+
+// Opening `key` records it in `expanded`. Folding a row that starts open records it in `collapsed`;
+// folding one that starts folded (a leaf) just forgets it, so a child added later still shows.
+export function foldChange(collapsed, expanded, key, fold, defaultClosed = false) {
+  const c = new Set(collapsed), e = new Set(expanded);
+  if (!fold) { c.delete(key); e.add(key); }
+  else { e.delete(key); if (defaultClosed) c.delete(key); else c.add(key); }
+  return { collapsed: [...c], expanded: [...e] };
+}
+
+// A row with child spaces starts open; a leaf starts folded (only its title and a lone agent
+// show) until it is opened. Only rows with children hide spaces, so sidebar order is unchanged.
+export function treeOrder(group, folded, expanded = new Set()) {
+  const order = [];
+  const visit = (node, depth, hidden, parent, inheritedNote) => {
+    const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${node.item.space.id}`;
+    const closed = folded.has(key) || (node.children.length === 0 && !expanded.has(key));
+    const note = node.item.note ?? inheritedNote;
+    order.push({ ...node, depth, hidden, parent, closed, inheritedNote });
+    for (const child of node.children) visit(child, depth + 1, hidden || closed, node, note);
+  };
+  const hasMain = !group.tasks && Boolean(mainItem(group));
+  for (const node of spaceTree(group)) visit(node, group.tasks || hasMain ? 0 : 1, !group.tasks && !hasMain && folded.has(projectLabel(group.name)), null, group.tasks ? null : group.projectNote);
+  return order;
+}
+
+const STATUS_RANK = { idle: 1, working: 2, done: 3, blocked: 4 };
+export function treeStatus(node, bySpace, descendants = false) {
+  let best = null;
+  const visit = current => {
+    for (const agent of bySpace.get(current.item.space.id) ?? []) {
+      if ((STATUS_RANK[agent.status] ?? 0) > (STATUS_RANK[best] ?? 0)) best = agent.status;
+    }
+    if (descendants) for (const child of current.children) visit(child);
+  };
+  visit(node);
+  return best;
+}
+
+// Rename a whole named subtree; non-prefix members retain their own names.
+export function subtreeRenames(node, name, prefix = node.item.space.name) {
+  const changes = [], prefixes = new Set([prefix, node.item.space.name].map(projectLabel));
+  const visit = current => {
+    const space = current.item.space;
+    if (current === node) changes.push({ space, name });
+    else {
+      const separators = /:\s+/g;
+      let separator;
+      while ((separator = separators.exec(space.name))) {
+        if (prefixes.has(projectLabel(space.name.slice(0, separator.index)))) {
+          changes.push({ space, name: name + space.name.slice(separator.index) });
+          break;
+        }
+      }
+    }
+    for (const child of current.children) visit(child);
+  };
+  visit(node);
+  return changes.filter(change => change.name !== change.space.name);
+}
+
+export function reparentName(source, target, parent) {
+  if (source.id === target.id || parent?.id === target.id || target.name.startsWith(`${source.name}: `)) return null;
+  const last = source.name.split(": ").pop();
+  const name = `${target.name}: ${last}`;
+  return name === source.name ? null : name;
 }
 
 // The space `delta` steps from `current` in sidebar order, wrapping and skipping spaces

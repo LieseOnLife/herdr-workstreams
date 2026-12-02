@@ -1,6 +1,6 @@
 # Workstreams for Herdr
 
-A clickable sidebar for projects, Herdr spaces, their orchestrators, and pull request stacks. It groups spaces using Obsidian frontmatter, shows agent status, and opens an agent, space, or pull request when clicked. Project headings collapse; the compact rail appears below 160 px. The PRs button opens the Herdr GitHub mod, and `+` starts a new space.
+A clickable sidebar for projects, Herdr spaces, their orchestrators, and pull request stacks. It groups spaces using Obsidian frontmatter, shows agent status, and opens an agent, space, or pull request when clicked. Project headings collapse; the compact rail appears below 160 px. The PRs button opens the Herdr GitHub mod, and **+ New** offers a new project, workstream (in a project or under any space), or task.
 
 ## Install
 
@@ -8,9 +8,12 @@ A clickable sidebar for projects, Herdr spaces, their orchestrators, and pull re
 ./install.sh
 herdr-app check ~/.config/herdr-app/mods/workstreams
 herdr-app check ~/.config/herdr-app/mods/workstreams-menu
+herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
 ```
 
-The installer copies both mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout and set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
+The installer copies the three mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout, set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action, and use `{ "mod": "workstreams-tabs" }` in place of `tabs` for the tab bar. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
+
+`workstreams-tabs` is a clone of Herdr's `tabs` mod (0.1.18) whose only change is dropping an agent title's all-caps tag (`HERDR: `), as the sidebar does; the space already says it. Clones don't get Herdr's updates, so re-clone it when `tabs` changes.
 
 ## Move windows
 
