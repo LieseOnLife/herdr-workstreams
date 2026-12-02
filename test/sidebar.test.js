@@ -28,6 +28,7 @@ const modules = {
     const state = () => globalThis.__sidebarTest;
     export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => [];
+    export const settings = () => state().settings ?? { zoom: 1 };
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
@@ -115,6 +116,49 @@ test('space and terminal drag previews follow root coordinates only after the th
   check(() => view.spaceRow(entry, group, null, null, theme), 'space-a', 'alpha');
   check(() => view.soloAgentRow({ address: 't1', title: 'π HERDR: Fix it' }, null, theme), 'agent-t1', 'π Fix it');
   check(() => view.shellRow({ terminal: 't2', name: 'Shell', tab: 'tab' }, null, spaces[0], theme), 'terminal-t2', 'Shell');
+});
+
+test('the drag preview stays under the pointer at any zoom', () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: alpha', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.settings = { zoom: 2 };
+  const group = groupSpaces(spaces, [])[0], entry = treeOrder(group, new Set()).find(item => item.item.space.id === 'a');
+  view.spaceRow(entry, group, null, null, theme).handlers.left(press);
+  renderFixture(view, state).handlers.on_window_mouse_move(move(116, 230, 26, 30), cx);
+  const ghost = findElement(renderFixture(view, state), 'drag-preview');
+  assert.deepEqual([ghost.styles.left, ghost.styles.top, ghost.styles.w, ghost.styles.h], [[8], [12.5], [90], [15]]);
+});
+
+test('entering a row does not undo the edge zone the pointer is in', () => {
+  const spaces = ['P', 'P: a', 'P: b', 'P: c'].map((name, i) => ({ id: String(i), name, machine: null }));
+  const { state, view } = fixture(spaces);
+  const group = groupSpaces(spaces, [])[0], entries = treeOrder(group, new Set());
+  const row = index => view.spaceRow(entries.find(entry => entry.item.space.id === String(index)), group, null, null, theme);
+  row(3).handlers.left(press);
+  view.dragMove(move(116, 230, 26, 30), cx);
+  row(1).handlers.on_mouse_move(over(1), cx);
+  row(1).handlers.on_hover(true, cx);
+  assert.equal(view.hoveredDrop.place, 'before');
+  view.drop(cx);
+  assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: '3', index: 2 } }]);
+});
+
+test('a sibling that cannot take the space as a child reorders from its middle', () => {
+  const spaces = [{ id: 'x', name: 'X', machine: null }, { id: 'xy', name: 'X: y', machine: null }];
+  for (const [y, place, index] of [[13, 'before', 1], [17, 'after', 2]]) {
+    const { state, view } = fixture(spaces);
+    state.shared['workstreams.projects'] = { xy: null };
+    const group = groupSpaces(spaces, [], { xy: null }).find(item => item.tasks), entries = treeOrder(group, new Set());
+    const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
+    row('x').handlers.left(press);
+    view.dragMove(move(116, 230, 26, 30), cx);
+    row('xy').handlers.on_hover(true, cx);
+    assert.equal(view.hoveredDrop, null);
+    row('xy').handlers.on_mouse_move(over(y), cx);
+    assert.equal(view.hoveredDrop.place, place);
+    view.drop(cx);
+    assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: 'x', index } }]);
+  }
 });
 
 test('sibling edge drops move to the first and last positions without renaming', () => {

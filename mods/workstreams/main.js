@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { adjacentSpace, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
@@ -518,11 +518,14 @@ export default class Workstreams extends View {
   dropTarget(element, target) {
     const selected = this.validDrop(target) && this.drag?.moving && this.hoveredDrop?.key === target.key;
     const place = selected ? this.hoveredDrop.place ?? "into" : null;
+    // A space dropped mid-row nests there; a sibling that can't take it as a child reorders instead.
+    const nests = () => !this.drag?.space || Boolean(reparentName(this.drag.space, target.space, this.drag.parent));
     const update = (event, cx) => {
       if (!this.drag?.moving || !this.validDrop(target)) return;
       const fraction = event.local_position.y / event.bounds.height;
-      const next = this.siblings(target) && fraction < 0.3 ? "before"
-        : this.siblings(target) && fraction > 0.7 ? "after" : "into";
+      const sibling = this.siblings(target);
+      const next = sibling && fraction < 0.3 ? "before" : sibling && fraction > 0.7 ? "after"
+        : nests() ? "into" : fraction < 0.5 ? "before" : "after";
       if (this.hoveredDrop?.key !== target.key || this.hoveredDrop.place !== next) {
         this.hoveredDrop = { ...target, place: next };
         cx.notify();
@@ -533,7 +536,9 @@ export default class Workstreams extends View {
         div().absolute().left(0).right(0).h(2).bg(theme().accent)
           .when(place === "before", line => line.top(0)).when(place === "after", line => line.bottom(0))))
       .on_mouse_move(update).on_hover((hovered, cx) => {
-        if (hovered && this.drag?.moving && this.validDrop(target)) this.hoveredDrop = { ...target, place: "into" };
+        if (hovered && this.drag?.moving && this.validDrop(target)) {
+          if (this.hoveredDrop?.key !== target.key) this.hoveredDrop = nests() ? { ...target, place: "into" } : null;
+        }
         else if (!hovered && this.hoveredDrop?.key === target.key) this.hoveredDrop = null;
         if (this.drag?.moving) cx.notify();
       });
@@ -929,6 +934,8 @@ export default class Workstreams extends View {
     if (!checking()) setAgentOrder(displayed);
     const button = (id, text, tip, action) => div().id(id).h(26).px(5).flex_none().flex().items_center().justify_center().rounded(6)
       .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(action).child(text);
+    // Event positions and bounds are window px; layout lengths are divided by zoom.
+    const zoom = Number(settings()?.zoom) || 1;
     return v_flex().id("root").relative().track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
       .when(this.drag?.moving, el => el.cursor_grabbing())
       .on_window_mouse_move((event, cx) => this.dragMove(event, cx))
@@ -943,8 +950,10 @@ export default class Workstreams extends View {
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))
       .when(this.drag?.moving && this.drag.position, el => el.child(
-        h_flex().id("drag-preview").absolute().left(this.drag.position.x - this.drag.offset.x).top(this.drag.position.y - this.drag.offset.y)
-          .w(this.drag.bounds?.width ?? 100).h(this.drag.bounds?.height ?? 28).px(8).items_center().rounded(8)
+        h_flex().id("drag-preview").absolute()
+          .left((this.drag.position.x - this.drag.offset.x) / zoom).top((this.drag.position.y - this.drag.offset.y) / zoom)
+          .w(this.drag.bounds ? this.drag.bounds.width / zoom : 100).h(this.drag.bounds ? this.drag.bounds.height / zoom : 28)
+          .px(8).items_center().rounded(8)
           .bg(t.raised).border_1().border_color(t.accent).opacity(0.92).text_color(t.foreground)
           .child(div().flex_1().min_w(0).truncate().child(this.drag.label))));
   }
