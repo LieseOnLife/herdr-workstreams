@@ -22,7 +22,7 @@ const modules = {
   `,
   "gpui-base": `
     import { div } from 'gpui-kit';
-    export const v_flex = div, h_flex = div, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = {};
+    export const v_flex = div, h_flex = div, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = { new: () => ({ release() {} }) };
   `,
   herdr: `
     const state = () => globalThis.__sidebarTest;
@@ -374,6 +374,188 @@ test('only siblings offer edge zones; the middle still nests', async () => {
   view.drop({ notify() {}, spawn(task) { work = task(); } });
   await work;
   assert.deepEqual(state.commands, [{ name: 'space.rename', args: { id: 'a', name: 'P: b: a' } }]);
+});
+
+function terminalDragFixture() {
+  const spaces = [
+    { id: 'a', name: 'Alpha', machine: null, tabs: [{ id: 'a1' }, { id: 'a2' }, { id: 'a3' }] },
+    { id: 'b', name: 'Beta', machine: null, tabs: [{ id: 'b1' }, { id: 'b2' }] },
+    { id: 'c', name: 'Solo', machine: null, tabs: [{ id: 'c1' }] },
+    { id: 'remote', name: 'Remote', machine: 'remote', tabs: [{ id: 'remote/r1' }] },
+  ];
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.expanded'] = ['space:a', 'space:b', 'space:c', 'space:remote'];
+  state.panes = [
+    { pane: 'pa1', terminal: 'a1', tab: 'a1' }, { pane: 'pa2', terminal: 'a2', tab: 'a2' },
+    { pane: 'pa3', terminal: 'a3', tab: 'a3' }, { pane: 'pb1', terminal: 'b1', tab: 'b1' },
+    { pane: 'pb2', terminal: 'b2', tab: 'b2' }, { pane: 'pc1', terminal: 'c1', tab: 'c1' },
+    { pane: 'remote/pr1', terminal: 'remote/r1', tab: 'remote/r1' },
+  ];
+  state.agents = state.panes.filter(p => !['a3', 'b2'].includes(p.terminal)).map(p => ({
+    address: p.terminal, pane: p.pane, tab: p.tab, space: spaces.find(s => s.tabs.some(t => t.id === p.tab)).id,
+    title: p.terminal, status: 'idle', focused: false,
+  }));
+  const begin = (source, target, y) => {
+    const root = renderFixture(view, state);
+    findElement(root, source).handlers.left(press);
+    root.handlers.on_window_mouse_move(dragTo, cx);
+    const destination = findElement(renderFixture(view, state), target);
+    assert.ok(destination, `missing target ${target}`);
+    destination.handlers.on_mouse_move(over(y), cx);
+  };
+  return { state, view, spaces, begin };
+}
+
+test('terminal rows open the destination dialog and carry edge positions through confirmation', () => {
+  for (const [target, y, space, position] of [
+    ['agent-b1', 15, 'b', null], ['terminal-b2', 1, 'b', { tab: 'b2', place: 'before' }],
+    ['agent-c1', 29, 'c', { tab: 'c1', place: 'after' }],
+  ]) {
+    const { state, view, begin } = terminalDragFixture();
+    begin('agent-a1', target, y);
+    view.drop(cx);
+    const props = state.overlays[0].props;
+    assert.equal(props.menu, 'terminal-destination');
+    assert.equal(props.destination.id, space);
+    assert.deepEqual(props.position, position);
+    const dialog = new WorkstreamDialog({ ...props, overlay: 'overlay' }, { ...cx, focus_handle: () => ({ focus() {} }) });
+    assert.equal(dialog.view, 'terminal-confirm');
+    dialog.terminalMove(false, cx);
+    assert.deepEqual(state.shared['workstreams.terminalMoves'][0].destination, { space: props.destination, ...position });
+  }
+});
+
+test('terminal drops on space and project rows still open the right destination', () => {
+  for (const [target, menu] of [['space-b', 'terminal-destination'], ['project-name-Project', 'terminal-pick']]) {
+    const { state, view, begin } = terminalDragFixture();
+    state.spaces[1].name = 'Project: Beta';
+    state.spaces[2].name = 'Project: Solo';
+    begin('agent-a1', target, 15);
+    view.drop(cx);
+    assert.equal(state.overlays[0].props.menu, menu);
+    if (menu === 'terminal-destination') assert.equal(state.overlays[0].props.destination.id, 'b');
+    else assert.equal(state.overlays[0].props.filterGroup, 'Project');
+  }
+});
+
+test('hovering an invalid terminal row clears a previous target for space and terminal drags', () => {
+  for (const [source, valid, invalid] of [
+    ['space-a', 'space-b', 'agent-c1'], ['agent-a1', 'space-b', 'agent-remote/r1'],
+  ]) {
+    const { state, view, begin } = terminalDragFixture();
+    begin(source, valid, 15);
+    assert.ok(view.hoveredDrop);
+    findElement(renderFixture(view, state), invalid).handlers.on_hover(true, cx);
+    assert.equal(view.hoveredDrop, null);
+    view.drop(cx);
+    assert.deepEqual(state.commands, []);
+    assert.deepEqual(state.overlays, []);
+  }
+});
+
+test('terminal edge drops reorder tabs in both directions and put a tab first', () => {
+  for (const [source, target, y, id, index] of [
+    ['agent-a2', 'agent-a1', 1, 'a2', 1], ['agent-a1', 'terminal-a3', 29, 'a1', 3],
+    ['terminal-a3', 'agent-a2', 1, 'a3', 2], ['agent-a1', 'agent-a2', 29, 'a1', 2],
+    ['agent-a1', 'terminal-a3', 1, 'a1', 2], ['terminal-a3', 'agent-a1', 29, 'a3', 2],
+  ]) {
+    const { state, view, begin } = terminalDragFixture();
+    begin(source, target, y);
+    view.drop(cx);
+    assert.deepEqual(state.commands, [{ name: 'tab.move', args: { id, index } }]);
+  }
+});
+
+test('adjacent tab edges that keep the existing order do nothing', () => {
+  for (const [source, target, y] of [['agent-a1', 'agent-a2', 1], ['agent-a2', 'agent-a1', 29]]) {
+    const { state, view, begin } = terminalDragFixture();
+    begin(source, target, y);
+    view.drop(cx);
+    assert.deepEqual(state.commands, []);
+  }
+});
+
+test('a different tab can only target the outer edges of a multi-pane tab', () => {
+  for (const [source, target, y, valid] of [
+    ['agent-a1', 'agent-b1', 1, true], ['agent-a1', 'agent-b1', 29, false],
+    ['agent-a1', 'terminal-b2', 1, false], ['agent-a1', 'terminal-b2', 29, true],
+    ['terminal-a3', 'agent-a1', 1, true], ['terminal-a3', 'agent-a1', 29, false],
+    ['terminal-a3', 'agent-a2', 1, false], ['terminal-a3', 'agent-a2', 29, true],
+  ]) {
+    const { state, view, begin } = terminalDragFixture();
+    if (target.includes('b')) state.panes[4].tab = 'b1';
+    else { state.panes[1].tab = 'a1'; state.agents[1].tab = 'a1'; }
+    begin(source, target, y);
+    const root = renderFixture(view, state), rows = [...findElement(root, 'workstream-list').children];
+    if (valid) {
+      assert.equal(view.hoveredDrop.place, y === 1 ? 'before' : 'after');
+      if (y === 1) assert.equal(findElement(root, target).children.at(-1).styles.h[0], 2);
+      else assert.equal(rows[rows.findIndex(row => row.id === target) + 1].id, 'drop-line');
+    } else {
+      assert.equal(view.hoveredDrop, null);
+      assert.equal(rows.some(row => row.id === 'drop-line'), false);
+    }
+    view.drop(cx);
+    if (!valid) { assert.deepEqual(state.commands, []); assert.deepEqual(state.overlays, []); }
+    else if (target.includes('b')) {
+      assert.deepEqual(state.overlays[0].props.position, { tab: 'b1', place: y === 1 ? 'before' : 'after' });
+    } else {
+      assert.deepEqual(state.commands, [{ name: 'tab.move', args: { id: 'a3', index: y === 1 ? 1 : 2 } }]);
+    }
+  }
+});
+
+test('terminal drop lines follow the target and the displayed order follows tabs', () => {
+  for (const [target, y] of [['agent-a1', 1], ['terminal-a3', 29]]) {
+    const { state, view, begin } = terminalDragFixture();
+    begin('agent-a2', target, y);
+    const root = renderFixture(view, state), row = findElement(root, target);
+    if (y === 1) {
+      assert.deepEqual(row.children.at(-1).styles.top, [0]);
+      assert.deepEqual(row.children.at(-1).styles.h, [2]);
+    } else {
+      const rows = findElement(root, 'workstream-list').children;
+      assert.equal(rows[rows.findIndex(item => item.id === target) + 1].id, 'drop-line');
+    }
+  }
+  const { state, view } = terminalDragFixture();
+  state.spaces[0].tabs = [state.spaces[0].tabs[2], state.spaces[0].tabs[0], state.spaces[0].tabs[1]];
+  const ids = [...findElement(renderFixture(view, state), 'workstream-list').children].map(row => row.id);
+  assert.ok(ids.indexOf('terminal-a3') < ids.indexOf('agent-a1'), JSON.stringify(ids));
+  assert.ok(ids.indexOf('agent-a1') < ids.indexOf('agent-a2'), JSON.stringify(ids));
+});
+
+test('same-tab edges swap only adjacent panes in the requested direction', () => {
+  for (const [source, target, y, swapped] of [
+    ['agent-a2', 'agent-a1', 1, true], ['agent-a1', 'agent-a2', 29, true],
+    ['agent-a1', 'agent-a2', 1, false], ['agent-a2', 'agent-a1', 29, false],
+    ['agent-a1', 'agent-a1', 1, false],
+  ]) {
+    const { state, view, begin } = terminalDragFixture();
+    state.panes[1].tab = 'a1';
+    state.agents[1].tab = 'a1';
+    begin(source, target, y);
+    view.drop(cx);
+    const pane = source === 'agent-a1' ? 'pa1' : 'pa2', destination = target === 'agent-a1' ? 'pa1' : 'pa2';
+    assert.deepEqual(state.commands, swapped ? [{ name: 'pane.swap', args: { pane, target: destination } }] : []);
+  }
+  for (const [source, target, y] of [['agent-a1', 'terminal-a3', 29], ['terminal-a3', 'agent-a1', 1]]) {
+    const { state, view, begin } = terminalDragFixture();
+    state.panes[1].tab = 'a1'; state.agents[1].tab = 'a1'; state.panes[2].tab = 'a1';
+    begin(source, target, y);
+    view.drop(cx);
+    assert.deepEqual(state.commands, []);
+  }
+});
+
+test('same-space middle and cross-machine drops do nothing', () => {
+  for (const [target, y] of [['agent-a1', 15], ['agent-remote/r1', 1], ['agent-remote/r1', 15], ['agent-remote/r1', 29]]) {
+    const { state, view, begin } = terminalDragFixture();
+    begin('agent-a2', target, y);
+    view.drop(cx);
+    assert.deepEqual(state.commands, []);
+    assert.deepEqual(state.overlays, []);
+  }
 });
 
 test('nesting one task into another uses the destination task as its project in both layouts', async () => {

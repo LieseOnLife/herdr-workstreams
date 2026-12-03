@@ -12,7 +12,7 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Workstreams** are Herdr spaces that nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
-- **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
+- **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent shows as a small line, with its status on the space row. Subagents stay hidden; plain shells show without a status.
 - **PR chips** show a workstream's stack, found from its branches and its linked note. A chip shows the stack position from the title, or the PR number. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
 - A workstream with more than 6 open PRs shows a summary line instead, like `18 open · 6 approved · 12 waiting on the PR below`; click it to show the chips. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96. Click a count to see its PRs. Weekends don't count toward their age.
 - **Ticket chips** sit above the PR chips: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
@@ -81,7 +81,7 @@ It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal
 
 ![Dragging a project onto the top edge of another, and a workstream onto the middle of one](docs/drag.svg)
 
-Drag any row: a copy of it follows the pointer and the original dims. Drop on a row's top or bottom edge to reorder; a pink line shows where it lands, and a project moves with all its workstreams. Drop a space on the middle of another space to nest under it, renamed to match (`Website: Search bugs` becomes `Website: Checkout redesign: Search bugs`). Drag an agent or shell onto a space to move it there instead (see [Move windows](#move-windows)). The sidebar keeps Herdr's own space order, so a reorder sticks, and `workstreams.next` / `workstreams.prev` step through spaces as listed.
+Drag a row: a copy follows the pointer and the original dims. Drop a project or workstream on a row's top or bottom edge to reorder; a pink line shows where it lands, and a project moves with all its workstreams. Drop a space on the middle of another space to nest under it, renamed to match (`Website: Search bugs` becomes `Website: Checkout redesign: Search bugs`). Drag an agent or shell onto another row to move or reorder it (see [Move windows](#move-windows)). The sidebar keeps Herdr's space and tab order, so reordering sticks, and `workstreams.next` / `workstreams.prev` step through spaces as listed.
 
 ## Menus
 
@@ -113,7 +113,7 @@ A sidebar around 268–300 px wide works well.
 
 ## Move windows
 
-Drag an agent or terminal row onto a workstream, or onto a project header to pick a workstream in that project. You can also right-click a row or a terminal and choose **Move to workstream…**. The picker groups existing workstreams like the sidebar and can create a new one. Shell panes appear alongside orchestrators so they can be moved too; subagents remain hidden.
+Drag an agent or shell onto a workstream or the middle of one of its agent or shell rows to move it there, or onto a project header to pick a workstream in that project. Drop on the top or bottom edge of an agent or shell to put its tab before or after that row's tab. If a tab has several panes, use the top edge of its first row or the bottom edge of its last. In the same tab, an edge drop can swap adjacent panes; other pane drops leave them in place. A move to another workstream asks for confirmation and puts the new tab at the chosen edge. You can also right-click a row or a terminal and choose **Move to workstream…**. The picker groups existing workstreams like the sidebar and can create a new one. Shell panes appear alongside orchestrators so they can be moved too; subagents remain hidden.
 
 The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source workstream, so the dialog asks before doing so. A source that closes cannot be restored as the shown space.
 

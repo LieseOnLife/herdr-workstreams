@@ -96,6 +96,12 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
     run("terminal.keep", { terminal: address, place: "tab" });
     const moved = await waitForPane(target.id, "Keeping the terminal");
     namePane(moved);
+    if (destination.tab && (destination.place === "before" || destination.place === "after")) {
+      const tabs = spaces().find(item => item.id === target.id)?.tabs ?? [];
+      const from = tabs.findIndex(tab => tab.id === moved.tab), over = tabs.findIndex(tab => tab.id === destination.tab);
+      const index = over - Number(from < over) + Number(destination.place === "after") + 1;
+      if (from >= 0 && over >= 0 && index !== from + 1) run("tab.move", { id: moved.tab, index });
+    }
     if (goThere) {
       run("space.select", { id: target.id });
       run("tab.select", { id: moved.tab });
