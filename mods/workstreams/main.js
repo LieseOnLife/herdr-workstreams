@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
-import { adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
+import { agents, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -14,6 +14,8 @@ const PR_INTERVAL = 90000;
 const GLANCE_INTERVAL = 30000;
 const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
 const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
+// Herdr's strong space colors in mods/sheet-side/spaces.js.
+const STRONG = { ansi6: "#1b8a7e", ansi3: "#c8653a", ansi4: "#3f74d9", ansi5: "#7461e0", ansi2: "#2f8f55", ansi1: "#c24f84" };
 // Herdr's "blocked" means the agent is waiting on the person; say so.
 const statusWord = state => state === "blocked" ? "needs you" : state;
 // Tokens stay in the subprocess environment, not in arguments or files.
@@ -682,6 +684,7 @@ export default class Workstreams extends View {
     const { item, depth, closed } = entry, space = item.space;
     const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : `space:${space.id}`;
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
+    const emoji = EMOJI.exec(label)?.[0], letter = !emoji && layoutOptions().space_marks === "letter";
     const row = h_flex().id(`space-${space.id}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(top, el => el.pt(4).text_size(20).line_height("26px").font_black().text_color(t.accent))
       .when(!top, el => el.text_size(15).font_bold().text_color(t.ansi5 ?? t.accent))
@@ -692,7 +695,14 @@ export default class Workstreams extends View {
         run("space.select", { id: space.id });
       }))
       .child(this.chevron(key, closed, foldable, entry.children.length === 0))
-      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(emoji), el => el.child(h_flex().w(15).flex_none().items_center().justify_center().child(div().text_size(13).child(emoji))))
+      .when(letter, el => {
+        const color = shared("space.colors")?.[space.id] ?? "ansi6";
+        const fill = STRONG[color] ?? (/^#[0-9a-f]{6}$/i.test(color) ? color : t[color] ?? t.ansi6);
+        return el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
+          .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?"));
+      })
+      .child(div().flex_1().min_w(0).truncate().child(emoji ? label.slice(emoji.length).trimStart() : label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null, label),
       { key: `space:${space.id}`, space, entry, group: group.tasks ? space.name : group.name, project, top: top ? this.topBlock(group, space) : null });
@@ -927,14 +937,15 @@ export default class Workstreams extends View {
         const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
           const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
+          const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
+          const emoji = EMOJI.exec(label)?.[0];
           const row = h_flex().id(`space-${item.space.id}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
             .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
             .tooltip(`${item.space.name}${state ? ` · ${statusWord(state)}` : ""}${item.moved ? " · moved" : ""}`)
             .on_click(() => this.terminalClick(() => run("space.select", { id: item.space.id })))
             .child(this.chevron(key, closed, entry.children.length > 0))
-            .child(div().text_color(t.muted).child(String(item.space.index)))
+            .child(div().text_color(t.muted).child(emoji ?? String(item.space.index)))
             .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")));
-          const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
             { key: `space:${item.space.id}`, space: item.space, entry, group: group.tasks ? item.space.name : group.name, project, top: depth === 0 ? this.topBlock(group, item.space) : null })));
           if (closed && entry.children.length) continue;

@@ -26,6 +26,7 @@ const modules = {
   `,
   herdr: `
     const state = () => globalThis.__sidebarTest;
+    export const layoutOptions = () => state().layoutOptions ?? {};
     export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => [];
     export const settings = () => state().settings ?? { zoom: 1 };
@@ -80,6 +81,83 @@ function findElement(node, id) {
   }
   return null;
 }
+
+test('space rows show the leading emoji from their displayed segment and keep full names for actions', () => {
+  const spaces = [
+    { id: 'main', name: 'Pool', machine: null, tabs: [] },
+    { id: 'child', name: 'Pool: 👩🏽‍💻  Work', machine: null, tabs: [] },
+    { id: 'task', name: '🇨🇦  Task', machine: null, tabs: [] },
+  ];
+  const { state, view } = fixture(spaces);
+  view.notes = [{ path: '/vault/project.md', file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pool', spaces: [], links: [] }];
+  state.layoutOptions = { space_marks: 'letter' };
+  const root = renderFixture(view, state);
+  for (const [id, emoji, text, tooltip, dragLabel] of [
+    ['main', '🎱', 'Account Pooling', 'Pool', '🎱 Account Pooling'],
+    ['child', '👩🏽‍💻', 'Work', 'Pool: 👩🏽‍💻  Work', '👩🏽‍💻  Work'],
+    ['task', '🇨🇦', 'Task', '🇨🇦  Task', '🇨🇦  Task'],
+  ]) {
+    const row = findElement(root, `space-${id}`), mark = row.children[1];
+    assert.deepEqual(mark.styles.w, [15]);
+    assert.deepEqual(mark.children[0].styles.text_size, [13]);
+    assert.equal(mark.children[0].children[0], emoji);
+    assert.equal(row.children[2].children[0], text);
+    assert.deepEqual(row.styles.tooltip, [tooltip]);
+    row.handlers.left(press);
+    assert.equal(view.drag.label, dragLabel);
+    assert.equal(view.drag.space.name, tooltip);
+  }
+});
+
+test('letter mode uses Herdr strong colors and the displayed name for the letter', () => {
+  const spaces = [
+    { id: 'main', name: 'Pool', machine: null, tabs: [] },
+    { id: 'child', name: 'Pool: zebra', machine: null, tabs: [] },
+    { id: 'task', name: 'task', machine: null, tabs: [] },
+  ];
+  const { state, view } = fixture(spaces);
+  view.notes = [{ path: '/vault/project.md', file: 'Account Pooling', type: 'project-index', prefix: 'Pool', spaces: [], links: [] }];
+  state.layoutOptions = { space_marks: 'letter' };
+  state.shared['space.colors'] = { main: 'ansi3', child: 'ansi4' };
+  const root = renderFixture(view, state);
+  for (const [id, letter, fill, text] of [['main', 'A', '#c8653a', 'Account Pooling'], ['child', 'Z', '#3f74d9', 'zebra'], ['task', 'T', '#1b8a7e', 'task']]) {
+    const row = findElement(root, `space-${id}`), mark = row.children[1];
+    assert.deepEqual(mark.styles.size, [18]);
+    assert.deepEqual(mark.styles.rounded, [5]);
+    assert.deepEqual(mark.styles.bg, [fill]);
+    assert.deepEqual(mark.styles.text_size, [10.5]);
+    assert.ok('font_bold' in mark.styles);
+    assert.deepEqual(mark.styles.text_color, ['#ffffff']);
+    assert.equal(mark.children[0], letter);
+    assert.equal(row.children[2].children[0], text);
+  }
+});
+
+test('color mode and a missing layout option leave non-emoji rows unmarked', () => {
+  for (const options of [{}, { space_marks: 'color' }]) {
+    const { state, view } = fixture([{ id: 'task', name: 'Task', machine: null, tabs: [] }]);
+    state.layoutOptions = options;
+    const row = findElement(renderFixture(view, state), 'space-task');
+    assert.equal(row.children[1].children[0], 'Task');
+    assert.equal(row.children.length, 3);
+  }
+});
+
+test('rail replaces space numbers only with emoji from the displayed segment', () => {
+  const spaces = [
+    { id: 'main', name: 'Pool', index: 1, machine: null, tabs: [] },
+    { id: 'child', name: 'Pool: 🖥️ Work', index: 2, machine: null, tabs: [] },
+    { id: 'task', name: 'Plain', index: 3, machine: null, tabs: [] },
+  ];
+  const { state, view } = fixture(spaces);
+  view.notes = [{ path: '/vault/project.md', file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pool', spaces: [], links: [] }];
+  const root = renderFixture(view, state, 100);
+  for (const [id, mark, name] of [['main', '🎱', 'Pool'], ['child', '🖥️', 'Pool: 🖥️ Work'], ['task', '3', 'Plain']]) {
+    const row = findElement(root, `space-${id}`);
+    assert.equal(row.children[1].children[0], mark);
+    assert.deepEqual(row.styles.tooltip, [name]);
+  }
+});
 
 const cx = { notify() {} };
 const press = { position: { x: 110, y: 230 }, local_position: { x: 10, y: 5 }, bounds: { x: 100, y: 225, width: 180, height: 30 } };
