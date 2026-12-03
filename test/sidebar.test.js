@@ -1352,8 +1352,28 @@ test('PRs tab rows open on GitHub, ignore the click that ends a drag, and share 
   assert.equal(dialog.kind, 'pull');
   assert.equal(dialog.args.pr.number, 7);
   assert.equal(dialog.args.space.id, 's');
-  findElement(root, 'prs-group-s').handlers.on_click();
+  // A drag that ended on another row leaves suppressClick set; a fresh press here still clicks.
+  view.suppressClick = true;
+  const header = findElement(root, 'prs-group-s');
+  header.handlers.left({});
+  header.handlers.on_click();
   assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 's' } });
+  view.suppressClick = true;
+  row.handlers.left({});
+  row.handlers.on_click();
+  assert.equal(calls.length, 2);
+});
+
+test('the PRs tab lists a big stack row by row and shows a project without a main space', () => {
+  const { state, view, render } = inboxFixture([{ id: 'c', name: 'P: child', machine: null, tabs: [] }]);
+  state.shared['workstreams.tab'] = 'prs';
+  state.shared['workstreams.prs'] = { 'a/b#8': { project: 'P' } };
+  const prs = Array.from({ length: 8 }, (_, index) => searchPull(index + 1));
+  view.notes = [{ path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: [] },
+    { path: '/child.md', file: 'child', spaces: ['P: child'], links: prs.slice(0, 7).map(pr => pr.url) }];
+  view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+  assert.deepEqual(listIds(render()), ['prs-group-P', 'pull-row-prs-project-P-a/b-8', 'prs-space-c',
+    ...[1, 2, 3, 4, 5, 6, 7].map(number => `pull-row-prs-c-a/b-${number}`)]);
 });
 
 test('the Dock badge counts each PR once, whichever tab is showing', () => {

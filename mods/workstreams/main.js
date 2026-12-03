@@ -1152,7 +1152,8 @@ export default class Workstreams extends View {
         const expandedKey = JSON.stringify([scope, key]);
         const expanded = foldKeys(shared("workstreams.pullsExpanded")).has(expandedKey);
         const open = pr => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); };
-        const controls = (element, pr) => element.on_click(() => this.terminalClick(() => open(pr))).on_mouse_down("right", (_e, cx) => {
+        const controls = (element, pr) => element.on_mouse_down("left", () => { this.suppressClick = false; })
+          .on_click(() => this.terminalClick(() => open(pr))).on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           const placement = overrides[pullKey(info.repo, pr.number)];
           const space = targetSpace ? item.space : null;
@@ -1181,13 +1182,17 @@ export default class Workstreams extends View {
           ...(stages.archived.length ? [groupChip("archived", "🗄")] : []),
         ];
         if (list) {
-          for (const pr of stages.individual) rows.push(controls(h_flex().id(`pull-row-${rowKey}-${pr.number}`).pl(28 + 12 * depth).pr(8).py(3).gap(6)
-            .flex_none().items_center().rounded(6).text_size(12).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).tooltip(tip(pr))
-            .child(div().w(16).flex_none().child(icon(pr)))
-            .child(div().flex_none().text_color(t.muted).child(pullLabel(pr)))
-            .child(div().flex_1().min_w(0).truncate().child(pr.title ?? ""))
-            .child(div().flex_none().text_size(10.5).text_color(t.dim).child(pullWaiting(icon(pr)))), pr));
-          if (groups().length) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).py(2).gap(4).flex_none().children(groups()));
+          for (const pr of stages.individual) {
+            const mark = icon(pr);
+            rows.push(controls(h_flex().id(`pull-row-${rowKey}-${pr.number}`).pl(28 + 12 * depth).pr(8).py(3).gap(6)
+              .flex_none().items_center().rounded(6).text_size(12).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).tooltip(tip(pr))
+              .child(div().w(16).flex_none().child(mark))
+              .child(div().flex_none().text_color(t.muted).child(pullLabel(pr)))
+              .child(div().flex_1().min_w(0).truncate().child(pr.title ?? ""))
+              .child(div().flex_none().text_size(10.5).text_color(t.dim).child(pullWaiting(mark))), pr));
+          }
+          const counts = groups();
+          if (counts.length) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).py(2).gap(4).flex_none().children(counts));
         } else if (large) {
           const summary = pullSummary(inbox ? stages.individual : pulls, threads, stacked);
           rows.push(h_flex().id(`pull-summary-row-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_none().items_center()
@@ -1228,6 +1233,7 @@ export default class Workstreams extends View {
     return h_flex().id(`prs-group-${space?.id ?? group.name}`).h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7)
       .text_size(20).line_height("26px").font_black().text_color(t.accent)
       .when(Boolean(space), el => el.cursor_pointer().hover(s => s.bg(t.hover)).tooltip(space.name)
+        .on_mouse_down("left", () => { this.suppressClick = false; })
         .on_click(() => this.terminalClick(() => run("space.select", { id: space.id }))))
       .child(div().flex_1().min_w(0).truncate().child(group.tasks ? space?.name ?? group.name : group.name));
   }
@@ -1236,6 +1242,7 @@ export default class Workstreams extends View {
     const space = entry.item.space;
     return h_flex().id(`prs-space-${space.id}`).h(30).pl(8 + 12 * entry.depth).pr(8).flex_none().items_center().rounded(8).cursor_pointer()
       .text_size(15).font_bold().text_color(t.ansi5 ?? t.accent).hover(s => s.bg(t.hover)).tooltip(space.name)
+      .on_mouse_down("left", () => { this.suppressClick = false; })
       .on_click(() => this.terminalClick(() => run("space.select", { id: space.id })))
       .child(div().flex_1().min_w(0).truncate().child(entry.item.label));
   }
@@ -1346,7 +1353,7 @@ export default class Workstreams extends View {
     }
     if (!checking() && this.nudgeAgents !== false) this.nudgeOwners(allLocations, orchestrators, all, cx);
     // An "after" drop lands below the target's whole block: draw its line where that block ends.
-    const after = this.drag?.moving && this.hoveredDrop?.place === "after" && this.validDrop(this.hoveredDrop) ? this.hoveredDrop.key : null;
+    const after = !prsTab && this.drag?.moving && this.hoveredDrop?.place === "after" && this.validDrop(this.hoveredDrop) ? this.hoveredDrop.key : null;
     let pending = null;
     const flush = depth => {
       if (pending === null || (depth !== undefined && depth > pending)) return;
