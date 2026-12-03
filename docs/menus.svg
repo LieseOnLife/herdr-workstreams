@@ -22,7 +22,8 @@
   <text x="136" y="329" font-size="12.8" fill="#3b2130">Unlink note</text>
   <text x="136" y="360" font-size="12.8" fill="#3b2130">Close…</text>
   <rect x="360" y="48" width="280" height="31" rx="8" fill="#efc9da"/>
-  <text x="372" y="68" font-size="11.5" fill="#755062">Projects   PRs</text>
+  <text x="372" y="68" font-size="11.5" fill="#3b2130">Projects</text>
+  <text x="428" y="68" font-size="11.5" fill="#755062">PRs</text>
   <text x="576" y="68" font-size="11" fill="#755062" text-anchor="end">GitHub</text>
   <rect x="586" y="54" width="46" height="20" rx="6" fill="#e6b6cb"/>
   <text x="628" y="68" font-size="11" fill="#3b2130" text-anchor="end">+ New</text>
@@ -33,7 +34,8 @@
   <text x="436" y="143" font-size="12.8" fill="#3b2130">New workstream…</text>
   <text x="436" y="174" font-size="12.8" fill="#3b2130">New task…</text>
   <rect x="660" y="50" width="300" height="24" rx="6" fill="#fbe8f0"/>
-  <text x="666" y="66" font-size="11.5" fill="#6a4757">✍️  #415  Coupon field   you</text>
+  <text x="666" y="66" font-size="11.5" fill="#6a4757">✍️ #415 Coupon field</text>
+  <text x="952" y="66" font-size="10.5" fill="#8a6474" text-anchor="end">you</text>
   <path d="M700 64 l0 17 l4.5 -4 l3 7 l2.8 -1.2 l-3 -6.8 l6 0 z" fill="#3b2130" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/>
   <rect x="660" y="86" width="430" height="134" rx="10" fill="#fff8fb" stroke="#d9a2ba"/>
   <rect x="665" y="91" width="420" height="31" rx="7" fill="#e0a9c2"/>

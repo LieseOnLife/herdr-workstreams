@@ -740,7 +740,7 @@ export default class Workstreams extends View {
       .child(text);
   }
 
-  // Jira tickets and OpenSpec progress from the notes, as chips above the PR chips.
+  // Jira tickets and OpenSpec progress from the notes, as chips under a workstream's agents.
   ticketRows(notes, id, t, visible, draw, depth, sink) {
     const tickets = new Map(), specs = new Set();
     for (const note of notes) {
@@ -1014,7 +1014,7 @@ export default class Workstreams extends View {
     this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name, ...(goTo ? { goTo } : {}) });
   }
 
-  // `foldable`: the row hides something when folded (child spaces, a second agent, shells, PRs).
+  // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
   // Clicking a folded row's title opens it; leaving it changes nothing.
   spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0) {
     const { item, depth, closed } = entry, space = item.space;
@@ -1176,7 +1176,7 @@ export default class Workstreams extends View {
             if (lists.has(id)) lists.delete(id); else lists.add(id);
             cx.notify();
           }).child(`${mark} ${stages[stage].length}`);
-        const groups = () => [
+        const counts = [
           ...(stages.folded.length ? [groupChip("folded", "✅")] : []),
           ...(stages.archived.length ? [groupChip("archived", "🗄")] : []),
         ];
@@ -1189,7 +1189,6 @@ export default class Workstreams extends View {
             .child(div().flex_1().min_w(0).truncate().child(pr.title ?? ""))
             .child(div().flex_none().text_size(10.5).text_color(t.dim).child(pullWaiting(mark))), pr));
         }
-        const counts = groups();
         if (counts.length) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).py(2).gap(4).flex_none().children(counts));
         for (const stage of ["folded", "archived"]) {
           if (!lists.has(listKey(stage)) || !stages[stage].length) continue;
@@ -1259,7 +1258,7 @@ export default class Workstreams extends View {
   }
 
   // Nested workstreams in the PRs tab: a header counts and folds everything under it.
-  prsNested(items, folded, t) {
+  prsNested(items, isShut, t) {
     const rows = [];
     for (let index = 0; index < items.length; index++) {
       const { entry, found, own } = items[index], sum = { ...own };
@@ -1270,7 +1269,7 @@ export default class Workstreams extends View {
         any ||= items[end].found.length > 0;
       }
       if (!any) continue;
-      const shut = folded.has(`space:${entry.item.space.id}`);
+      const shut = isShut(`space:${entry.item.space.id}`);
       rows.push(this.prsSpaceRow(entry, shut, sum, t), ...(shut ? [] : found));
       if (shut) index = end - 1;
     }
@@ -1396,7 +1395,11 @@ export default class Workstreams extends View {
     // See PRs narrows the PRs tab to one project, or to one space and what's nested under it.
     const savedFilter = shared("workstreams.prsFilter");
     const filter = prsTab && savedFilter && typeof savedFilter === "object"
-      && ((typeof savedFilter.space === "string" && ss.some(space => space.id === savedFilter.space)) || typeof savedFilter.project === "string") ? savedFilter : null;
+      && ((typeof savedFilter.space === "string" && ss.some(space => space.id === savedFilter.space))
+        || (typeof savedFilter.project === "string" && orderedGroups.some(group => !group.tasks && projectLabel(group.name) === projectLabel(savedFilter.project)))) ? savedFilter : null;
+    // See PRs opens what it names: on its first render, the target and its group unfold.
+    const reveal = new Set();
+    const prsShut = key => prsFolded.has(key) && !reveal.has(key);
     const tally = (pulls, into = { open: 0, you: 0 }) => {
       for (const pr of pulls) if (pr.state !== "✅" && pr.state !== "×") {
         into.open++;
@@ -1417,7 +1420,8 @@ export default class Workstreams extends View {
       const groupShown = !filter || (Boolean(filter.project) && !group.tasks && projectLabel(group.name) === projectLabel(filter.project));
       let listed = false, filterDepth = null;
       if (project && !main) {
-        const closed = folded.has(projectLabel(group.name)), fresh = visible && (prsTab || (!rail && !closed));
+        // Projects draws no PRs but still owns the badge and nudges, so every row refreshes.
+        const closed = folded.has(projectLabel(group.name)), fresh = visible;
         if (!prsTab && (!rail || entries.length)) rows.push(this.projectRow(group, closed, t, rail));
         if (after === `group:${group.name}`) pending = 0;
         const pulls = [], tickets = [];
@@ -1440,9 +1444,12 @@ export default class Workstreams extends View {
         const pulls = [], tickets = [], projectPulls = [];
         if (filter?.space) {
           if (filterDepth !== null && depth <= filterDepth) filterDepth = null;
-          if (item.space.id === filter.space) filterDepth = depth;
+          if (item.space.id === filter.space) {
+            filterDepth = depth;
+            if (filter.reveal) reveal.add(groupKey).add(`space:${item.space.id}`);
+          }
         }
-        const shown = prsTab && (groupShown || filterDepth !== null), fresh = visible && (prsTab || (!rail && !hidden && !closed));
+        const shown = prsTab && (groupShown || filterDepth !== null), fresh = visible;
         const pullRows = this.pullRows(pullItem, locations, t, fresh, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, depth, pulls);
         const projectPullRows = project && depth === 0
           ? this.pullRows(null, [], t, fresh, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls) : [];
@@ -1528,9 +1535,16 @@ export default class Workstreams extends View {
       }
       flush();
       if (prsTab && listed) {
-        const shut = prsFolded.has(groupKey);
-        rows.push(this.prsGroupRow(group, groupKey, head, project, shut, counts, t), ...(shut ? [] : [...section, ...this.prsNested(nested, prsFolded, t)]));
+        if (filter?.project && groupShown && filter.reveal) reveal.add(groupKey);
+        const shut = prsShut(groupKey);
+        rows.push(this.prsGroupRow(group, groupKey, head, project, shut, counts, t), ...(shut ? [] : [...section, ...this.prsNested(nested, prsShut, t)]));
       }
+    }
+    // The reveal is one-shot: drop the unfolded keys from the saved folds, so folding works again.
+    if (filter?.reveal && !checking()) {
+      setShared("workstreams.prsCollapsed", [...prsFolded].filter(key => !reveal.has(key)));
+      const { reveal: _, ...rest } = filter;
+      setShared("workstreams.prsFilter", rest);
     }
     const unfiled = [];
     let unfiledCount = 0;

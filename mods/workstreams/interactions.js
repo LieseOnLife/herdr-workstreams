@@ -598,7 +598,7 @@ export class WorkstreamDialog {
     if (action?.startsWith("select:")) { this.close(); run("space.select", { id: action.slice(7) }); return; }
     if (action === "see-prs") {
       // A main row's menu carries its project: show the whole project, not just its main space.
-      setShared("workstreams.prsFilter", this.project ? { project: this.project.name } : { space: this.space.id });
+      setShared("workstreams.prsFilter", { ...(this.project ? { project: this.project.name } : { space: this.space.id }), reveal: true });
       setShared("workstreams.tab", "prs");
       this.close();
       return;

@@ -806,14 +806,11 @@ test('a linked pull outside the list is fetched and rendered with its real statu
   render();
   assert.equal(view.jobs.length, 0, 'hidden views do not refresh known pulls');
   state.window = { active: true, visible: true };
+  // Projects draws no PRs but owns the badge, so even a folded workstream refreshes.
   state.shared['workstreams.tab'] = 'projects';
   state.shared['workstreams.expanded'] = [];
   render();
-  assert.equal(view.jobs.length, 0, 'folded workstreams do not refresh known pulls');
-  state.shared['workstreams.tab'] = 'prs';
-  state.shared['workstreams.expanded'] = ['space:s'];
-  render();
-  assert.equal(view.jobs.length, 1, 'visible open pulls refresh after the interval');
+  assert.equal(view.jobs.length, 1, 'visible pulls refresh after the interval, folded or not');
   view.jobs = [];
   view.pending.clear();
   view.movedPulls['a/b#42'].pr.state = 'MERGED';
@@ -945,6 +942,7 @@ test('an alias error keeps other pull results and retries only the failed alias'
   const root = render();
   assert.equal(findElement(root, 'pull-row-s-a/b-41').styles.tooltip[0], 'a/b #41: Pull 41');
   assert.equal(findElement(root, 'pull-row-s-a/b-42').styles.tooltip[0], 'a/b #42: Linked pull request');
+  assert.equal(view.movedPulls['a/b#42'].error, 'not found');
   assert.equal(view.jobs.length, 0);
   view.movedPulls['a/b#42'].at -= 90001;
   let query;
@@ -1215,12 +1213,12 @@ test('the header switches between Projects and PRs and keeps the choice in share
       { number: 1, title: 'PR#1: first', state: 'OPEN', headRefName: 'one', baseRefName: 'main', reviewDecision: 'REVIEW_REQUIRED', url: 'https://github.com/a/b/pull/1' },
       { number: 2, title: 'Second', state: 'MERGED', mergedAt: new Date(2026, 11, 1, 17).toISOString(), url: 'https://github.com/a/b/pull/2' },
     ]);
-    state.shared['workstreams.tab'] = 'projects';
+    delete state.shared['workstreams.tab'];
     let root = render();
     assert.equal(findElement(root, 'github').children[0], 'GitHub');
     assert.deepEqual(findElement(root, 'tab-projects').styles.bg, ['selected']);
     findElement(root, 'tab-projects').handlers.on_click({}, cx);
-    assert.equal(state.shared['workstreams.tab'], 'projects', 'the selected tab does nothing');
+    assert.equal(state.shared['workstreams.tab'], undefined, 'the selected tab does nothing');
     findElement(root, 'tab-prs').handlers.on_click({}, cx);
     assert.equal(state.shared['workstreams.tab'], 'prs');
     root = render();
@@ -1322,7 +1320,7 @@ test('PRs tab rows open on GitHub, ignore the click that ends a drag, and open t
   WorkstreamDialog.prototype.choose.call({ p: dialog.args, close() {} }, first.action);
   assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 's' } });
   WorkstreamDialog.prototype.choose.call({ p: dialog.args, space: dialog.args.space, project: dialog.args.project, close() {} }, second.action);
-  assert.deepEqual(state.shared['workstreams.prsFilter'], { space: 's' });
+  assert.deepEqual(state.shared['workstreams.prsFilter'], { space: 's', reveal: true });
   assert.equal(state.shared['workstreams.tab'], 'prs');
 });
 
@@ -1460,9 +1458,9 @@ test('See PRs opens the selected workstream or project from each context menu', 
   let dialog;
   view.openDialog = (kind, args) => { dialog = { kind, args }; };
   for (const [id, expected] of [
-    ['space-c', { space: 'c' }],
-    ['space-p', { project: 'P' }],
-    ['project-name-Q', { project: 'Q' }],
+    ['space-c', { space: 'c', reveal: true }],
+    ['space-p', { project: 'P', reveal: true }],
+    ['project-name-Q', { project: 'Q', reveal: true }],
   ]) {
     state.shared['workstreams.tab'] = 'projects';
     const root = renderFixture(view, state);
@@ -1506,6 +1504,28 @@ test('a project filter shows its project and workstreams but not other PRs', t =
   for (const id of ['pull-row-p-a/b-1', 'pull-row-c-a/b-2', 'pull-row-d-a/b-3', 'pull-row-s-a/b-4']) assert.ok(findElement(root, id));
   assert.equal(findElement(root, 'pull-row-t-a/b-5'), null);
   assert.equal(findElement(root, 'no-workstream'), null);
+});
+
+test('See PRs unfolds what it opens once, then folding works again', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsCollapsed'] = ['space:p', 'space:c', 'space:t'];
+  state.shared['workstreams.prsFilter'] = { space: 'c', reveal: true };
+  let root = render();
+  assert.ok(findElement(root, 'pull-row-c-a/b-2'), 'the folded target opens');
+  assert.deepEqual(state.shared['workstreams.prsCollapsed'], ['space:t'], 'other folds stay');
+  assert.deepEqual(state.shared['workstreams.prsFilter'], { space: 'c' });
+  findElement(render(), 'prs-space-c').handlers.on_click({}, cx);
+  assert.equal(findElement(render(), 'pull-row-c-a/b-2'), null);
+});
+
+test('a project filter naming a project that is gone is ignored', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsFilter'] = { project: 'Renamed away' };
+  const root = render();
+  assert.equal(findElement(root, 'prs-filter'), null);
+  assert.ok(findElement(root, 'no-workstream'));
 });
 
 test('clicking PRs clears a filter whether the tab is selected or not', t => {
