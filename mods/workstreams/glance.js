@@ -6,9 +6,14 @@ export function publishedGlance(terminal) {
 // A glance that asks (❓ from the publishers) or reports a park or open asks (the AGENTS.md status
 // line `🅿️ parked: … · needs you: 2`) means the agent waits on the person, though Herdr says done or idle.
 const NEEDS_YOU = /^(?:❓|🅿)|needs you:\s*[1-9]/iu;
+// The urgent tier, above needs you: a glance that opens with 🚨 or ❗, or says "needs you now".
+const URGENT = /^(?:🚨|❗)|needs you now/iu;
 export function agentStatus(agent, terminal) {
+  if (agent.status !== "done" && agent.status !== "idle" && agent.status !== "blocked") return agent.status;
   // The whole label: the 140-character display cut could drop a trailing "needs you: 2".
-  return (agent.status === "done" || agent.status === "idle") && NEEDS_YOU.test(String(terminal?.labels?.["workstreams.glance"] ?? "").trim()) ? "blocked" : agent.status;
+  const line = String(terminal?.labels?.["workstreams.glance"] ?? "").trim();
+  if (URGENT.test(line)) return "urgent";
+  return agent.status !== "blocked" && NEEDS_YOU.test(line) ? "blocked" : agent.status;
 }
 
 export function sessionPath(terminal) {

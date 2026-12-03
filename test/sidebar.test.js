@@ -27,15 +27,15 @@ const modules = {
   herdr: `
     const state = () => globalThis.__sidebarTest;
     export const layoutOptions = () => state().layoutOptions ?? {};
-    export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => state().layout ?? null;
-    export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => [];
+    export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => null, home = () => '/home', layout = () => state().layout ?? null;
+    export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
     export const settings = () => state().settings ?? { zoom: 1 };
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => state().window ?? ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
     export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async () => null, writeTextFile = async () => null;
     export const notify = value => state().notifications.push(value);
-    export const hc = () => {}, nextCommand = () => {}, setAgentOrder = () => {}, setBadge = value => { state().badge = value; }, watchFolder = () => {};
+    export const hc = async (...args) => state().hc ? state().hc(...args) : ({ code: 1, stdout: '', stderr: '' }), nextCommand = () => {}, setAgentOrder = () => {}, setBadge = value => { state().badge = value; }, watchFolder = () => {};
     export const closeOverlay = () => {}, openOverlay = spec => { state().overlays.push(spec); return 'overlay'; };
   `,
 };
@@ -630,6 +630,84 @@ test("main row shows links from both its own note and its project note", () => {
   assert.ok(ids.includes('pull-p-a/b-8'));
   assert.ok(!ids.includes('pull-c-a/b-7'));
   assert.ok(!ids.includes('pull-c-a/b-8'));
+});
+
+test("an idle agent on a PR's branch hears about each new problem once", async () => {
+  const { state, view } = fixture([]);
+  const sent = [];
+  state.hc = async args => { sent.push(args); return { code: 0, stdout: '', stderr: '' }; };
+  const pr = { number: 7, title: 'PR', state: 'OPEN', headRefName: 'topic', url: 'https://github.com/a/b/pull/7', statusCheckRollup: [{ name: 'lint', conclusion: 'FAILURE' }] };
+  view.repos = { 'a/b': { repo: 'a/b', listFailed: false, pulls: [pr], threads: {} } };
+  const locations = [{ repo: 'a/b', branch: 'topic', terminal: 't1', space: 's', spaceName: 'S' }];
+  const terminals = [{ address: 't1', name: 'OMP' }];
+  const jobs = [];
+  const context = { notify() {}, spawn(work) { jobs.push(work(context)); } };
+  const pass = async (status = 'done') => {
+    view.nudgeTried?.clear();
+    view.nudgeOwners(locations, [{ address: 't1', status }], terminals, context);
+    await Promise.all(jobs.splice(0));
+  };
+  await pass();
+  assert.deepEqual(sent, [['send', '--if', 'idle', 't1', 'Workstreams: a/b#7 (https://github.com/a/b/pull/7) needs attention: check "lint" failed. Please take a look.']]);
+  assert.equal(state.notifications.length, 1);
+  await pass();
+  assert.equal(sent.length, 1, 'the same failure is not repeated');
+  pr.statusCheckRollup = [{ name: 'lint', conclusion: 'SUCCESS' }];
+  await pass();
+  const kept = state.shared['workstreams.nudges']['a/b#7'];
+  assert.deepEqual({ ...kept, sent: kept.sent.length }, { failing: [], threads: 0, changes: false, sent: 1 }, "a green PR keeps only this hour's sends");
+  pr.statusCheckRollup = [{ name: 'lint', conclusion: 'FAILURE' }];
+  await pass('working');
+  await pass('blocked');
+  assert.equal(sent.length, 1, 'no nudge into a turn or over a question to the person');
+  await pass('idle');
+  assert.equal(sent.length, 2, 'failing again after passing is news');
+  view.repos['a/b'].threads = { 7: 2 };
+  state.shared['workstreams.nudges']['a/b#7'].sent = [Date.now(), Date.now(), Date.now()];
+  await pass();
+  assert.equal(sent.length, 2, 'at most three nudges an hour per PR');
+  view.repos['a/b'] = { repo: 'a/b', pulls: [], threads: {}, error: 'gh is down', listFailed: true };
+  await pass();
+  assert.ok(state.shared['workstreams.nudges']['a/b#7'], 'a failed fetch forgets nothing');
+  state.shared['workstreams.nudges']['a/b#7'].sent = [];
+  view.repos['a/b'] = { repo: 'a/b', listFailed: false, threads: {}, pulls: [{ ...pr, statusCheckRollup: [{ name: 'build', conclusion: 'FAILURE' }] }, { ...pr, state: 'MERGED' }] };
+  await pass();
+  assert.equal(sent.length, 2, 'a PR in both lists counts as merged');
+  view.repos['a/b'].pulls = [];
+  await pass();
+  assert.deepEqual(state.shared['workstreams.nudges'], {}, 'a PR that left the fetched list is forgotten');
+});
+
+test("ticket and OpenSpec chips show on the workstream and in the agents' snapshot", () => {
+  const spaces = [{ id: 'a', name: 'P: alpha', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  view.notes = [{ path: '/vault/alpha.md', file: 'alpha', spaces: ['P: alpha'], links: [], link: 'https://datadoghq.atlassian.net/browse/CLOUDA-1', openspec: 'dd/x/changes/y/tasks.md' }];
+  view.tickets = { 'CLOUDA-1': { at: Date.now(), status: 'In Progress', error: null } };
+  state.shared['workstreams.expanded'] = ['space:a'];
+  view.specs = { 'dd/x/changes/y': { at: Date.now(), path: '/home/dd/dd/x/changes/y/tasks.md', done: 2, total: 5 } };
+  const root = renderFixture(view, state);
+  assert.equal(findElement(root, 'ticket-space-a-CLOUDA-1').children[0], 'CLOUDA-1 · In Progress');
+  assert.equal(findElement(root, 'spec-space-a-dd/x/changes/y').children[0], '📋 2/5');
+  const alpha = JSON.parse(view.snapshot).workstreams.find(item => item.space === 'a');
+  assert.deepEqual(alpha.tickets, [
+    { kind: 'jira', key: 'CLOUDA-1', url: 'https://datadoghq.atlassian.net/browse/CLOUDA-1', status: 'In Progress' },
+    { kind: 'openspec', name: 'y', path: '/home/dd/dd/x/changes/y/tasks.md', done: 2, total: 5 },
+  ]);
+});
+
+test("an urgent glance outranks needs you, toasts once, and reaches the snapshot", () => {
+  const spaces = [{ id: 'a', name: 'P: alpha', machine: null, tabs: [] }, { id: 'b', name: 'P: beta', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.agents = [{ address: 't1', space: 'a', status: 'done', title: 'omp' }, { address: 't2', space: 'b', status: 'idle', title: 'omp' }];
+  state.terminals = [{ address: 't1', name: 'OMP', labels: { 'workstreams.glance': '🚨 urgent: prod creds expire in 10 min' } },
+    { address: 't2', name: 'Pi', labels: { 'workstreams.glance': '❓ Merge?' } }];
+  renderFixture(view, state);
+  renderFixture(view, state);
+  assert.deepEqual(state.notifications.map(item => item.title), ['OMP needs you now']);
+  const snapshot = JSON.parse(view.snapshot);
+  assert.deepEqual(snapshot.workstreams.map(item => [item.name, item.status, item.agents.map(agent => agent.status)]),
+    [['P: alpha', 'urgent', ['urgent']], ['P: beta', 'blocked', ['blocked']]]);
+  assert.equal(snapshot.workstreams[0].agents[0].glance, '🚨 urgent: prod creds expire in 10 min');
 });
 
 function pullFixture(pulls, links = pulls.map(pr => pr.number)) {

@@ -61,16 +61,44 @@ export function stackFor(prs, branches, linked) {
   return result;
 }
 
+const FAILED = ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"];
+const failedCheck = check => FAILED.includes(check?.conclusion || check?.state);
+
 export function pullIcon(pr, threads = 0, stacked = false) {
   if (pr.state === "MERGED" || pr.mergedAt) return "✅";
   if (threads && pr.state !== "CLOSED") return "✍️";
   if (pr.isDraft) return "✏️";
   if (pr.reviewDecision === "CHANGES_REQUESTED") return "✍️";
-  if ((pr.statusCheckRollup ?? []).some(check => ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"].includes(check.conclusion || check.state))) return "🔴";
+  if ((pr.statusCheckRollup ?? []).some(failedCheck)) return "🔴";
   if (pr.reviewDecision === "REVIEW_REQUIRED") return "👀";
   if (pr.reviewDecision === "APPROVED") return "✓";
   if (pr.state === "OPEN" && stacked) return "⛓";
   return pr.state === "CLOSED" ? "×" : "·";
+}
+
+// What an open PR's agent should hear about: failed checks by name, review threads to answer,
+// and a changes-requested review. Null when there's nothing.
+export function pullProblems(pr, threads = 0) {
+  if (pr.state !== "OPEN") return null;
+  const failing = [...new Set((pr.statusCheckRollup ?? []).filter(failedCheck).map(check => check.name || check.context || "a check"))].sort();
+  const changes = pr.reviewDecision === "CHANGES_REQUESTED";
+  return failing.length || threads || changes ? { failing, threads, changes } : null;
+}
+
+// Only what got worse since the last nudge: a newly failed check, more threads, a new
+// changes-requested review. A check that passed and fails again counts as new.
+export function freshProblems(previous, current) {
+  if (!current) return [];
+  const fresh = [];
+  const failing = current.failing.filter(name => !(previous?.failing ?? []).includes(name));
+  if (failing.length) fresh.push(`${failing.length === 1 ? "check" : "checks"} ${failing.map(name => `"${name}"`).join(", ")} failed`);
+  if (current.threads > (previous?.threads ?? 0)) fresh.push(`${current.threads} review ${current.threads === 1 ? "thread" : "threads"} to answer`);
+  if (current.changes && !previous?.changes) fresh.push("changes requested");
+  return fresh;
+}
+
+export function nudgeText(repo, pr, fresh) {
+  return `Workstreams: ${repo}#${pr.number} (${pr.url}) needs attention: ${fresh.join("; ")}. Please take a look.`;
 }
 
 export function pullLabel(pr) {

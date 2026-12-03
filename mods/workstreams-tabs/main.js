@@ -162,10 +162,10 @@ export default class Tabs extends View {
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     const allPanes = panes();
-    // Same needs-you rule as agentStatus in mods/workstreams/glance.js; mods cannot import each other.
+    // Same needs-you and urgent rules as agentStatus in mods/workstreams/glance.js; mods cannot import each other.
     const asks = new Set();
     for (const terminal of terminals()) {
-      if (/^(?:❓|🅿)|needs you:\s*[1-9]/iu.test(String(terminal.labels?.["workstreams.glance"] ?? "").trim())) asks.add(terminal.address);
+      if (/^(?:❓|🅿|🚨|❗)|needs you(?::\s*[1-9]| now)/iu.test(String(terminal.labels?.["workstreams.glance"] ?? "").trim())) asks.add(terminal.address);
     }
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
