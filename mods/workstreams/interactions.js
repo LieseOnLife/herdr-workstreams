@@ -442,6 +442,7 @@ export class WorkstreamDialog {
       : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }];
     // Every space row gets the same menu; only a main row adds its project's note actions.
     return [
+      ...(this.p.goTo ? [{ label: this.p.goTo.label, action: `select:${this.p.goTo.id}` }] : []),
       ...(this.p.note || this.p.inheritedNote ? [{ label: "Open note", action: "open-space" }] : []),
       ...(this.project?.note && this.project.note.path !== (this.p.note ?? this.p.inheritedNote)?.path ? [{ label: "Open project note", action: "open-project" }] : []),
       { label: "New workstream…", action: "new" },
@@ -590,6 +591,7 @@ export class WorkstreamDialog {
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }
     if (action?.startsWith("focus:")) { this.close(); run("agent.focus", { terminal: action.slice(6) }); return; }
+    if (action?.startsWith("select:")) { this.close(); run("space.select", { id: action.slice(7) }); return; }
     if (action === "open-pr") {
       const url = this.p.pr?.url;
       this.close();

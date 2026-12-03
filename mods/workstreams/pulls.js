@@ -66,14 +66,15 @@ const failedCheck = check => FAILED.includes(check?.conclusion || check?.state);
 
 export function pullIcon(pr, threads = 0, stacked = false) {
   if (pr.state === "MERGED" || pr.mergedAt) return "✅";
-  if (threads && pr.state !== "CLOSED") return "✍️";
+  if (pr.state === "CLOSED") return "×";
+  if (threads) return "✍️";
   if (pr.isDraft) return "✏️";
   if (pr.reviewDecision === "CHANGES_REQUESTED") return "✍️";
   if ((pr.statusCheckRollup ?? []).some(failedCheck)) return "🔴";
   if (pr.reviewDecision === "REVIEW_REQUIRED") return "👀";
   if (pr.reviewDecision === "APPROVED") return "✓";
   if (pr.state === "OPEN" && stacked) return "⛓";
-  return pr.state === "CLOSED" ? "×" : "·";
+  return "·";
 }
 
 // What an open PR's agent should hear about: failed checks by name, review threads to answer,
@@ -104,6 +105,10 @@ export function nudgeText(repo, pr, fresh) {
 export function pullLabel(pr) {
   return pr.title?.match(/\bPR#\s*([0-9]+[a-z0-9.]*)/i)?.[1] ?? `#${pr.number}`;
 }
+
+// Who a PR is waiting on, from its icon, for the PRs tab's rows.
+const WAITING = { "✅": "merged", "✍️": "you", "✏️": "draft", "🔴": "CI", "👀": "review", "✓": "approved", "⛓": "PR below", "×": "closed" };
+export const pullWaiting = icon => WAITING[icon] ?? "";
 
 // Count elapsed time on local weekdays, including daylight-saving transitions.
 function workingMilliseconds(from, to, limit = Infinity) {
