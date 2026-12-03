@@ -11,6 +11,7 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Projects** are the big pink headers. A project can be a space of its own (Website) or just a header over its workstreams.
 - **Workstreams** are Herdr spaces that nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
+- **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
 - **PR chips** show a workstream's stack, found from its branches and its linked note. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
 
@@ -65,11 +66,20 @@ Every space has the same right-click menu: open its note (and its project's), st
 herdr-app check ~/.config/herdr-app/mods/workstreams
 herdr-app check ~/.config/herdr-app/mods/workstreams-menu
 herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
+herdr-app check ~/.config/herdr-app/mods/workstreams-pane
 ```
 
-The installer copies the three mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout, set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action, and use `{ "mod": "workstreams-tabs" }` in place of `tabs` for the tab bar. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
+The installer copies the four mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. The installer does not modify layouts or key bindings.
 
-`workstreams-tabs` is a clone of Herdr's `tabs` mod (0.1.18) with two changes: it drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it; and it gives a tab the pink dot when an agent in it needs you, by the sidebar's rule. Clones don't get Herdr's updates, so re-clone it when `tabs` changes.
+To use them, clone Herdr's `main` layout (0.1.19 or later) and make four edits:
+- replace the `spaces` and `agents` blocks in `sidebar-lists` with one block whose content is `{ "mod": "workstreams" }`
+- use `{ "mod": "workstreams-tabs" }` for the `tabs` block and `{ "mod": "workstreams-pane" }` for the pane header
+- set the root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action
+- drop the `helpers` option, which only affects Herdr's own agents list
+
+A sidebar around 268–300 px wide works well.
+
+`workstreams-tabs` and `workstreams-pane` are clones of Herdr's `sheet-tabs` and `sheet-pane` (0.1.19). Both give an agent that needs you, by the sidebar's rule, the same mark Herdr gives an agent with an open question: the pink tab dot and the **Needs you** pill. The tab bar also drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it. Clones don't get Herdr's updates, so re-clone them when `sheet-tabs` or `sheet-pane` changes.
 
 ## Move windows
 

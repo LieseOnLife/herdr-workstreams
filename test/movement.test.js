@@ -6,6 +6,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier !== "herdr") return next(specifier, context);
   const source = `
     const state = () => globalThis.__movementTest;
+    export const layoutOptions = () => ({});
     export const spaces = () => state().spaces;
     export const panes = () => state().panes;
     export const terminals = () => state().terminals;
