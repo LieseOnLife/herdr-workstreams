@@ -9,12 +9,12 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 ## What's in the sidebar
 
 - **Projects** are the big pink headers. A project can be a space of its own (Website) or just a header over its workstreams.
-- **Workstreams** are Herdr spaces that nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream folds to its title until you click it.
+- **Workstreams** are Herdr spaces that nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
-- **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. Subagents stay hidden; plain shells show without a status.
-- **PR chips** show a workstream's stack, found from its branches and its linked note. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub popup.
+- **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
+- **PR chips** show a workstream's stack, found from its branches and its linked note. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
 
-An agent shows one status, and a project or folded workstream shows the most urgent one under it:
+Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
 
 | Status | Means |
 |---|---|
@@ -23,15 +23,17 @@ An agent shows one status, and a project or folded workstream shows the most urg
 | ● working | busy |
 | ● idle | finished, and you've seen it |
 
-| PR chip | Means |
+| PR chip | Means (the first that applies wins) |
 |---|---|
-| ✍️ | waiting on you: unanswered review comments, or changes requested |
+| ✅ | merged |
+| ✍️ | unanswered review comments: waiting on you |
+| ✏️ | draft |
+| ✍️ | changes requested: waiting on you |
 | 🔴 | a check failed |
 | 👀 | waiting on review |
 | ✓ | approved |
-| ✏️ | draft |
-| ✅ | merged |
-| · or × | open with no review yet, or closed |
+| · | open, with no review decision or no details fetched |
+| × | closed |
 
 The Dock badge counts the agents that need you plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
 
@@ -40,7 +42,7 @@ The Dock badge counts the agents that need you plus the PRs waiting on you. Narr
 Herdr only marks an agent as waiting while a question form is open. Agents that ask in the text of a reply look done. So the sidebar also shows **needs you** when an agent's glance:
 
 - starts with `❓`: its last reply ended on a question or listed asks for you, e.g. `❓ Should guest checkout keep the old flow?` or `❓ 2 asks: …`
-- starts with `🅿️`, or ends with `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
+- starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
 It stays pink after you look, until you answer. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
 
@@ -48,13 +50,13 @@ It stays pink after you look, until you answer. The glance comes from small publ
 
 ![Dragging a project onto the top edge of another, and a workstream onto the middle of one](docs/drag.svg)
 
-Drag any row: the row follows the pointer and the original dims. Drop on a row's top or bottom edge to reorder; a pink line shows where it lands, and a project moves with all its workstreams. Drop on the middle of a row to nest under it, renamed to match (`Website: Search bugs` becomes `Website: Checkout redesign: Search bugs`). The sidebar keeps Herdr's own space order, so a reorder sticks, and `workstreams.next` / `workstreams.prev` step through spaces as listed.
+Drag any row: a copy of it follows the pointer and the original dims. Drop on a row's top or bottom edge to reorder; a pink line shows where it lands, and a project moves with all its workstreams. Drop a space on the middle of another space to nest under it, renamed to match (`Website: Search bugs` becomes `Website: Checkout redesign: Search bugs`). Drag an agent or shell onto a space to move it there instead (see [Move windows](#move-windows)). The sidebar keeps Herdr's own space order, so a reorder sticks, and `workstreams.next` / `workstreams.prev` step through spaces as listed.
 
 ## Menus
 
 ![A workstream's right-click menu, the + New menu, and a PR chip's menu](docs/menus.svg)
 
-Every space has the same right-click menu: open its note, start a workstream under it, rename, move to a project, change or unlink its note, close. **+ New** makes a project, a workstream, or a task. A PR chip's menu jumps to the agent working on it, starts one, moves the PR to another workstream or project, or opens it on GitHub.
+Every space has the same right-click menu: open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, close. A project header's menu opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR chip's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
 
 ## Install
 
@@ -67,7 +69,7 @@ herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
 
 The installer copies the three mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout, set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action, and use `{ "mod": "workstreams-tabs" }` in place of `tabs` for the tab bar. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
 
-`workstreams-tabs` is a clone of Herdr's `tabs` mod (0.1.18) whose only change is dropping an agent title's all-caps tag (`HERDR: `), as the sidebar does; the space already says it. Clones don't get Herdr's updates, so re-clone it when `tabs` changes.
+`workstreams-tabs` is a clone of Herdr's `tabs` mod (0.1.18) with two changes: it drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it; and it gives a tab the pink dot when an agent in it needs you, by the sidebar's rule. Clones don't get Herdr's updates, so re-clone it when `tabs` changes.
 
 ## Move windows
 
