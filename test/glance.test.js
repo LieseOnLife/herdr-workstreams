@@ -8,6 +8,7 @@ const modules = {
   "gpui-base": 'export const v_flex = () => {}, h_flex = () => {}, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = {}',
   herdr: `
     const state = () => globalThis.__glanceTest;
+    export const layoutOptions = () => ({});
     export const terminals = () => state().terminals;
     export const hc = async (...args) => { state().reads.push(args); return state().result; };
     export const exec = async (...args) => { state().execs.push(args); return state().result; };

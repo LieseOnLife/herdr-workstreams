@@ -1,12 +1,13 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, appHome, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
-import { adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
+import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
+import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
-import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullProblems, sshHost, stackFor } from "./pulls.js";
+import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullSummary, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
+import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
 
 const REGISTRY_INTERVAL = 60000;
@@ -18,8 +19,15 @@ const SPEC_INTERVAL = 60000;
 const NUDGE_RETRY = 60000;
 const NUDGES_PER_HOUR = 3;
 const SNAPSHOT_INTERVAL = 2000;
-const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
-const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
+const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt,closedAt";
+const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt,closedAt";
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// Herdr's strong space colors in mods/sheet-side/spaces.js.
+const STRONG = { ansi6: "#1b8a7e", ansi3: "#c8653a", ansi4: "#3f74d9", ansi5: "#7461e0", ansi2: "#2f8f55", ansi1: "#c24f84" };
+// Herdr's spaces list gives each new space a color; this sidebar replaces it, so a space with
+// no stored color gets one picked from its id, the same one every time.
+const spaceColor = id => shared("space.colors")?.[id]
+  ?? Object.keys(STRONG)[[...id].reduce((sum, char) => (sum * 31 + char.codePointAt(0)) % 997, 0) % 6];
 // Herdr's "blocked" means the agent is waiting on the person; say so.
 const statusWord = state => state === "urgent" ? "needs you now" : state === "blocked" ? "needs you" : state;
 // Urgent has no theme color of its own: it borrows the theme's red.
@@ -68,7 +76,7 @@ threads=$(gh api graphql -f 'query=query($q:String!){search(query:$q,type:ISSUE,
 printf '[%s,%s,%s]\n' "$open" "$merged" "$threads"
 exit "$failed"
 `;
-const FETCH_PULL = String.raw`
+const FETCH_PULL_BATCH = String.raw`
 set +x
 unset GH_DEBUG GITHUB_TOKEN
 export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
@@ -77,11 +85,12 @@ if [ -n "$1" ]; then
   GH_TOKEN="$(gh auth token --user "$1")" || exit $?
   export GH_TOKEN
 fi
-gh pr view "$3" -R "$2" --json "$4"
+gh api graphql -f "query=$4" -f "owner=$2" -f "repo=$3"
 `;
 const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_ddog", LieseOnLife: "LieseOnLife" };
 const keyFor = (machine, cwd) => JSON.stringify([machine ?? null, cwd]);
 const repoKey = repo => repo.toLowerCase();
+const canFetchMissing = data => Boolean(data && !data.listFailed && !(data.listFailed === undefined && data.error));
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -106,6 +115,7 @@ export default class Workstreams extends View {
     this.placeVersions = new Map();
     this.repos = {};
     this.movedPulls = {};
+    this.pullBatches = new Map();
     this.ghLogins = new Map();
     this.sshHosts = new Map();
     this.glances = {};
@@ -383,7 +393,7 @@ export default class Workstreams extends View {
     if (now - (this.repos[key]?.at ?? 0) < PR_INTERVAL) return;
     this.enqueue(`gh:${key}`, async () => {
       const previous = this.repos[key];
-      const record = { at: Date.now(), repo, pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null };
+      const record = { at: Date.now(), repo, pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null, listFailed: true };
       try {
         const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
         let login = null;
@@ -393,7 +403,7 @@ export default class Workstreams extends View {
         if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
         if (result.stdout.trim()) {
           const [open, merged, response] = JSON.parse(result.stdout);
-          if (Array.isArray(open) && Array.isArray(merged)) { record.pulls = [...open, ...merged]; record.listed = true; }
+          if (Array.isArray(open) && Array.isArray(merged)) { record.pulls = [...open, ...merged]; record.listFailed = false; }
           const nodes = response?.data?.search?.nodes;
           if (login && !response?.errors?.length && Array.isArray(nodes)) {
             const threads = { ...record.threads };
@@ -408,26 +418,80 @@ export default class Workstreams extends View {
           } else if (login && result.code === 0) record.error = "GitHub review threads unavailable";
         }
       } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
+      if (record.listFailed && !record.error) record.error = "GitHub PRs unavailable";
       this.repos[key] = record;
-      return previous?.error !== record.error || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
+      return previous?.error !== record.error || previous?.listFailed !== record.listFailed || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
         || JSON.stringify(previous?.threads ?? {}) !== JSON.stringify(record.threads);
     });
   }
 
-  requestMovedPull(repo, number) {
-    const key = pullKey(repo, number), now = Date.now();
-    if (now - (this.movedPulls[key]?.at ?? 0) < PR_INTERVAL) return;
+  requestMovedPulls(repo, numbers, visible) {
+    const key = repoKey(repo), now = Date.now();
+    const batches = this.pullBatches ??= new Map();
+    let pending = batches.get(key);
+    for (const number of numbers) {
+      if (!Number.isSafeInteger(number) || number <= 0) continue;
+      const cached = this.movedPulls[pullKey(repo, number)];
+      if (cached?.pr?.state === "MERGED" || cached?.pr?.state === "CLOSED" || cached?.pr?.mergedAt) { pending?.delete(number); continue; }
+      if (cached && (!visible || now - cached.at < PR_INTERVAL)) continue;
+      if (!pending) { pending = new Set(); batches.set(key, pending); }
+      pending.add(number);
+    }
+    if (!pending?.size) return;
     this.enqueue(`moved:${key}`, async () => {
-      const previous = this.movedPulls[key];
-      const record = { at: Date.now(), pr: previous?.pr ?? null, error: null };
+      const queued = [...pending];
+      pending.clear();
+      const data = this.repos[key];
+      if (!canFetchMissing(data)) return false;
+      const listed = new Set(data.pulls.map(pr => pr.number));
+      const selected = queued.filter(number => {
+        const cached = this.movedPulls[pullKey(repo, number)];
+        return !listed.has(number) && cached?.pr?.state !== "MERGED" && cached?.pr?.state !== "CLOSED"
+          && !cached?.pr?.mergedAt && (!cached || Date.now() - cached.at >= PR_INTERVAL);
+      });
+      if (!selected.length) return pending.size > 0;
+      const fields = "number title state isDraft headRefName baseRefName reviewDecision url mergedAt closedAt reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login}}}}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{... on CheckRun{conclusion status} ... on StatusContext{state}}}}}}}";
+      const aliases = selected.map(number => `p${number}:pullRequest(number:${number}){${fields}}`).join(" ");
+      const query = `query($owner:String!,$repo:String!){viewer{login} repository(owner:$owner,name:$repo){${aliases}}}`;
+      let body = null, failure = null;
       try {
-        const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
-        const result = await exec("sh", ["-c", FETCH_PULL, "workstreams-pr", account, repo, String(number), OPEN_FIELDS], { timeout: 30000 });
-        if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
-        else record.pr = JSON.parse(result.stdout);
-      } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
-      this.movedPulls[key] = record;
-      return JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.error !== record.error;
+        const [owner, name] = repo.split("/");
+        const account = this.ghAccounts.get(owner.toLowerCase()) || "";
+        const result = await exec("sh", ["-c", FETCH_PULL_BATCH, "workstreams-prs", account, owner, name, query], { timeout: 30000 });
+        if (result.stdout.trim()) body = JSON.parse(result.stdout);
+        if (result.code !== 0 && !body?.errors?.length) failure = result.stderr || `gh exited ${result.code}`;
+        if (!body?.data?.repository && !body?.errors?.length && !failure) failure = "GitHub pull requests unavailable";
+      } catch (error) { failure = String(error.message ?? error); }
+      const errors = body?.errors ?? [];
+      const globalError = errors.find(error => !Array.isArray(error.path) || (error.path[0] !== "viewer"
+        && (error.path[0] !== "repository" || !/^p\d+$/.test(error.path[1] ?? ""))));
+      const login = body?.data?.viewer?.login?.toLowerCase();
+      let changed = false;
+      for (const number of selected) {
+        const pull = pullKey(repo, number), previous = this.movedPulls[pull], alias = `p${number}`;
+        const record = { at: Date.now(), pr: previous?.pr ?? null, threads: previous?.threads, error: null };
+        const aliasErrors = errors.filter(error => error.path?.[0] === "repository" && error.path?.[1] === alias);
+        const raw = body?.data?.repository?.[alias];
+        if (raw) {
+          const { reviewThreads, commits, ...pr } = raw;
+          pr.statusCheckRollup = aliasErrors.some(error => error.path?.includes("commits"))
+            ? previous?.pr?.statusCheckRollup ?? [] : commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+          record.pr = pr;
+          if (pr.state === "OPEN" && login && Array.isArray(reviewThreads?.nodes)) {
+            record.threads = reviewThreads.nodes.filter(thread => {
+              const last = thread.comments?.nodes?.[0];
+              return !thread.isResolved && last && last.author?.login?.toLowerCase() !== login;
+            }).length;
+          } else if (pr.state === "OPEN" && !aliasErrors.length && !failure && !globalError) {
+            record.error = "GitHub review threads unavailable";
+          }
+        }
+        const message = aliasErrors[0]?.message || globalError?.message || failure || (!raw ? "GitHub pull request unavailable" : null);
+        if (message) record.error = String(message).trim().slice(0, 300);
+        this.movedPulls[pull] = record;
+        if (JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.threads !== record.threads || previous?.error !== record.error) changed = true;
+      }
+      return changed || pending.size > 0;
     });
   }
 
@@ -506,7 +570,7 @@ export default class Workstreams extends View {
     for (const record of Object.values(this.repos ?? {})) {
       if (!record?.repo) continue;
       // Only a fetch that listed PRs can say one is gone; a failed one keeps the last pulls.
-      if (record.listed) loaded.set(record.repo.toLowerCase(), new Set((record.pulls ?? []).map(pr => pr.number)));
+      if (!record.listFailed) loaded.set(record.repo.toLowerCase(), new Set((record.pulls ?? []).map(pr => pr.number)));
       // A PR that merged between the open and merged queries is in both lists; the merged one wins.
       for (const pr of new Map((record.pulls ?? []).map(pr => [pr.number, pr])).values()) {
         const key = pullKey(record.repo, pr.number), raw = stored[key];
@@ -875,6 +939,7 @@ export default class Workstreams extends View {
     const { item, depth, closed } = entry, space = item.space;
     const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : `space:${space.id}`;
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
+    const emoji = EMOJI.exec(label)?.[0], letter = !emoji && layoutOptions().space_marks === "letter";
     const row = h_flex().id(`space-${space.id}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(top, el => el.pt(4).text_size(20).line_height("26px").font_black().text_color(t.accent))
       .when(!top, el => el.text_size(15).font_bold().text_color(t.ansi5 ?? t.accent))
@@ -885,7 +950,14 @@ export default class Workstreams extends View {
         run("space.select", { id: space.id });
       }))
       .child(this.chevron(key, closed, foldable, entry.children.length === 0))
-      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(emoji), el => el.child(h_flex().w(15).flex_none().items_center().justify_center().child(div().text_size(13).child(emoji))))
+      .when(letter, el => {
+        const color = spaceColor(space.id);
+        const fill = STRONG[color] ?? (/^#[0-9a-f]{6}$/i.test(color) ? color : t[color] ?? t.ansi6);
+        return el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
+          .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?"));
+      })
+      .child(div().flex_1().min_w(0).truncate().child(emoji ? label.slice(emoji.length).trimStart() : label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null, label),
       { key: `space:${space.id}`, space, entry, group: group.tasks ? space.name : group.name, project, top: top ? this.topBlock(group, space) : null });
@@ -957,38 +1029,101 @@ export default class Workstreams extends View {
       if (!checking() && (visible || !this.repos[key])) this.requestRepo(info.repo);
       const data = this.repos[key];
       const available = [...(data?.pulls ?? [])];
-      for (const target of targets.filter(target => repoKey(target.repo) === key)) {
-        if (!available.some(pr => pr.number === target.number)) {
-          if (!checking() && (visible || !this.movedPulls[target.key])) this.requestMovedPull(info.repo, target.number);
-          const moved = this.movedPulls[target.key];
-          if (moved?.pr) available.push(moved.pr);
-          if (moved?.error && !error) error = moved.error;
+      const listed = new Set(available.map(pr => pr.number));
+      for (const [pull, cached] of Object.entries(this.movedPulls)) {
+        if (pull.startsWith(`${key}#`) && cached.pr && !listed.has(cached.pr.number)) available.push(cached.pr);
+      }
+      const missing = [];
+      for (const target of [...info.links, ...targets.filter(target => repoKey(target.repo) === key)]) {
+        const pull = pullKey(info.repo, target.number);
+        if (!listed.has(target.number)) {
+          missing.push(target.number);
+          if (this.movedPulls[pull]?.error && !error) error = this.movedPulls[pull].error;
         }
       }
-      const pulls = placedPulls(item ? stackFor(data?.pulls ?? [], info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
+      if (canFetchMissing(data) && !checking()) this.requestMovedPulls(info.repo, missing, visible);
+      const pulls = placedPulls(item ? stackFor(available, info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
+      const threads = { ...data?.threads };
       for (const pr of pulls) {
-        const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
-        if (count || (pr.state !== "MERGED" && pr.state !== "CLOSED" && pr.reviewDecision === "CHANGES_REQUESTED"))
+        const cachedThreads = this.movedPulls[pullKey(info.repo, pr.number)]?.threads;
+        const count = listed.has(pr.number) ? threads[pr.number] ?? cachedThreads ?? 0 : cachedThreads ?? threads[pr.number] ?? 0;
+        threads[pr.number] = count;
+        if (pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
           needsYou.add(`${key}#${pr.number}`);
         sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count });
       }
-      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${targetSpace ?? `project-${project.name}`}-${key}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
-        .children(pulls.map(pr => {
-          const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
-          const threads = count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : "";
-          return div().id(`pull-${targetSpace ?? `project-${project.name}`}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
-            .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(`${info.repo} #${pr.number}: ${pr.title}${threads}`)
-            .on_click(() => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); })
-            .on_mouse_down("right", (_e, cx) => {
-              cx.stop_propagation();
-              const placement = overrides[pullKey(info.repo, pr.number)];
-              const space = targetSpace ? item.space : null;
-              const matches = matchingAgents(pr, info.repo, allLocations, orchestrators, all, focused()?.space, space?.id);
-              this.openDialog("pull", { pr, repo: info.repo, space, project, placement, locations: allLocations, matches });
-            })
-            .child(`#${pr.number} ${pullIcon(pr, count)}`);
-        })));
+      if (draw && pulls.length) {
+        const scope = targetSpace ?? `project-${project.name}`, rowKey = `${scope}-${key}`;
+        const heads = new Map();
+        for (const pr of available) if (pr.headRefName) {
+          if (!heads.has(pr.headRefName)) heads.set(pr.headRefName, new Set());
+          heads.get(pr.headRefName).add(pr.number);
+        }
+        const stacked = new Set(pulls.filter(pr => {
+          const parents = heads.get(pr.baseRefName);
+          return parents && (parents.size > 1 || !parents.has(pr.number));
+        }).map(pr => pr.number));
+        const stages = { individual: [], folded: [], archived: [] }, now = Date.now();
+        for (const pr of pulls) stages[pullStage(pr, now)].push(pr);
+        // Only open PRs make a stack big: a burst of fresh merges keeps its chips, and the summary always has counts.
+        const large = pulls.filter(pr => pr.state === "OPEN" || pr.state === "UNKNOWN").length > 6;
+        const expandedKey = JSON.stringify([scope, key]);
+        const expanded = foldKeys(shared("workstreams.pullsExpanded")).has(expandedKey);
+        const open = pr => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); };
+        const controls = (element, pr) => element.on_click(() => open(pr)).on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          const placement = overrides[pullKey(info.repo, pr.number)];
+          const space = targetSpace ? item.space : null;
+          const matches = matchingAgents(pr, info.repo, allLocations, orchestrators, all, focused()?.space, space?.id);
+          this.openDialog("pull", { pr, repo: info.repo, space, project, placement, locations: allLocations, matches });
+        });
+        const icon = pr => pullIcon(pr, pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : threads[pr.number], stacked.has(pr.number));
+        const tip = pr => {
+          const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : threads[pr.number];
+          return `${info.repo} #${pr.number}: ${pr.title}${count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : ""}`;
+        };
+        const chip = pr => controls(div().id(`pull-${rowKey}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
+          .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(tip(pr)).child(`${pullLabel(pr)} ${icon(pr)}`), pr);
+        const listKey = stage => JSON.stringify([scope, key, stage]);
+        const lists = this.pullLists ??= new Set();
+        const groupChip = (stage, mark) => div().id(`pull-${stage}-${rowKey}`).px(5).py(2).rounded(5).flex_none()
+          .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_event, cx) => {
+            const id = listKey(stage);
+            if (lists.has(id)) lists.delete(id); else lists.add(id);
+            cx.notify();
+          }).child(`${mark} ${stages[stage].length}`);
+        const groups = () => [
+          ...(stages.folded.length ? [groupChip("folded", "✅")] : []),
+          ...(stages.archived.length ? [groupChip("archived", "🗄")] : []),
+        ];
+        if (large) {
+          const summary = pullSummary(pulls, threads, stacked);
+          rows.push(h_flex().id(`pull-summary-row-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_none().items_center()
+            .child(div().id(`pull-summary-${rowKey}`).flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).cursor_pointer().tooltip(summary)
+              .on_click((_event, cx) => {
+                const keys = foldKeys(shared("workstreams.pullsExpanded"));
+                if (keys.has(expandedKey)) keys.delete(expandedKey); else keys.add(expandedKey);
+                setShared("workstreams.pullsExpanded", [...keys]);
+                cx.notify();
+              }).child(summary)).children(groups()));
+        }
+        if (!large || expanded) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
+          .children(stages.individual.map(chip)).children(large ? [] : groups()));
+        for (const stage of ["folded", "archived"]) {
+          if (!lists.has(listKey(stage)) || !stages[stage].length) continue;
+          const sorted = [...stages[stage]].sort((a, b) => Date.parse(b.mergedAt || b.closedAt) - Date.parse(a.mergedAt || a.closedAt));
+          for (const pr of sorted) {
+            const merged = new Date(pr.mergedAt || pr.closedAt), date = `${MONTHS[merged.getMonth()]} ${merged.getDate()}`;
+            rows.push(controls(h_flex().id(`pull-list-${rowKey}-${pr.number}`).pl(28 + 12 * depth).pr(8).py(2).gap(5).flex_none().items_center()
+              .text_size(10.5).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip(pr))
+              .child(div().flex_none().child(`${pullLabel(pr)} ${icon(pr)}`))
+              .child(div().flex_1().min_w(0).truncate().child(pr.title))
+              .child(div().flex_none().child(date)), pr));
+          }
+        }
+      }
       if (data?.error && !error) error = data.error;
     }
     if (draw && error) rows.push(div().pl(28 + 12 * depth).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
@@ -1106,8 +1241,8 @@ export default class Workstreams extends View {
         if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
         if (after === `group:${group.name}`) pending = 0;
         const pulls = [], tickets = [];
-        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible, !rail && !closed, 0, tickets));
-        rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides, 0, pulls));
+        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !rail && !closed, !rail && !closed, 0, tickets));
+        rows.push(...this.pullRows(null, [], t, visible && !rail && !closed, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides, 0, pulls));
         snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls, tickets });
       }
       for (const entry of entries) {
@@ -1119,11 +1254,11 @@ export default class Workstreams extends View {
         const pullItem = !projectNote || item.note === projectNote ? item : { ...item, note: item.note
           ? { ...item.note, links: [...(item.note.links ?? []), ...(projectNote.links ?? [])] } : projectNote };
         const pulls = [], tickets = [], projectPulls = [];
-        const pullRows = this.pullRows(pullItem, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, pulls);
+        const pullRows = this.pullRows(pullItem, locations, t, visible && !rail && !hidden && !closed, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, pulls);
         const projectPullRows = project && depth === 0
-          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls) : [];
+          ? this.pullRows(null, [], t, visible && !rail && !hidden && !closed, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls) : [];
         if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
-        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${item.space.id}`, t, visible, !rail && !hidden, depth, tickets);
+        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${item.space.id}`, t, visible && !rail && !hidden && !closed, !rail && !hidden, depth, tickets);
         const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];
         snapshot.workstreams.push({
           space: item.space.id, name: item.space.name, label: depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label,
@@ -1141,14 +1276,15 @@ export default class Workstreams extends View {
         const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
           const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
+          const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
+          const emoji = EMOJI.exec(label)?.[0];
           const row = h_flex().id(`space-${item.space.id}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
             .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
             .tooltip(`${item.space.name}${state ? ` · ${statusWord(state)}` : ""}${item.moved ? " · moved" : ""}`)
             .on_click(() => this.terminalClick(() => run("space.select", { id: item.space.id })))
             .child(this.chevron(key, closed, entry.children.length > 0))
-            .child(div().text_color(t.muted).child(String(item.space.index)))
+            .child(div().text_color(t.muted).child(emoji ?? String(item.space.index)))
             .when(Boolean(state), el => el.child(div().text_color(stateColor(t, state)).text_size(10).child("●")));
-          const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
             { key: `space:${item.space.id}`, space: item.space, entry, group: group.tasks ? item.space.name : group.name, project, top: depth === 0 ? this.topBlock(group, item.space) : null })));
           if (closed && entry.children.length) continue;
@@ -1211,6 +1347,10 @@ export default class Workstreams extends View {
         .child(button("github", rail ? "P" : "PRs", "Open GitHub pull requests", () => run("mod.open", { name: "github" })))
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))
+      // Herdr puts the rail's expand button in its agents list, which this sidebar replaces.
+      .when(rail, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
+        .child(div().id("rail-expand").cursor_pointer().text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
+          .on_click(() => toggleSidebar()).child("»"))))
       .when(this.drag?.moving && this.drag.position, el => el.child(
         h_flex().id("drag-preview").absolute()
           .left((this.drag.position.x - this.drag.offset.x) / zoom).top((this.drag.position.y - this.drag.offset.y) / zoom)

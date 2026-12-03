@@ -102,5 +102,4 @@
   <text x="348" y="311" font-size="12.5" fill="#3b2130" font-weight="700" font-family="SFMono-Regular, Menlo, Consolas, monospace">Should guest checkout keep the old flow?</text>
   <text x="348" y="335" font-size="12.5" fill="#d6337a" font-family="SFMono-Regular, Menlo, Consolas, monospace">❯ ● Keep it for one release, then remove it</text>
   <text x="348" y="357" font-size="12.5" fill="#3b2130" font-family="SFMono-Regular, Menlo, Consolas, monospace">  ○ Remove it now</text>
-  <text x="320" y="686" font-size="11" fill="#755062">This computer   ·   main   ·   7 agents</text>
 </svg>

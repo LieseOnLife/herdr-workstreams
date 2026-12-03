@@ -7,6 +7,7 @@ const modules = {
   "gpui-base": 'export const v_flex = () => {}, h_flex = () => {}, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = { new: () => ({ release() {} }) }',
   herdr: `
     const state = () => globalThis.__workstreamsTest;
+    export const layoutOptions = () => ({});
     export const spaces = () => state().spaces;
     export const machines = () => state().machines;
     export const panes = () => state().panes ?? [];
