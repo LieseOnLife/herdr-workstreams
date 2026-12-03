@@ -106,11 +106,11 @@ test("creation never modifies a project note", async () => {
 
 test("linked and unlinked workstreams offer the correct note actions", () => {
   const linked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: { note: { file: "a" } } });
-  assert.deepEqual(linked.map(item => item.label), ["Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "Close…"]);
+  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "Close…"]);
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
-  assert.deepEqual(unlinked.map(item => item.label), ["New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "Close…"]);
+  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "Close…"]);
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", project: { note: { file: "p" } } });
-  assert.deepEqual(project.map(item => item.label), ["Open note", "New workstream…"]);
+  assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…"]);
 });
 
 test("new projects keep their emoji and moves suggest that emoji in the prefix", () => {
@@ -551,7 +551,7 @@ test("closing a parent is refused while it has children", () => {
 
 test("inherited notes can be opened but not unlinked as the child's own note", () => {
   const menu = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: { inheritedNote: { path: '/vault/parent.md' } } });
-  assert.equal(menu[0].action, 'open-space');
+  assert.equal(menu[1].action, 'open-space');
   assert.ok(menu.some(item => item.action === 'link'));
   assert.ok(!menu.some(item => item.action === 'unlink'));
 });

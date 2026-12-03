@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pullIcon, pullLabel, pullStage, pullSummary, unfiledStale, workingHours } from "../mods/workstreams/pulls.js";
+import { pullIcon, pullLabel, pullStage, unfiledStale, workingHours } from "../mods/workstreams/pulls.js";
 
 const local = (day, hour = 0) => new Date(2026, 10, day, hour);
 
@@ -46,20 +46,4 @@ test("stacked is the fallback after all actionable statuses", () => {
   assert.equal(pullIcon({ ...pr, reviewDecision: "REVIEW_REQUIRED" }, 0, true), "👀");
   assert.equal(pullIcon({ ...pr, reviewDecision: "APPROVED" }, 0, true), "✓");
   assert.equal(pullIcon({ state: "CLOSED" }, 0, true), "×");
-});
-
-test("summary counts only nonzero statuses in the specified order", () => {
-  const prs = [
-    { number: 1, state: "OPEN" },
-    { number: 2, state: "OPEN", statusCheckRollup: [{ conclusion: "FAILURE" }] },
-    { number: 3, state: "OPEN", reviewDecision: "REVIEW_REQUIRED" },
-    { number: 4, state: "OPEN", reviewDecision: "APPROVED" },
-    { number: 5, state: "OPEN" },
-    { number: 6, state: "OPEN", isDraft: true },
-    { number: 7, state: "OPEN" },
-    { number: 8, state: "MERGED" },
-  ];
-  assert.equal(pullSummary(prs, { 1: 2 }, new Set([1, 5])),
-    "7 open · 1 waiting on you · 1 CI failing · 1 waiting for review · 1 approved · 1 waiting on the PR below · 1 draft · 1 no status");
-  assert.equal(pullSummary([prs[3]], {}, new Set()), "1 open · 1 approved");
 });

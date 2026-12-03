@@ -140,15 +140,3 @@ export function unfiledStale(pr, now = Date.now()) {
   const updated = Date.parse(pr.updatedAt);
   return Number.isFinite(updated) && updated < cutoff.getTime();
 }
-
-export function pullSummary(pulls, threads, stacked) {
-  const counts = { open: 0, "✍️": 0, "🔴": 0, "👀": 0, "✓": 0, "⛓": 0, "✏️": 0, "·": 0 };
-  for (const pr of pulls) {
-    if (pr.state !== "OPEN" && pr.state !== "UNKNOWN") continue;
-    if (pr.state === "OPEN") counts.open++;
-    counts[pullIcon(pr, threads[pr.number] ?? 0, stacked.has(pr.number))]++;
-  }
-  return [["open", "open"], ["✍️", "waiting on you"], ["🔴", "CI failing"], ["👀", "waiting for review"],
-    ["✓", "approved"], ["⛓", "waiting on the PR below"], ["✏️", "draft"], ["·", "no status"]]
-    .filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`).join(" · ");
-}
