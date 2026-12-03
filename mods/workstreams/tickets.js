@@ -12,10 +12,13 @@ export function ticketsFor(note) {
   return [...tickets.values()];
 }
 
+// The change folder a `herdr_openspec` value names, without a trailing slash or `/tasks.md`.
+export const openspecPath = value => String(value ?? "").trim().replace(/\/tasks\.md$/i, "").replace(/\/+$/, "");
+
 // `herdr_openspec` names a change folder: absolute, under ~, or relative to one of the repo roots
 // (`dd-source/openspec/changes/x` → `~/dd/dd-source/openspec/changes/x`). Candidates in root order.
 export function openspecCandidates(value, roots, home) {
-  const path = String(value ?? "").trim().replace(/\/tasks\.md$/i, "").replace(/\/+$/, "");
+  const path = openspecPath(value);
   if (!path) return [];
   if (path === "~" || path.startsWith("~/")) return [home + path.slice(1)];
   if (path.startsWith("/")) return [path];

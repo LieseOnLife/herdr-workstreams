@@ -7,7 +7,7 @@ import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullProble
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
-import { jiraStatus, openspecCandidates, specProgress, ticketsFor } from "./tickets.js";
+import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -393,7 +393,7 @@ export default class Workstreams extends View {
         if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
         if (result.stdout.trim()) {
           const [open, merged, response] = JSON.parse(result.stdout);
-          if (Array.isArray(open) && Array.isArray(merged)) record.pulls = [...open, ...merged];
+          if (Array.isArray(open) && Array.isArray(merged)) { record.pulls = [...open, ...merged]; record.listed = true; }
           const nodes = response?.data?.search?.nodes;
           if (login && !response?.errors?.length && Array.isArray(nodes)) {
             const threads = { ...record.threads };
@@ -505,12 +505,21 @@ export default class Workstreams extends View {
     const loaded = new Map();
     for (const record of Object.values(this.repos ?? {})) {
       if (!record?.repo) continue;
-      loaded.set(record.repo.toLowerCase(), new Set((record.pulls ?? []).map(pr => pr.number)));
-      for (const pr of record.pulls ?? []) {
+      // Only a fetch that listed PRs can say one is gone; a failed one keeps the last pulls.
+      if (record.listed) loaded.set(record.repo.toLowerCase(), new Set((record.pulls ?? []).map(pr => pr.number)));
+      // A PR that merged between the open and merged queries is in both lists; the merged one wins.
+      for (const pr of new Map((record.pulls ?? []).map(pr => [pr.number, pr])).values()) {
         const key = pullKey(record.repo, pr.number), raw = stored[key];
         const previous = raw && Array.isArray(raw.failing) ? raw : null;
         const current = pullProblems(pr, record.threads?.[pr.number] ?? 0);
-        if (!current) { if (raw) forget(key); continue; }
+        if (!current) {
+          // Keep this hour's sends, so a fix, push, fail loop stays under the cap.
+          const recent = (Array.isArray(previous?.sent) ? previous.sent : []).filter(at => now - at < 3600000);
+          if (!recent.length) { if (raw) forget(key); }
+          else if (previous.failing.length || previous.threads || previous.changes || previous.sent.length !== recent.length)
+            next = { ...next, [key]: { failing: [], threads: 0, changes: false, sent: recent } };
+          continue;
+        }
         const fresh = freshProblems(previous, current);
         if (!fresh.length) {
           // Fewer problems than last time: remember that, so one coming back is news again.
@@ -535,7 +544,12 @@ export default class Workstreams extends View {
             setShared("workstreams.nudges", { ...(latest && typeof latest === "object" && !Array.isArray(latest) ? latest : {}), [key]: { ...current, sent: [...sent, Date.now()] } });
             notify({ title: `Told ${stripTitleTag(agent.label)} about #${pr.number}`, body: fresh.join("; "), level: "info", action: { name: "agent.focus", args: { terminal: agent.address } } });
           } catch { /* The core is unreachable: try again after NUDGE_RETRY. */ }
-          finally { this.nudging.delete(key); cx.notify(); }
+          finally {
+            // A send can wait on a person's draft for a minute; back off from when it ended.
+            this.nudgeTried.set(key, Date.now());
+            this.nudging.delete(key);
+            cx.notify();
+          }
         });
       }
     }
@@ -593,7 +607,7 @@ export default class Workstreams extends View {
     for (const note of notes) {
       if (!note) continue;
       for (const ticket of ticketsFor(note)) if (!tickets.has(ticket.key)) tickets.set(ticket.key, ticket);
-      if (note.openspec) specs.add(note.openspec);
+      if (note.openspec && openspecPath(note.openspec)) specs.add(openspecPath(note.openspec));
     }
     if (!tickets.size && !specs.size) return [];
     const chips = [];
@@ -606,10 +620,10 @@ export default class Workstreams extends View {
     }
     for (const spec of specs) {
       if (!checking() && (visible || !this.specs?.[spec])) this.requestSpec(spec);
-      const record = this.specs?.[spec], name = spec.replace(/\/+$/, "").split("/").pop();
+      const record = this.specs?.[spec], name = spec.split("/").pop();
       const path = record?.path ?? null;
       sink.push({ kind: "openspec", name, path, done: path ? record.done : null, total: path ? record.total : null });
-      chips.push(this.chip(`spec-${id}-${name}`, path ? `📋 ${record.done}/${record.total}` : "📋 spec",
+      chips.push(this.chip(`spec-${id}-${spec}`, path ? `📋 ${record.done}/${record.total}` : "📋 spec",
         path ? `OpenSpec ${name}: ${record.done} of ${record.total} tasks done` : `OpenSpec ${name}: no tasks.md found from ${spec}`, path, t));
     }
     return draw ? [h_flex().id(`tickets-${id}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none().children(chips)] : [];

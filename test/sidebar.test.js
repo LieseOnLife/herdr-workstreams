@@ -541,7 +541,7 @@ test("an idle agent on a PR's branch hears about each new problem once", async (
   const sent = [];
   state.hc = async args => { sent.push(args); return { code: 0, stdout: '', stderr: '' }; };
   const pr = { number: 7, title: 'PR', state: 'OPEN', headRefName: 'topic', url: 'https://github.com/a/b/pull/7', statusCheckRollup: [{ name: 'lint', conclusion: 'FAILURE' }] };
-  view.repos = { 'a/b': { repo: 'a/b', pulls: [pr], threads: {} } };
+  view.repos = { 'a/b': { repo: 'a/b', listed: true, pulls: [pr], threads: {} } };
   const locations = [{ repo: 'a/b', branch: 'topic', terminal: 't1', space: 's', spaceName: 'S' }];
   const terminals = [{ address: 't1', name: 'OMP' }];
   const jobs = [];
@@ -558,7 +558,8 @@ test("an idle agent on a PR's branch hears about each new problem once", async (
   assert.equal(sent.length, 1, 'the same failure is not repeated');
   pr.statusCheckRollup = [{ name: 'lint', conclusion: 'SUCCESS' }];
   await pass();
-  assert.equal(state.shared['workstreams.nudges']['a/b#7'], undefined, 'a green PR is forgotten');
+  const kept = state.shared['workstreams.nudges']['a/b#7'];
+  assert.deepEqual({ ...kept, sent: kept.sent.length }, { failing: [], threads: 0, changes: false, sent: 1 }, "a green PR keeps only this hour's sends");
   pr.statusCheckRollup = [{ name: 'lint', conclusion: 'FAILURE' }];
   await pass('working');
   await pass('blocked');
@@ -569,6 +570,13 @@ test("an idle agent on a PR's branch hears about each new problem once", async (
   state.shared['workstreams.nudges']['a/b#7'].sent = [Date.now(), Date.now(), Date.now()];
   await pass();
   assert.equal(sent.length, 2, 'at most three nudges an hour per PR');
+  view.repos['a/b'] = { repo: 'a/b', pulls: [], threads: {}, error: 'gh is down' };
+  await pass();
+  assert.ok(state.shared['workstreams.nudges']['a/b#7'], 'a failed fetch forgets nothing');
+  state.shared['workstreams.nudges']['a/b#7'].sent = [];
+  view.repos['a/b'] = { repo: 'a/b', listed: true, threads: {}, pulls: [{ ...pr, statusCheckRollup: [{ name: 'build', conclusion: 'FAILURE' }] }, { ...pr, state: 'MERGED' }] };
+  await pass();
+  assert.equal(sent.length, 2, 'a PR in both lists counts as merged');
   view.repos['a/b'].pulls = [];
   await pass();
   assert.deepEqual(state.shared['workstreams.nudges'], {}, 'a PR that left the fetched list is forgotten');
@@ -577,13 +585,13 @@ test("an idle agent on a PR's branch hears about each new problem once", async (
 test("ticket and OpenSpec chips show on the workstream and in the agents' snapshot", () => {
   const spaces = [{ id: 'a', name: 'P: alpha', machine: null, tabs: [] }];
   const { state, view } = fixture(spaces);
-  view.notes = [{ path: '/vault/alpha.md', file: 'alpha', spaces: ['P: alpha'], links: [], link: 'https://datadoghq.atlassian.net/browse/CLOUDA-1', openspec: 'dd/x/changes/y' }];
+  view.notes = [{ path: '/vault/alpha.md', file: 'alpha', spaces: ['P: alpha'], links: [], link: 'https://datadoghq.atlassian.net/browse/CLOUDA-1', openspec: 'dd/x/changes/y/tasks.md' }];
   view.tickets = { 'CLOUDA-1': { at: Date.now(), status: 'In Progress', error: null } };
   state.shared['workstreams.expanded'] = ['space:a'];
   view.specs = { 'dd/x/changes/y': { at: Date.now(), path: '/home/dd/dd/x/changes/y/tasks.md', done: 2, total: 5 } };
   const root = renderFixture(view, state);
   assert.equal(findElement(root, 'ticket-space-a-CLOUDA-1').children[0], 'CLOUDA-1 · In Progress');
-  assert.equal(findElement(root, 'spec-space-a-y').children[0], '📋 2/5');
+  assert.equal(findElement(root, 'spec-space-a-dd/x/changes/y').children[0], '📋 2/5');
   const alpha = JSON.parse(view.snapshot).workstreams.find(item => item.space === 'a');
   assert.deepEqual(alpha.tickets, [
     { kind: 'jira', key: 'CLOUDA-1', url: 'https://datadoghq.atlassian.net/browse/CLOUDA-1', status: 'In Progress' },
