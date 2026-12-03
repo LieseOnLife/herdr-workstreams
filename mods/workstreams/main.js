@@ -7,6 +7,7 @@ import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
+import { toggleSidebar } from "./sidebar.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
@@ -16,6 +17,10 @@ const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDe
 const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
 // Herdr's strong space colors in mods/sheet-side/spaces.js.
 const STRONG = { ansi6: "#1b8a7e", ansi3: "#c8653a", ansi4: "#3f74d9", ansi5: "#7461e0", ansi2: "#2f8f55", ansi1: "#c24f84" };
+// Herdr's spaces list gives each new space a color; this sidebar replaces it, so a space with
+// no stored color gets one picked from its id, the same one every time.
+const spaceColor = id => shared("space.colors")?.[id]
+  ?? Object.keys(STRONG)[[...id].reduce((sum, char) => (sum * 31 + char.codePointAt(0)) % 997, 0) % 6];
 // Herdr's "blocked" means the agent is waiting on the person; say so.
 const statusWord = state => state === "blocked" ? "needs you" : state;
 // Tokens stay in the subprocess environment, not in arguments or files.
@@ -697,7 +702,7 @@ export default class Workstreams extends View {
       .child(this.chevron(key, closed, foldable, entry.children.length === 0))
       .when(Boolean(emoji), el => el.child(h_flex().w(15).flex_none().items_center().justify_center().child(div().text_size(13).child(emoji))))
       .when(letter, el => {
-        const color = shared("space.colors")?.[space.id] ?? "ansi6";
+        const color = spaceColor(space.id);
         const fill = STRONG[color] ?? (/^#[0-9a-f]{6}$/i.test(color) ? color : t[color] ?? t.ansi6);
         return el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
           .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?"));
@@ -1007,6 +1012,10 @@ export default class Workstreams extends View {
         .child(button("github", rail ? "P" : "PRs", "Open GitHub pull requests", () => run("mod.open", { name: "github" })))
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))
+      // Herdr puts the rail's expand button in its agents list, which this sidebar replaces.
+      .when(rail, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
+        .child(div().id("rail-expand").cursor_pointer().text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
+          .on_click(() => toggleSidebar()).child("»"))))
       .when(this.drag?.moving && this.drag.position, el => el.child(
         h_flex().id("drag-preview").absolute()
           .left((this.drag.position.x - this.drag.offset.x) / zoom).top((this.drag.position.y - this.drag.offset.y) / zoom)

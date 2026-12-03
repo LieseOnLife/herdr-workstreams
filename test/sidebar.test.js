@@ -27,7 +27,7 @@ const modules = {
   herdr: `
     const state = () => globalThis.__sidebarTest;
     export const layoutOptions = () => state().layoutOptions ?? {};
-    export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => null;
+    export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => state().layout ?? null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => [];
     export const settings = () => state().settings ?? { zoom: 1 };
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => ({ active: true });
@@ -120,7 +120,7 @@ test('letter mode uses Herdr strong colors and the displayed name for the letter
   state.layoutOptions = { space_marks: 'letter' };
   state.shared['space.colors'] = { main: 'ansi3', child: 'ansi4' };
   const root = renderFixture(view, state);
-  for (const [id, letter, fill, text] of [['main', 'A', '#c8653a', 'Account Pooling'], ['child', 'Z', '#3f74d9', 'zebra'], ['task', 'T', '#1b8a7e', 'task']]) {
+  for (const [id, letter, fill, text] of [['main', 'A', '#c8653a', 'Account Pooling'], ['child', 'Z', '#3f74d9', 'zebra'], ['task', 'T', '#2f8f55', 'task']]) {
     const row = findElement(root, `space-${id}`), mark = row.children[1];
     assert.deepEqual(mark.styles.size, [18]);
     assert.deepEqual(mark.styles.rounded, [5]);
@@ -131,6 +131,16 @@ test('letter mode uses Herdr strong colors and the displayed name for the letter
     assert.equal(mark.children[0], letter);
     assert.equal(row.children[2].children[0], text);
   }
+});
+
+test('letter mode gives spaces with no stored color different colors, the same one each render', () => {
+  const spaces = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'].map((id, index) => ({ id, name: id, index, machine: null, tabs: [] }));
+  const { state, view } = fixture(spaces);
+  state.layoutOptions = { space_marks: 'letter' };
+  const fills = () => spaces.map(({ id }) => findElement(renderFixture(view, state), `space-${id}`).children[1].styles.bg[0]);
+  const first = fills();
+  assert.ok(new Set(first).size > 1, first.join(' '));
+  assert.deepEqual(fills(), first);
 });
 
 test('color mode and a missing layout option leave non-emoji rows unmarked', () => {
@@ -157,6 +167,14 @@ test('rail replaces space numbers only with emoji from the displayed segment', (
     assert.equal(row.children[1].children[0], mark);
     assert.deepEqual(row.styles.tooltip, [name]);
   }
+});
+
+test('the rail has an expand button that widens the sidebar back out', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'Plain', index: 1, machine: null, tabs: [] }]);
+  state.layout = { id: 'root', children: [{ id: 'sidebar', size: { px: 76 } }] };
+  findElement(renderFixture(view, state, 100), 'rail-expand').handlers.on_click();
+  assert.deepEqual(state.commands, [{ name: 'layout.resize', args: { id: 'sidebar', px: 268 } }]);
+  assert.equal(findElement(renderFixture(view, state, 300), 'rail-expand') ?? undefined, undefined);
 });
 
 const cx = { notify() {} };
