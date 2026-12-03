@@ -11,7 +11,7 @@ const modules = {
     export const terminals = () => state().terminals;
     export const hc = async (...args) => { state().reads.push(args); return state().result; };
     export const exec = async (...args) => { state().execs.push(args); return state().result; };
-    export const agents = () => {}, checking = () => {}, focused = () => {}, home = () => {}, layout = () => {}, machines = () => {}, nextCommand = () => {}, panes = () => {}, props = () => {}, readTextFile = () => {}, run = () => {}, setAgentOrder = () => {}, setBadge = () => {}, setShared = () => {}, settings = () => {}, shared = () => {}, spaces = () => {}, theme = () => {}, watchFolder = () => {}, window = () => {}, closeOverlay = () => {}, notify = () => {}, openOverlay = () => {}, writeTextFile = () => {};
+    export const agents = () => {}, appHome = () => {}, checking = () => {}, focused = () => {}, home = () => {}, layout = () => {}, machines = () => {}, nextCommand = () => {}, panes = () => {}, props = () => {}, readTextFile = () => {}, run = () => {}, setAgentOrder = () => {}, setBadge = () => {}, setShared = () => {}, settings = () => {}, shared = () => {}, spaces = () => {}, theme = () => {}, watchFolder = () => {}, window = () => {}, closeOverlay = () => {}, notify = () => {}, openOverlay = () => {}, writeTextFile = () => {};
   `,
 };
 registerHooks({ resolve(specifier, context, next) {
@@ -42,6 +42,15 @@ test("an agent that finished on a question or parked needs you, whatever Herdr c
     ["done", glance("✅ done: pr8a opened · Needs you: 1"), "blocked"],
     ["done", glance(`🔁 working: ${"x".repeat(150)} · needs you: 3`), "blocked"],
     ["done", glance("✅ done: the sidebar now says needs you when an agent asks"), "done"]])
+    assert.equal(agentStatus({ status }, terminal), expected, `${status} ${JSON.stringify(terminal)}`);
+});
+
+test("an urgent glance outranks needs you while the agent isn't working", () => {
+  const glance = line => ({ labels: { "workstreams.glance": line } });
+  for (const [status, terminal, expected] of [["done", glance("🚨 urgent: prod creds expire in 10 min"), "urgent"],
+    ["idle", glance("❗ The deploy is half rolled out"), "urgent"], ["blocked", glance("🚨 Approve the rollback?"), "urgent"],
+    ["done", glance("✅ done: rollback ready · needs you now"), "urgent"], ["working", glance("🚨 still going"), "working"],
+    ["done", glance("✅ done: noted the 🚨 from yesterday"), "done"], ["done", glance("❓ Merge? · needs you: 1"), "blocked"]])
     assert.equal(agentStatus({ status }, terminal), expected, `${status} ${JSON.stringify(terminal)}`);
 });
 

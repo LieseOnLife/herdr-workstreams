@@ -372,7 +372,7 @@ export function treeOrder(group, folded, expanded = new Set()) {
   return order;
 }
 
-const STATUS_RANK = { idle: 1, working: 2, done: 3, blocked: 4 };
+const STATUS_RANK = { idle: 1, working: 2, done: 3, blocked: 4, urgent: 5 };
 export function treeStatus(node, bySpace, descendants = false) {
   let best = null;
   const visit = current => {

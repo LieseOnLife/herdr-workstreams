@@ -13,11 +13,13 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
 - **PR chips** show a workstream's stack, found from its branches and its linked note. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
+- **Ticket chips** sit above the PR chips: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
 Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
 
 | Status | Means |
 |---|---|
+| ● needs you now | urgent: its glance starts with `🚨` or `❗`, or says `needs you now` |
 | ● needs you | waiting on you: an open question, or asks in its last reply |
 | ● done | finished while you weren't looking |
 | ● working | busy |
@@ -35,7 +37,7 @@ Each agent shows one status. A space row shows the most urgent status of its own
 | · | open, with no review decision or no details fetched |
 | × | closed |
 
-The Dock badge counts the agents that need you plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
+The Dock badge counts the agents that need you (now or otherwise) plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
 
 ## Knowing when an agent needs you
 
@@ -45,6 +47,30 @@ Herdr only marks an agent as waiting while a question form is open. Agents that 
 - starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
 It stays pink after you look, until you answer. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
+
+A glance that starts with `🚨` or `❗`, or says `needs you now` (e.g. `🚨 urgent: prod creds expire in 10 min`), is **needs you now**: red, above needs you in every rollup, and it posts its own toast once per line, which opens the agent when clicked.
+
+## Telling an agent its PR needs it
+
+When one of your open PRs gets a newly failed check, more unanswered review threads, or a changes-requested review, the sidebar types a note into the agent working on that PR's branch (the same repository-and-branch match as **Jump to agent**):
+
+```text
+Workstreams: org/repo#42 (https://github.com/org/repo/pull/42) needs attention: check "lint" failed. Please take a look.
+```
+
+It only types into an agent that's done or idle: never into a running turn, and never over a question it asked you (needs you). Each problem is sent once, remembered across restarts; a check that passes and fails again is news again. At most three notes an hour per PR. A toast says who heard. Set `"nudgeAgents": false` to turn it off.
+
+## Asking the sidebar from an agent
+
+The sidebar writes what it shows to `${HERDR_APP_HOME:-~/.config/herdr-app}/workstreams-state.json`, and `herdr-workstreams` reads it, so an agent can see where it sits without being told:
+
+```sh
+herdr-workstreams          # this terminal's workstream, project, PRs, tickets, and its sibling workstreams' agents
+herdr-workstreams ls       # every workstream by project
+herdr-workstreams --json   # either one as JSON; --terminal t7 looks up another terminal
+```
+
+It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
 
 ## Reorder and nest
 
@@ -67,9 +93,9 @@ herdr-app check ~/.config/herdr-app/mods/workstreams-menu
 herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
 ```
 
-The installer copies the three mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout, set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action, and use `{ "mod": "workstreams-tabs" }` in place of `tabs` for the tab bar. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
+The installer copies the three mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. Add `{ "mod": "workstreams" }` as the content of a block in a personal layout, set the layout root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action, and use `{ "mod": "workstreams-tabs" }` in place of `tabs` for the tab bar. A sidebar around 268–300 px wide works well; the installer does not modify layouts or key bindings.
 
-`workstreams-tabs` is a clone of Herdr's `tabs` mod (0.1.18) with two changes: it drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it; and it gives a tab the pink dot when an agent in it needs you, by the sidebar's rule. Clones don't get Herdr's updates, so re-clone it when `tabs` changes.
+`workstreams-tabs` is a clone of Herdr's `tabs` mod (0.1.18) with two changes: it drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it; and it gives a tab the pink dot when an agent in it needs you (now or otherwise), by the sidebar's rule. Clones don't get Herdr's updates, so re-clone it when `tabs` changes.
 
 ## Move windows
 
@@ -132,8 +158,10 @@ The `herdr-glance` publishers for OMP, pi, Claude Code and Codex publish each or
 
 `gh_accounts` maps repository owners to `gh` usernames, case-insensitively. Defaults: `ddoghq` and `DataDog` use `saje-liese_ddog`; `LieseOnLife` uses `LieseOnLife`. Supply entries to override or extend these defaults; an empty value uses the active `gh` account. Unmapped owners also use the active account. The authenticated login is cached per account; tokens stay in subprocess environments, not files or command-line arguments.
 
+`repoRoots` lists where a relative `herdr_openspec` path is looked up, in order (default `["~/dd", "~/repos", "~/go/src/github.com/DataDog", "~"]`). `nudgeAgents: false` stops PR notes to agents. `stateFile` moves the snapshot `herdr-workstreams` reads (pass the same path with its `--file`).
+
 ```json
 { "mod": "workstreams", "props": { "registryDirs": ["~/Obsidian/Projects", "~/Obsidian/Tasks"], "gh_accounts": { "my-org": "my-gh-user" } } }
 ```
 
-`rg` is used to discover opted-in notes, with `grep` as a fallback. Git, `gh`, and the upstream `github` mod are needed for the corresponding PR features.
+`rg` is used to discover opted-in notes, with `grep` as a fallback. Git, `gh`, and the upstream `github` mod are needed for the corresponding PR features. Jira statuses come from `acli jira workitem view` (log in with `acli jira auth login`); without it the chip shows the key and the tooltip says why. `herdr-workstreams` needs Node.

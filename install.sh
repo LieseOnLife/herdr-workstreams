@@ -37,3 +37,17 @@ for mod in workstreams workstreams-menu workstreams-tabs; do
   printf '%s\n' "$source_dir" > "$dest/.$mod-source"
   printf 'Installed copy: %s (from %s)\n' "$dest" "$source_dir"
 done
+
+# The agent-facing CLI, linked so it follows this checkout. Never replaces another file.
+bin_dir=${HERDR_WORKSTREAMS_BIN:-"$HOME/.local/bin"}
+cli=$bin_dir/herdr-workstreams
+mkdir -p -- "$bin_dir"
+if [ -L "$cli" ] && [ "$(readlink -- "$cli")" = "$repo/bin/herdr-workstreams.mjs" ]; then
+  printf 'Already linked: %s\n' "$cli"
+elif [ -e "$cli" ] || [ -L "$cli" ]; then
+  printf 'Skipped the CLI, something else is at %s\n' "$cli" >&2
+else
+  ln -s -- "$repo/bin/herdr-workstreams.mjs" "$cli"
+  printf 'Linked CLI: %s\n' "$cli"
+fi
+case ":$PATH:" in *":$bin_dir:"*) ;; *) printf 'Note: %s is not on PATH; agents can run %s directly.\n' "$bin_dir" "$cli" ;; esac

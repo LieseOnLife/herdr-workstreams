@@ -1,21 +1,30 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
+import { agents, appHome, checking, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
 import { adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
-import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
+import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullProblems, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
+import { jiraStatus, openspecCandidates, specProgress, ticketsFor } from "./tickets.js";
 
 const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
 const PR_INTERVAL = 90000;
 const GLANCE_INTERVAL = 30000;
+const TICKET_INTERVAL = 300000;
+const SPEC_INTERVAL = 60000;
+const NUDGE_RETRY = 60000;
+const NUDGES_PER_HOUR = 3;
+const SNAPSHOT_INTERVAL = 2000;
 const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
 const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
 // Herdr's "blocked" means the agent is waiting on the person; say so.
-const statusWord = state => state === "blocked" ? "needs you" : state;
+const statusWord = state => state === "urgent" ? "needs you now" : state === "blocked" ? "needs you" : state;
+// Urgent has no theme color of its own: it borrows the theme's red.
+const stateColor = (t, state) => state === "urgent" ? t.ansi1 ?? t.blocked ?? t.dim : t[state] ?? t.dim;
+const expandHome = path => path === "~" ? home() : path.startsWith("~/") ? home() + path.slice(1) : path;
 // Tokens stay in the subprocess environment, not in arguments or files.
 const FETCH_LOGIN = String.raw`
 set +x
@@ -100,6 +109,15 @@ export default class Workstreams extends View {
     this.ghLogins = new Map();
     this.sshHosts = new Map();
     this.glances = {};
+    this.tickets = {};
+    this.specs = {};
+    this.nudging = new Set();
+    this.nudgeTried = new Map();
+    this.urgentSeen = new Map();
+    this.snapshot = null;
+    this.snapshotText = undefined;
+    this.snapshotBusy = false;
+    this.snapshotAt = 0;
     this.jobs = [];
     this.pending = new Set();
     this.workers = 0;
@@ -119,11 +137,14 @@ export default class Workstreams extends View {
     }
     const configured = props()?.registryDirs;
     this.dirs = (Array.isArray(configured) ? configured : [`${home()}/Obsidian/Tech-2`])
-      .filter(path => typeof path === "string" && path.length)
-      .map(path => path === "~" ? home() : path.startsWith("~/") ? home() + path.slice(1) : path);
-    const root = typeof props()?.vaultRoot === "string" ? props().vaultRoot : `${home()}/Obsidian/Tech-2`;
-    this.vaultRoot = root === "~" ? home() : root.startsWith("~/") ? home() + root.slice(1) : root;
+      .filter(path => typeof path === "string" && path.length).map(expandHome);
+    this.vaultRoot = expandHome(typeof props()?.vaultRoot === "string" ? props().vaultRoot : `${home()}/Obsidian/Tech-2`);
     this.vaultName = typeof props()?.vaultName === "string" ? props().vaultName : "Tech-2";
+    const roots = props()?.repoRoots;
+    this.repoRoots = (Array.isArray(roots) ? roots : ["~/dd", "~/repos", "~/go/src/github.com/DataDog", "~"])
+      .filter(path => typeof path === "string" && path.length).map(expandHome);
+    this.nudgeAgents = props()?.nudgeAgents !== false;
+    this.stateFile = expandHome(typeof props()?.stateFile === "string" ? props().stateFile : `${appHome()}/workstreams-state.json`);
     if (checking()) return;
     this.scanRegistry(cx);
     for (const dir of this.dirs) this.watch(dir, cx);
@@ -142,6 +163,7 @@ export default class Workstreams extends View {
       if (visible && !this.wasVisible) cx.notify();
       this.wasVisible = visible;
       this.pump(cx);
+      this.flushSnapshot(cx);
       for (const request of this.promoting.values()) if (request.expires <= Date.now()) { cx.notify(); break; }
       if (visible && this.registryDue && Date.now() >= this.registryDue) this.scanRegistry(cx);
     });
@@ -361,7 +383,7 @@ export default class Workstreams extends View {
     if (now - (this.repos[key]?.at ?? 0) < PR_INTERVAL) return;
     this.enqueue(`gh:${key}`, async () => {
       const previous = this.repos[key];
-      const record = { at: Date.now(), pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null };
+      const record = { at: Date.now(), repo, pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null };
       try {
         const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
         let login = null;
@@ -436,8 +458,165 @@ export default class Workstreams extends View {
     });
   }
 
+  requestTicket(key) {
+    this.tickets ??= {};
+    if (Date.now() - (this.tickets[key]?.at ?? 0) < TICKET_INTERVAL) return;
+    this.enqueue(`jira:${key}`, async () => {
+      const previous = this.tickets[key];
+      const record = { at: Date.now(), status: previous?.status ?? null, error: null };
+      try {
+        const result = await exec("acli", ["jira", "workitem", "view", key, "--fields", "status", "--json"], { timeout: 30000 });
+        if (result.code === 0) record.status = jiraStatus(result.stdout);
+        else record.error = (result.stderr || result.stdout || `acli exited ${result.code}`).trim().slice(0, 300);
+      } catch (error) { record.error = String(error?.message ?? error).slice(0, 300); }
+      this.tickets[key] = record;
+      return previous?.status !== record.status || previous?.error !== record.error;
+    });
+  }
+
+  requestSpec(value) {
+    this.specs ??= {};
+    if (Date.now() - (this.specs[value]?.at ?? 0) < SPEC_INTERVAL) return;
+    this.enqueue(`spec:${value}`, async () => {
+      const previous = this.specs[value];
+      const record = { at: Date.now(), path: null, done: 0, total: 0 };
+      for (const folder of openspecCandidates(value, this.repoRoots ?? [], home())) {
+        const text = await readTextFile(`${folder}/tasks.md`).catch(() => null);
+        if (text === null) continue;
+        Object.assign(record, { path: `${folder}/tasks.md` }, specProgress(text));
+        break;
+      }
+      this.specs[value] = record;
+      return previous?.path !== record.path || previous?.done !== record.done || previous?.total !== record.total;
+    });
+  }
+
+  // Studio's owner wake: when an open PR of mine gets a newly failed check, more review threads to
+  // answer, or a changes-requested review, tell the idle agent on its branch. Each problem once
+  // (remembered in shared state, so restarts don't repeat it), at most NUDGES_PER_HOUR per PR.
+  nudgeOwners(locations, orchestrators, all, cx) {
+    const saved = shared("workstreams.nudges");
+    const stored = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    const now = Date.now();
+    this.nudging ??= new Set();
+    this.nudgeTried ??= new Map();
+    let next = stored;
+    const forget = key => { const { [key]: _, ...rest } = next; next = rest; };
+    const loaded = new Map();
+    for (const record of Object.values(this.repos ?? {})) {
+      if (!record?.repo) continue;
+      loaded.set(record.repo.toLowerCase(), new Set((record.pulls ?? []).map(pr => pr.number)));
+      for (const pr of record.pulls ?? []) {
+        const key = pullKey(record.repo, pr.number), raw = stored[key];
+        const previous = raw && Array.isArray(raw.failing) ? raw : null;
+        const current = pullProblems(pr, record.threads?.[pr.number] ?? 0);
+        if (!current) { if (raw) forget(key); continue; }
+        const fresh = freshProblems(previous, current);
+        if (!fresh.length) {
+          // Fewer problems than last time: remember that, so one coming back is news again.
+          if (previous && (previous.failing.join("\n") !== current.failing.join("\n") || previous.threads !== current.threads || previous.changes !== current.changes))
+            next = { ...next, [key]: { ...current, sent: Array.isArray(previous.sent) ? previous.sent : [] } };
+          continue;
+        }
+        const sent = (Array.isArray(previous?.sent) ? previous.sent : []).filter(at => now - at < 3600000);
+        if (this.nudging.has(key) || sent.length >= NUDGES_PER_HOUR || now - (this.nudgeTried.get(key) ?? 0) < NUDGE_RETRY) continue;
+        const agent = matchingAgents(pr, record.repo, locations, orchestrators, all, null, null)[0];
+        // Never talk over a question to the person, or into a running turn.
+        const status = agent && orchestrators.find(item => item.address === agent.address)?.status;
+        if (status !== "done" && status !== "idle") continue;
+        this.nudging.add(key);
+        this.nudgeTried.set(key, now);
+        const text = nudgeText(record.repo, pr, fresh);
+        cx.spawn(async cx => {
+          try {
+            const result = await hc(["send", "--if", "idle", agent.address, text]);
+            if (result.code !== 0) return;
+            const latest = shared("workstreams.nudges");
+            setShared("workstreams.nudges", { ...(latest && typeof latest === "object" && !Array.isArray(latest) ? latest : {}), [key]: { ...current, sent: [...sent, Date.now()] } });
+            notify({ title: `Told ${stripTitleTag(agent.label)} about #${pr.number}`, body: fresh.join("; "), level: "info", action: { name: "agent.focus", args: { terminal: agent.address } } });
+          } catch { /* The core is unreachable: try again after NUDGE_RETRY. */ }
+          finally { this.nudging.delete(key); cx.notify(); }
+        });
+      }
+    }
+    // PRs that fell out of the fetched lists won't change again.
+    for (const key of Object.keys(next)) {
+      const at = key.lastIndexOf("#");
+      if (loaded.get(key.slice(0, at))?.has(Number(key.slice(at + 1))) === false) forget(key);
+    }
+    if (next !== stored) setShared("workstreams.nudges", next);
+  }
+
+  // Herdr toasts when an agent needs you or finishes; an urgent glance gets its own, once per line.
+  announceUrgent(orchestrators, terminalByAddress) {
+    const seen = this.urgentSeen ?? new Map(), current = new Map();
+    for (const agent of orchestrators) {
+      if (agent.status !== "urgent") continue;
+      const terminal = terminalByAddress.get(agent.address);
+      const line = String(terminal?.labels?.["workstreams.glance"] ?? "").trim();
+      current.set(agent.address, line);
+      if (seen.get(agent.address) !== line)
+        notify({ title: `${this.agentLabel(agent, terminal)} needs you now`, body: line.slice(0, 300), level: "warning", action: { name: "agent.focus", args: { terminal: agent.address } } });
+    }
+    this.urgentSeen = current;
+  }
+
+  // What the sidebar shows, as JSON for agents (bin/workstreams.mjs). Written only when it changes,
+  // at most every SNAPSHOT_INTERVAL.
+  flushSnapshot(cx) {
+    const text = this.snapshot;
+    if (!text || this.snapshotBusy || text === this.snapshotText || Date.now() - this.snapshotAt < SNAPSHOT_INTERVAL) return;
+    this.snapshotBusy = true;
+    this.snapshotAt = Date.now();
+    cx.spawn(async () => {
+      try {
+        const expected = this.snapshotText === undefined ? await readTextFile(this.stateFile) : this.snapshotText;
+        if (expected !== text) await writeTextFile(this.stateFile, text, expected);
+        this.snapshotText = text;
+      } catch {
+        // Another sidebar wrote it first: read it again next time.
+        this.snapshotText = undefined;
+      } finally { this.snapshotBusy = false; }
+    });
+  }
+
+  chip(id, text, tooltip, target, t) {
+    return div().id(id).px(5).py(2).rounded(5).flex_none().text_size(10.5).text_color(t.muted).bg(t.raised).tooltip(tooltip)
+      .when(Boolean(target), el => el.cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+        .on_click(() => { exec("open", ["--", target]).catch(() => {}); }))
+      .child(text);
+  }
+
+  // Jira tickets and OpenSpec progress from the notes, as chips above the PR chips.
+  ticketRows(notes, id, t, visible, draw, depth, sink) {
+    const tickets = new Map(), specs = new Set();
+    for (const note of notes) {
+      if (!note) continue;
+      for (const ticket of ticketsFor(note)) if (!tickets.has(ticket.key)) tickets.set(ticket.key, ticket);
+      if (note.openspec) specs.add(note.openspec);
+    }
+    if (!tickets.size && !specs.size) return [];
+    const chips = [];
+    for (const ticket of tickets.values()) {
+      if (!checking() && (visible || !this.tickets?.[ticket.key])) this.requestTicket(ticket.key);
+      const record = this.tickets?.[ticket.key], status = record?.status ?? null;
+      sink.push({ kind: "jira", key: ticket.key, url: ticket.url, status });
+      chips.push(this.chip(`ticket-${id}-${ticket.key}`, status ? `${ticket.key} · ${status}` : ticket.key,
+        `${ticket.key}${status ? `: ${status}` : ""}${record?.error ? ` · Jira status unavailable: ${record.error}` : ""}`, ticket.url, t));
+    }
+    for (const spec of specs) {
+      if (!checking() && (visible || !this.specs?.[spec])) this.requestSpec(spec);
+      const record = this.specs?.[spec], name = spec.replace(/\/+$/, "").split("/").pop();
+      const path = record?.path ?? null;
+      sink.push({ kind: "openspec", name, path, done: path ? record.done : null, total: path ? record.total : null });
+      chips.push(this.chip(`spec-${id}-${name}`, path ? `📋 ${record.done}/${record.total}` : "📋 spec",
+        path ? `OpenSpec ${name}: ${record.done} of ${record.total} tasks done` : `OpenSpec ${name}: no tasks.md found from ${spec}`, path, t));
+    }
+    return draw ? [h_flex().id(`tickets-${id}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none().children(chips)] : [];
+  }
+
   status(t, state) {
-    return div().flex_none().text_size(11).text_color(t[state] ?? t.dim).child(state ? `● ${statusWord(state)}` : "");
+    return div().flex_none().text_size(11).text_color(stateColor(t, state)).child(state ? `● ${statusWord(state)}` : "");
   }
   openDialog(menu, details = {}) {
     this.cancelDrag();
@@ -738,7 +917,7 @@ export default class Workstreams extends View {
     return this.terminalControls(row, pane.terminal, label);
   }
 
-  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0) {
+  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0, sink = []) {
     const linked = linkedPulls(item?.note);
     const repos = new Map();
     for (const location of locations) {
@@ -774,9 +953,10 @@ export default class Workstreams extends View {
       }
       const pulls = placedPulls(item ? stackFor(data?.pulls ?? [], info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
       for (const pr of pulls) {
-        const count = data?.threads?.[pr.number] ?? 0;
-        if (pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
+        const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
+        if (count || (pr.state !== "MERGED" && pr.state !== "CLOSED" && pr.reviewDecision === "CHANGES_REQUESTED"))
           needsYou.add(`${key}#${pr.number}`);
+        sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count });
       }
       if (draw && pulls.length) rows.push(h_flex().id(`pulls-${targetSpace ?? `project-${project.name}`}-${key}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
         .children(pulls.map(pr => {
@@ -841,7 +1021,8 @@ export default class Workstreams extends View {
       if (!shellsBySpace.has(space.id)) shellsBySpace.set(space.id, []);
       shellsBySpace.get(space.id).push(pane);
     }
-    const blocked = orchestrators.filter(agent => agent.status === "blocked").length;
+    const blocked = orchestrators.filter(agent => agent.status === "blocked" || agent.status === "urgent").length;
+    if (!checking()) this.announceUrgent(orchestrators, terminalByAddress);
     const needsYou = new Set();
     const folded = foldKeys(shared("workstreams.collapsed")), expanded = foldKeys(shared("workstreams.expanded"));
     if (!checking()) reconcilePendingProjects(ss);
@@ -892,6 +1073,7 @@ export default class Workstreams extends View {
       if (!locationsBySpace.has(space.id)) locationsBySpace.set(space.id, []);
       locationsBySpace.get(space.id).push(location);
     }
+    if (!checking() && this.nudgeAgents !== false) this.nudgeOwners(allLocations, orchestrators, all, cx);
     // An "after" drop lands below the target's whole block: draw its line where that block ends.
     const after = this.drag?.moving && this.hoveredDrop?.place === "after" && this.validDrop(this.hoveredDrop) ? this.hoveredDrop.key : null;
     let pending = null;
@@ -900,6 +1082,7 @@ export default class Workstreams extends View {
       rows.push(div().id("drop-line").h(2).flex_none().rounded(1).bg(t.accent).when(rail, el => el.mx(8)));
       pending = null;
     };
+    const snapshot = { workstreams: [], projects: [] };
     for (const group of orderedGroups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const main = mainItem(group);
@@ -908,7 +1091,10 @@ export default class Workstreams extends View {
         const closed = folded.has(projectLabel(group.name));
         if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
         if (after === `group:${group.name}`) pending = 0;
-        rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides));
+        const pulls = [], tickets = [];
+        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible, !rail && !closed, 0, tickets));
+        rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides, 0, pulls));
+        snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls, tickets });
       }
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
@@ -918,12 +1104,26 @@ export default class Workstreams extends View {
         const projectNote = main === item && group.projectNote?.links?.length ? group.projectNote : null;
         const pullItem = !projectNote || item.note === projectNote ? item : { ...item, note: item.note
           ? { ...item.note, links: [...(item.note.links ?? []), ...(projectNote.links ?? [])] } : projectNote };
-        const pullRows = this.pullRows(pullItem, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth);
+        const pulls = [], tickets = [], projectPulls = [];
+        const pullRows = this.pullRows(pullItem, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, pulls);
         const projectPullRows = project && depth === 0
-          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
+          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls) : [];
+        if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
+        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${item.space.id}`, t, visible, !rail && !hidden, depth, tickets);
+        const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];
+        snapshot.workstreams.push({
+          space: item.space.id, name: item.space.name, label: depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label,
+          project: project?.name ?? null, parent: entry.parent?.item.space.name ?? null, machine: item.space.machine ?? null,
+          status: treeStatus(entry, bySpace), note: item.note?.path ?? null,
+          agents: members.map(agent => {
+            const terminal = terminalByAddress.get(agent.address);
+            return { address: agent.address, label: this.agentLabel(agent, terminal), status: agent.status, glance: publishedGlance(terminal) ?? this.glances?.[agent.address]?.line ?? "" };
+          }),
+          shells: shells.map(pane => ({ address: pane.terminal, label: pane.name || terminalByAddress.get(pane.terminal)?.name || pane.title || pane.terminal })),
+          pulls, tickets,
+        });
         order.push({ id: item.space.id, hidden });
         if (hidden) continue;
-        const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];
         const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
           const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
@@ -933,7 +1133,7 @@ export default class Workstreams extends View {
             .on_click(() => this.terminalClick(() => run("space.select", { id: item.space.id })))
             .child(this.chevron(key, closed, entry.children.length > 0))
             .child(div().text_color(t.muted).child(String(item.space.index)))
-            .when(Boolean(state), el => el.child(div().text_color(t[state] ?? t.dim).text_size(10).child("●")));
+            .when(Boolean(state), el => el.child(div().text_color(stateColor(t, state)).text_size(10).child("●")));
           const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
             { key: `space:${item.space.id}`, space: item.space, entry, group: group.tasks ? item.space.name : group.name, project, top: depth === 0 ? this.topBlock(group, item.space) : null })));
@@ -947,13 +1147,13 @@ export default class Workstreams extends View {
               .when(agent.focused, el => el.bg(t.selected)).when(!agent.focused, el => el.hover(s => s.bg(t.hover)))
               .tooltip(`${label} · ${statusWord(agent.status)}`).on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
               .child(div().max_w(18).truncate().text_size(10).text_color(t.muted).child(label))
-              .child(div().text_size(10).text_color(t[agent.status] ?? t.dim).child("●")), agent.address, label)));
+              .child(div().text_size(10).text_color(stateColor(t, agent.status)).child("●")), agent.address, label)));
           }
           for (const pane of shells) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
           continue;
         }
         const solo = members.length === 1 ? members[0] : null;
-        const foldable = entry.children.length > 0 || members.length > 1 || shells.length > 0 || pullRows.length > 0 || projectPullRows.length > 0;
+        const foldable = entry.children.length > 0 || members.length > 1 || shells.length > 0 || ticketRows.length > 0 || pullRows.length > 0 || projectPullRows.length > 0;
         rows.push(this.spaceRow(entry, group, project, state, t, foldable));
         if (solo) {
           displayed.push(solo.address);
@@ -971,11 +1171,12 @@ export default class Workstreams extends View {
           rows.push(this.agentRow(agent, terminalByAddress.get(agent.address), t, depth));
         }
         for (const pane of shells) rows.push(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth));
-        rows.push(...pullRows, ...projectPullRows);
+        rows.push(...ticketRows, ...pullRows, ...projectPullRows);
       }
       flush();
     }
     this.sidebarOrder = order;
+    if (!checking()) this.snapshot = `${JSON.stringify(snapshot, null, 2)}\n`;
     const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
     if (!checking() && this.badge !== badge) { this.badge = badge; setBadge(badge); }
     if (!checking()) setAgentOrder(displayed);
