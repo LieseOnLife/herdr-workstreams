@@ -3,7 +3,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window } from "herdr";
 import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
-import { githubRepo, linkedPulls, pullIcon, sshHost, stackFor } from "./pulls.js";
+import { githubRepo, linkedPulls, pullIcon, pullLabel, pullStage, pullSummary, sshHost, stackFor } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
@@ -13,8 +13,9 @@ const REGISTRY_INTERVAL = 60000;
 const GIT_INTERVAL = 60000;
 const PR_INTERVAL = 90000;
 const GLANCE_INTERVAL = 30000;
-const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt";
-const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt";
+const OPEN_FIELDS = "number,title,state,isDraft,headRefName,baseRefName,reviewDecision,statusCheckRollup,url,mergedAt,closedAt";
+const MERGED_FIELDS = "number,title,state,headRefName,baseRefName,url,mergedAt,closedAt";
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 // Herdr's strong space colors in mods/sheet-side/spaces.js.
 const STRONG = { ansi6: "#1b8a7e", ansi3: "#c8653a", ansi4: "#3f74d9", ansi5: "#7461e0", ansi2: "#2f8f55", ansi1: "#c24f84" };
 // Herdr's spaces list gives each new space a color; this sidebar replaces it, so a space with
@@ -66,7 +67,7 @@ threads=$(gh api graphql -f 'query=query($q:String!){search(query:$q,type:ISSUE,
 printf '[%s,%s,%s]\n' "$open" "$merged" "$threads"
 exit "$failed"
 `;
-const FETCH_PULL = String.raw`
+const FETCH_PULL_BATCH = String.raw`
 set +x
 unset GH_DEBUG GITHUB_TOKEN
 export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
@@ -75,11 +76,12 @@ if [ -n "$1" ]; then
   GH_TOKEN="$(gh auth token --user "$1")" || exit $?
   export GH_TOKEN
 fi
-gh pr view "$3" -R "$2" --json "$4"
+gh api graphql -f "query=$4" -f "owner=$2" -f "repo=$3"
 `;
 const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_ddog", LieseOnLife: "LieseOnLife" };
 const keyFor = (machine, cwd) => JSON.stringify([machine ?? null, cwd]);
 const repoKey = repo => repo.toLowerCase();
+const canFetchMissing = data => Boolean(data && !data.listFailed && !(data.listFailed === undefined && data.error));
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -104,6 +106,7 @@ export default class Workstreams extends View {
     this.placeVersions = new Map();
     this.repos = {};
     this.movedPulls = {};
+    this.pullBatches = new Map();
     this.ghLogins = new Map();
     this.sshHosts = new Map();
     this.glances = {};
@@ -368,7 +371,7 @@ export default class Workstreams extends View {
     if (now - (this.repos[key]?.at ?? 0) < PR_INTERVAL) return;
     this.enqueue(`gh:${key}`, async () => {
       const previous = this.repos[key];
-      const record = { at: Date.now(), pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null };
+      const record = { at: Date.now(), pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null, listFailed: true };
       try {
         const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
         let login = null;
@@ -378,7 +381,7 @@ export default class Workstreams extends View {
         if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
         if (result.stdout.trim()) {
           const [open, merged, response] = JSON.parse(result.stdout);
-          if (Array.isArray(open) && Array.isArray(merged)) record.pulls = [...open, ...merged];
+          if (Array.isArray(open) && Array.isArray(merged)) { record.pulls = [...open, ...merged]; record.listFailed = false; }
           const nodes = response?.data?.search?.nodes;
           if (login && !response?.errors?.length && Array.isArray(nodes)) {
             const threads = { ...record.threads };
@@ -393,26 +396,80 @@ export default class Workstreams extends View {
           } else if (login && result.code === 0) record.error = "GitHub review threads unavailable";
         }
       } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
+      if (record.listFailed && !record.error) record.error = "GitHub PRs unavailable";
       this.repos[key] = record;
-      return previous?.error !== record.error || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
+      return previous?.error !== record.error || previous?.listFailed !== record.listFailed || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
         || JSON.stringify(previous?.threads ?? {}) !== JSON.stringify(record.threads);
     });
   }
 
-  requestMovedPull(repo, number) {
-    const key = pullKey(repo, number), now = Date.now();
-    if (now - (this.movedPulls[key]?.at ?? 0) < PR_INTERVAL) return;
+  requestMovedPulls(repo, numbers, visible) {
+    const key = repoKey(repo), now = Date.now();
+    const batches = this.pullBatches ??= new Map();
+    let pending = batches.get(key);
+    for (const number of numbers) {
+      if (!Number.isSafeInteger(number) || number <= 0) continue;
+      const cached = this.movedPulls[pullKey(repo, number)];
+      if (cached?.pr?.state === "MERGED" || cached?.pr?.state === "CLOSED" || cached?.pr?.mergedAt) { pending?.delete(number); continue; }
+      if (cached && (!visible || now - cached.at < PR_INTERVAL)) continue;
+      if (!pending) { pending = new Set(); batches.set(key, pending); }
+      pending.add(number);
+    }
+    if (!pending?.size) return;
     this.enqueue(`moved:${key}`, async () => {
-      const previous = this.movedPulls[key];
-      const record = { at: Date.now(), pr: previous?.pr ?? null, error: null };
+      const queued = [...pending];
+      pending.clear();
+      const data = this.repos[key];
+      if (!canFetchMissing(data)) return false;
+      const listed = new Set(data.pulls.map(pr => pr.number));
+      const selected = queued.filter(number => {
+        const cached = this.movedPulls[pullKey(repo, number)];
+        return !listed.has(number) && cached?.pr?.state !== "MERGED" && cached?.pr?.state !== "CLOSED"
+          && !cached?.pr?.mergedAt && (!cached || Date.now() - cached.at >= PR_INTERVAL);
+      });
+      if (!selected.length) return pending.size > 0;
+      const fields = "number title state isDraft headRefName baseRefName reviewDecision url mergedAt closedAt reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login}}}}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{... on CheckRun{conclusion status} ... on StatusContext{state}}}}}}}";
+      const aliases = selected.map(number => `p${number}:pullRequest(number:${number}){${fields}}`).join(" ");
+      const query = `query($owner:String!,$repo:String!){viewer{login} repository(owner:$owner,name:$repo){${aliases}}}`;
+      let body = null, failure = null;
       try {
-        const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
-        const result = await exec("sh", ["-c", FETCH_PULL, "workstreams-pr", account, repo, String(number), OPEN_FIELDS], { timeout: 30000 });
-        if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
-        else record.pr = JSON.parse(result.stdout);
-      } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
-      this.movedPulls[key] = record;
-      return JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.error !== record.error;
+        const [owner, name] = repo.split("/");
+        const account = this.ghAccounts.get(owner.toLowerCase()) || "";
+        const result = await exec("sh", ["-c", FETCH_PULL_BATCH, "workstreams-prs", account, owner, name, query], { timeout: 30000 });
+        if (result.stdout.trim()) body = JSON.parse(result.stdout);
+        if (result.code !== 0 && !body?.errors?.length) failure = result.stderr || `gh exited ${result.code}`;
+        if (!body?.data?.repository && !body?.errors?.length && !failure) failure = "GitHub pull requests unavailable";
+      } catch (error) { failure = String(error.message ?? error); }
+      const errors = body?.errors ?? [];
+      const globalError = errors.find(error => !Array.isArray(error.path) || (error.path[0] !== "viewer"
+        && (error.path[0] !== "repository" || !/^p\d+$/.test(error.path[1] ?? ""))));
+      const login = body?.data?.viewer?.login?.toLowerCase();
+      let changed = false;
+      for (const number of selected) {
+        const pull = pullKey(repo, number), previous = this.movedPulls[pull], alias = `p${number}`;
+        const record = { at: Date.now(), pr: previous?.pr ?? null, threads: previous?.threads, error: null };
+        const aliasErrors = errors.filter(error => error.path?.[0] === "repository" && error.path?.[1] === alias);
+        const raw = body?.data?.repository?.[alias];
+        if (raw) {
+          const { reviewThreads, commits, ...pr } = raw;
+          pr.statusCheckRollup = aliasErrors.some(error => error.path?.includes("commits"))
+            ? previous?.pr?.statusCheckRollup ?? [] : commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+          record.pr = pr;
+          if (pr.state === "OPEN" && login && Array.isArray(reviewThreads?.nodes)) {
+            record.threads = reviewThreads.nodes.filter(thread => {
+              const last = thread.comments?.nodes?.[0];
+              return !thread.isResolved && last && last.author?.login?.toLowerCase() !== login;
+            }).length;
+          } else if (pr.state === "OPEN" && !aliasErrors.length && !failure && !globalError) {
+            record.error = "GitHub review threads unavailable";
+          }
+        }
+        const message = aliasErrors[0]?.message || globalError?.message || failure || (!raw ? "GitHub pull request unavailable" : null);
+        if (message) record.error = String(message).trim().slice(0, 300);
+        this.movedPulls[pull] = record;
+        if (JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.threads !== record.threads || previous?.error !== record.error) changed = true;
+      }
+      return changed || pending.size > 0;
     });
   }
 
@@ -779,37 +836,100 @@ export default class Workstreams extends View {
       if (!checking() && (visible || !this.repos[key])) this.requestRepo(info.repo);
       const data = this.repos[key];
       const available = [...(data?.pulls ?? [])];
-      for (const target of targets.filter(target => repoKey(target.repo) === key)) {
-        if (!available.some(pr => pr.number === target.number)) {
-          if (!checking() && (visible || !this.movedPulls[target.key])) this.requestMovedPull(info.repo, target.number);
-          const moved = this.movedPulls[target.key];
-          if (moved?.pr) available.push(moved.pr);
-          if (moved?.error && !error) error = moved.error;
+      const listed = new Set(available.map(pr => pr.number));
+      for (const [pull, cached] of Object.entries(this.movedPulls)) {
+        if (pull.startsWith(`${key}#`) && cached.pr && !listed.has(cached.pr.number)) available.push(cached.pr);
+      }
+      const missing = [];
+      for (const target of [...info.links, ...targets.filter(target => repoKey(target.repo) === key)]) {
+        const pull = pullKey(info.repo, target.number);
+        if (!listed.has(target.number)) {
+          missing.push(target.number);
+          if (this.movedPulls[pull]?.error && !error) error = this.movedPulls[pull].error;
         }
       }
-      const pulls = placedPulls(item ? stackFor(data?.pulls ?? [], info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
+      if (canFetchMissing(data) && !checking()) this.requestMovedPulls(info.repo, missing, visible);
+      const pulls = placedPulls(item ? stackFor(available, info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
+      const threads = { ...data?.threads };
       for (const pr of pulls) {
-        const count = data?.threads?.[pr.number] ?? 0;
+        const cachedThreads = this.movedPulls[pullKey(info.repo, pr.number)]?.threads;
+        const count = listed.has(pr.number) ? threads[pr.number] ?? cachedThreads ?? 0 : cachedThreads ?? threads[pr.number] ?? 0;
+        threads[pr.number] = count;
         if (pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
           needsYou.add(`${key}#${pr.number}`);
       }
-      if (draw && pulls.length) rows.push(h_flex().id(`pulls-${targetSpace ?? `project-${project.name}`}-${key}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
-        .children(pulls.map(pr => {
-          const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : data?.threads?.[pr.number] ?? 0;
-          const threads = count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : "";
-          return div().id(`pull-${targetSpace ?? `project-${project.name}`}-${key}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
-            .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(`${info.repo} #${pr.number}: ${pr.title}${threads}`)
-            .on_click(() => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); })
-            .on_mouse_down("right", (_e, cx) => {
-              cx.stop_propagation();
-              const placement = overrides[pullKey(info.repo, pr.number)];
-              const space = targetSpace ? item.space : null;
-              const matches = matchingAgents(pr, info.repo, allLocations, orchestrators, all, focused()?.space, space?.id);
-              this.openDialog("pull", { pr, repo: info.repo, space, project, placement, locations: allLocations, matches });
-            })
-            .child(`#${pr.number} ${pullIcon(pr, count)}`);
-        })));
+      if (draw && pulls.length) {
+        const scope = targetSpace ?? `project-${project.name}`, rowKey = `${scope}-${key}`;
+        const heads = new Map();
+        for (const pr of available) if (pr.headRefName) {
+          if (!heads.has(pr.headRefName)) heads.set(pr.headRefName, new Set());
+          heads.get(pr.headRefName).add(pr.number);
+        }
+        const stacked = new Set(pulls.filter(pr => {
+          const parents = heads.get(pr.baseRefName);
+          return parents && (parents.size > 1 || !parents.has(pr.number));
+        }).map(pr => pr.number));
+        const stages = { individual: [], folded: [], archived: [] }, now = Date.now();
+        for (const pr of pulls) stages[pullStage(pr, now)].push(pr);
+        // Only open PRs make a stack big: a burst of fresh merges keeps its chips, and the summary always has counts.
+        const large = pulls.filter(pr => pr.state === "OPEN" || pr.state === "UNKNOWN").length > 6;
+        const expandedKey = JSON.stringify([scope, key]);
+        const expanded = foldKeys(shared("workstreams.pullsExpanded")).has(expandedKey);
+        const open = pr => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); };
+        const controls = (element, pr) => element.on_click(() => open(pr)).on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          const placement = overrides[pullKey(info.repo, pr.number)];
+          const space = targetSpace ? item.space : null;
+          const matches = matchingAgents(pr, info.repo, allLocations, orchestrators, all, focused()?.space, space?.id);
+          this.openDialog("pull", { pr, repo: info.repo, space, project, placement, locations: allLocations, matches });
+        });
+        const icon = pr => pullIcon(pr, pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : threads[pr.number], stacked.has(pr.number));
+        const tip = pr => {
+          const count = pr.state === "MERGED" || pr.state === "CLOSED" ? 0 : threads[pr.number];
+          return `${info.repo} #${pr.number}: ${pr.title}${count ? ` · ${count} ${count === 1 ? "thread" : "threads"} to answer` : ""}`;
+        };
+        const chip = pr => controls(div().id(`pull-${rowKey}-${pr.number}`).px(5).py(2).rounded(5).flex_none()
+          .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip(tip(pr)).child(`${pullLabel(pr)} ${icon(pr)}`), pr);
+        const listKey = stage => JSON.stringify([scope, key, stage]);
+        const lists = this.pullLists ??= new Set();
+        const groupChip = (stage, mark) => div().id(`pull-${stage}-${rowKey}`).px(5).py(2).rounded(5).flex_none()
+          .text_size(10.5).text_color(t.muted).bg(t.raised).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_event, cx) => {
+            const id = listKey(stage);
+            if (lists.has(id)) lists.delete(id); else lists.add(id);
+            cx.notify();
+          }).child(`${mark} ${stages[stage].length}`);
+        const groups = () => [
+          ...(stages.folded.length ? [groupChip("folded", "✅")] : []),
+          ...(stages.archived.length ? [groupChip("archived", "🗄")] : []),
+        ];
+        if (large) {
+          const summary = pullSummary(pulls, threads, stacked);
+          rows.push(h_flex().id(`pull-summary-row-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_none().items_center()
+            .child(div().id(`pull-summary-${rowKey}`).flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).cursor_pointer().tooltip(summary)
+              .on_click((_event, cx) => {
+                const keys = foldKeys(shared("workstreams.pullsExpanded"));
+                if (keys.has(expandedKey)) keys.delete(expandedKey); else keys.add(expandedKey);
+                setShared("workstreams.pullsExpanded", [...keys]);
+                cx.notify();
+              }).child(summary)).children(groups()));
+        }
+        if (!large || expanded) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
+          .children(stages.individual.map(chip)).children(large ? [] : groups()));
+        for (const stage of ["folded", "archived"]) {
+          if (!lists.has(listKey(stage)) || !stages[stage].length) continue;
+          const sorted = [...stages[stage]].sort((a, b) => Date.parse(b.mergedAt || b.closedAt) - Date.parse(a.mergedAt || a.closedAt));
+          for (const pr of sorted) {
+            const merged = new Date(pr.mergedAt || pr.closedAt), date = `${MONTHS[merged.getMonth()]} ${merged.getDate()}`;
+            rows.push(controls(h_flex().id(`pull-list-${rowKey}-${pr.number}`).pl(28 + 12 * depth).pr(8).py(2).gap(5).flex_none().items_center()
+              .text_size(10.5).text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip(pr))
+              .child(div().flex_none().child(`${pullLabel(pr)} ${icon(pr)}`))
+              .child(div().flex_1().min_w(0).truncate().child(pr.title))
+              .child(div().flex_none().child(date)), pr));
+          }
+        }
+      }
       if (data?.error && !error) error = data.error;
     }
     if (draw && error) rows.push(div().pl(28 + 12 * depth).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
@@ -923,7 +1043,7 @@ export default class Workstreams extends View {
         const closed = folded.has(projectLabel(group.name));
         if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
         if (after === `group:${group.name}`) pending = 0;
-        rows.push(...this.pullRows(null, [], t, visible, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides));
+        rows.push(...this.pullRows(null, [], t, visible && !rail && !closed, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides));
       }
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
@@ -933,9 +1053,9 @@ export default class Workstreams extends View {
         const projectNote = main === item && group.projectNote?.links?.length ? group.projectNote : null;
         const pullItem = !projectNote || item.note === projectNote ? item : { ...item, note: item.note
           ? { ...item.note, links: [...(item.note.links ?? []), ...(projectNote.links ?? [])] } : projectNote };
-        const pullRows = this.pullRows(pullItem, locations, t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth);
+        const pullRows = this.pullRows(pullItem, locations, t, visible && !rail && !hidden && !closed, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth);
         const projectPullRows = project && depth === 0
-          ? this.pullRows(null, [], t, visible, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
+          ? this.pullRows(null, [], t, visible && !rail && !hidden && !closed, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth) : [];
         order.push({ id: item.space.id, hidden });
         if (hidden) continue;
         const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];

@@ -30,12 +30,12 @@ const modules = {
     export const agents = () => [], checking = () => false, focused = () => null, home = () => '/home', layout = () => state().layout ?? null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => [];
     export const settings = () => state().settings ?? { zoom: 1 };
-    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => ({ active: true });
+    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => state().window ?? ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
     export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async () => null, writeTextFile = async () => null;
     export const notify = value => state().notifications.push(value);
-    export const hc = () => {}, nextCommand = () => {}, setAgentOrder = () => {}, setBadge = () => {}, watchFolder = () => {};
+    export const hc = () => {}, nextCommand = () => {}, setAgentOrder = () => {}, setBadge = value => { state().badge = value; }, watchFolder = () => {};
     export const closeOverlay = () => {}, openOverlay = spec => { state().overlays.push(spec); return 'overlay'; };
   `,
 };
@@ -630,4 +630,302 @@ test("main row shows links from both its own note and its project note", () => {
   assert.ok(ids.includes('pull-p-a/b-8'));
   assert.ok(!ids.includes('pull-c-a/b-7'));
   assert.ok(!ids.includes('pull-c-a/b-8'));
+});
+
+function pullFixture(pulls, links = pulls.map(pr => pr.number)) {
+  const { state, view } = fixture([{ id: 's', name: 'Task', machine: null, tabs: [] }]);
+  state.machines = [];
+  state.shared['workstreams.expanded'] = ['space:s'];
+  view.notes = [{ path: '/vault/Task.md', file: 'Task', spaces: ['Task'], links: links.map(number => `https://github.com/a/b/pull/${number}`) }];
+  view.registryRevision = undefined;
+  view.paneBranches = new Map();
+  view.places = {};
+  view.repos = { 'a/b': { at: Date.now(), pulls, threads: {} } };
+  view.movedPulls = {};
+  view.glances = {};
+  view.pending = new Set();
+  view.jobs = [];
+  view.workers = 0;
+  view.ghAccounts = new Map();
+  view.ghLogins = new Map();
+  view.width = 300;
+  const render = () => view.render({ notify() {}, spawn() {} });
+  return { state, view, render };
+}
+
+const graphPull = (number, fields = {}) => ({ number, title: `Pull ${number}`, state: 'OPEN', url: `https://github.com/a/b/pull/${number}`,
+  reviewThreads: { nodes: [] }, commits: { nodes: [] }, ...fields });
+const graphResponse = pulls => JSON.stringify({ data: { viewer: { login: 'me' }, repository: Object.fromEntries(pulls.map(pr => [`p${pr.number}`, pr])) } });
+
+function assertPullActionIds(node) {
+  if (!node || typeof node !== 'object') return;
+  if (node.handlers?.on_click || node.handlers?.right) assert.ok(node.id, 'clickable pull elements need an id');
+  for (const child of node.children ?? []) assertPullActionIds(child);
+}
+
+test('large pull stacks show a persistent summary and toggle their chips', () => {
+  const pulls = Array.from({ length: 7 }, (_, index) => ({ number: index + 1, title: `PR#${index + 1}: topic`, state: 'OPEN',
+    headRefName: `branch-${index + 1}`, baseRefName: index ? `branch-${index}` : 'main', url: `https://github.com/a/b/pull/${index + 1}` }));
+  const { state, view, render } = pullFixture(pulls);
+  view.repos['a/b'].threads[2] = 1;
+  let root = render();
+  const summary = findElement(root, 'pull-summary-s-a/b');
+  assert.ok(summary);
+  assertPullActionIds(findElement(root, 'pull-summary-row-s-a/b'));
+  assert.equal(summary.children[0], '7 open · 1 waiting on you · 5 waiting on the PR below · 1 no status');
+  assert.equal(findElement(root, 'pull-s-a/b-1'), null);
+  assert.equal(state.badge, '1');
+  summary.handlers.on_click({}, cx);
+  assert.deepEqual(state.shared['workstreams.pullsExpanded'], [JSON.stringify(['s', 'a/b'])]);
+  root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-2').children[0], '2 ✍️');
+  assertPullActionIds(findElement(root, 'pulls-s-a/b'));
+  assert.equal(findElement(root, 'pull-s-a/b-3').children[0], '3 ⛓');
+  let dialog;
+  view.openDialog = (kind, args) => { dialog = { kind, args }; };
+  findElement(root, 'pull-s-a/b-3').handlers.right({}, { stop_propagation() {} });
+  assert.equal(dialog.kind, 'pull');
+  assert.equal(dialog.args.pr.number, 3);
+  findElement(root, 'pull-summary-s-a/b').handlers.on_click({}, cx);
+  assert.deepEqual(state.shared['workstreams.pullsExpanded'], []);
+  assert.equal(findElement(render(), 'pull-s-a/b-3'), null);
+});
+
+test('folded and archived pulls open newest-first lists with working menus', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 17).getTime();
+  try {
+    const pr = (number, state, date) => ({ number, state, title: `PR#${number}a: title ${number}`,
+      [state === 'CLOSED' ? 'closedAt' : 'mergedAt']: date.toISOString(), url: `https://github.com/a/b/pull/${number}` });
+    const pulls = [pr(1, 'MERGED', new Date(2026, 11, 3, 16)), pr(2, 'MERGED', new Date(2026, 11, 1, 17)),
+      pr(3, 'CLOSED', new Date(2026, 10, 30, 17)), pr(4, 'MERGED', new Date(2026, 10, 20, 17))];
+    const { state, view, render } = pullFixture(pulls);
+    state.shared['workstreams.prs'] = { 'a/b#4': { space: 's' } };
+    let root = render();
+    assert.equal(findElement(root, 'pull-s-a/b-1').children[0], '1a ✅');
+    assert.equal(findElement(root, 'pull-folded-s-a/b').children[0], '✅ 2');
+    assert.equal(findElement(root, 'pull-archived-s-a/b').children[0], '🗄 1');
+    assertPullActionIds(findElement(root, 'pulls-s-a/b'));
+    findElement(root, 'pull-folded-s-a/b').handlers.on_click({}, cx);
+    findElement(root, 'pull-archived-s-a/b').handlers.on_click({}, cx);
+    root = render();
+    const rows = [...findElement(root, 'workstream-list').children].filter(node => node.id?.startsWith('pull-list-s-a/b-'));
+    for (const row of rows) assertPullActionIds(row);
+    assert.deepEqual(rows.map(row => row.id), ['pull-list-s-a/b-2', 'pull-list-s-a/b-3', 'pull-list-s-a/b-4']);
+    assert.deepEqual([...rows[0].children].map(child => child.children[0]), ['2a ✅', 'PR#2a: title 2', 'Dec 1']);
+    assert.equal(rows[1].children[0].children[0], '3a ×');
+    const calls = [];
+    state.exec = async (...args) => { calls.push(args); return { code: 0, stdout: '', stderr: '' }; };
+    rows[2].handlers.on_click();
+    assert.deepEqual(calls[0], ['open', ['--', 'https://github.com/a/b/pull/4']]);
+    let dialog;
+    view.openDialog = (kind, args) => { dialog = { kind, args }; };
+    rows[2].handlers.right({}, { stop_propagation() {} });
+    assert.equal(dialog.kind, 'pull');
+    assert.deepEqual(dialog.args.placement, { space: 's' });
+    findElement(root, 'pull-archived-s-a/b').handlers.on_click({}, cx);
+    assert.equal(findElement(render(), 'pull-list-s-a/b-4'), null);
+  } finally { Date.now = originalNow; }
+});
+
+test('a linked pull outside the list is fetched and rendered with its real status and threads', async () => {
+  const parent = { number: 1, title: 'Parent', state: 'OPEN', headRefName: 'parent', baseRefName: 'main', url: 'https://github.com/a/b/pull/1' };
+  const { state, view, render } = pullFixture([parent], [42]);
+  state.exec = async (_command, args) => {
+    assert.equal(args[2], 'workstreams-prs');
+    return { code: 0, stdout: graphResponse([graphPull(42, { title: 'PR#8.1: linked', headRefName: 'child', baseRefName: 'parent',
+      reviewDecision: 'REVIEW_REQUIRED', reviewThreads: { nodes: [
+        { isResolved: false, comments: { nodes: [{ author: { login: 'reviewer' } }] } },
+      ] } })]), stderr: '' };
+  };
+  let root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ·');
+  assert.equal(view.jobs.length, 1);
+  const job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '8.1 ✍️');
+  assert.equal(findElement(root, 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: PR#8.1: linked · 1 thread to answer');
+  assert.equal(findElement(root, 'pull-s-a/b-1').children[0], '#1 ·');
+  assert.equal(state.badge, '1');
+  view.movedPulls['a/b#42'].at -= 90001;
+  render();
+  assert.equal(view.jobs.length, 0, 'hidden views do not refresh known pulls');
+  state.window = { active: true, visible: true };
+  state.shared['workstreams.expanded'] = [];
+  render();
+  assert.equal(view.jobs.length, 0, 'folded workstreams do not refresh known pulls');
+  state.shared['workstreams.expanded'] = ['space:s'];
+  render();
+  assert.equal(view.jobs.length, 1, 'visible open pulls refresh after the interval');
+  view.jobs = [];
+  view.pending.clear();
+  view.movedPulls['a/b#42'].pr.state = 'MERGED';
+  view.requestMovedPulls('a/b', [42], true);
+  assert.equal(view.jobs.length, 0, 'terminal pulls stay cached');
+});
+
+test('only open pulls make a row large: merged ones keep their chips', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 17).getTime();
+  try {
+    const open = Array.from({ length: 6 }, (_, i) => ({ number: i + 1, title: `Pull ${i + 1}`, state: 'OPEN',
+      url: `https://github.com/a/b/pull/${i + 1}` }));
+    const archived = { number: 7, state: 'MERGED', title: 'Old', mergedAt: new Date(2026, 10, 20, 17).toISOString(), url: 'https://github.com/a/b/pull/7' };
+    const folded = { number: 8, state: 'MERGED', title: 'Recent', mergedAt: new Date(2026, 11, 1, 17).toISOString(), url: 'https://github.com/a/b/pull/8' };
+    const today = { number: 9, state: 'MERGED', title: 'Today', mergedAt: new Date(2026, 11, 3, 9).toISOString(), url: 'https://github.com/a/b/pull/9' };
+    const seventh = { number: 10, title: 'Pull 10', state: 'OPEN', url: 'https://github.com/a/b/pull/10' };
+    const { view, render } = pullFixture([...open, archived, folded, today, seventh], [...open.map(pr => pr.number), 7, 8, 9]);
+    let root = render();
+    assert.equal(findElement(root, 'pull-summary-s-a/b'), null);
+    assert.ok(findElement(root, 'pull-s-a/b-6'));
+    assert.ok(findElement(root, 'pull-s-a/b-9'));
+    assert.ok(findElement(root, 'pull-archived-s-a/b'));
+    assert.equal(findElement(root, 'pull-folded-s-a/b').children[0], '✅ 1');
+    findElement(root, 'pull-folded-s-a/b').handlers.on_click({}, cx);
+    assert.ok(findElement(render(), 'pull-list-s-a/b-8'));
+    view.notes[0].links.push('https://github.com/a/b/pull/10');
+    root = render();
+    assert.equal(findElement(root, 'pull-summary-s-a/b').children[0], '7 open · 7 no status');
+    assert.equal(findElement(root, 'pull-s-a/b-6'), null);
+  } finally { Date.now = originalNow; }
+});
+
+test('a failed linked lookup keeps the chip and shows the GitHub error', async () => {
+  const { state, view, render } = pullFixture([], [42]);
+  state.exec = async () => ({ code: 1, stdout: '', stderr: 'permission denied' });
+  render();
+  const job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  const root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ·');
+  const rows = [...findElement(root, 'workstream-list').children];
+  const error = rows.find(row => row.children[0] === 'GitHub PRs unavailable');
+  assert.equal(error.styles.tooltip[0], 'permission denied');
+  assert.equal(view.jobs.length, 0);
+});
+
+test('failed thread refresh retains the last count for an open linked pull', async () => {
+  const { state, view, render } = pullFixture([], [42]);
+  state.window = { active: true, visible: true };
+  const pr = graphPull(42, { title: 'Linked', reviewThreads: null });
+  view.movedPulls['a/b#42'] = { at: Date.now() - 90001, pr, threads: 2 };
+  state.exec = async () => ({ code: 1, stdout: JSON.stringify({ data: { viewer: { login: 'me' }, repository: { p42: pr } },
+    errors: [{ path: ['repository', 'p42', 'reviewThreads'], message: 'thread query failed' }] }), stderr: 'thread query failed' });
+  render();
+  const job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  const root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ✍️');
+  assert.equal(state.badge, '1');
+  assert.equal(view.movedPulls['a/b#42'].threads, 2);
+  assert.equal(view.movedPulls['a/b#42'].error, 'thread query failed');
+});
+
+test('missing linked pulls across workstreams use one batch per repo per refresh', async () => {
+  const { state, view, render } = pullFixture([], [41]);
+  state.spaces.push({ id: 't', name: 'Other', machine: null, tabs: [] });
+  state.shared['workstreams.expanded'].push('space:t');
+  view.notes.push({ path: '/vault/Other.md', file: 'Other', spaces: ['Other'], links: [42, 43, 44].map(n => `https://github.com/a/b/pull/${n}`) });
+  state.window = { active: true, visible: true };
+  const calls = [];
+  state.exec = async (_command, args) => {
+    calls.push(args);
+    const prs = [graphPull(41, { commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'FAILURE', status: 'COMPLETED' }, { state: 'ERROR' }] } } } }] } }),
+      graphPull(42, { reviewThreads: { nodes: [
+        { isResolved: false, comments: { nodes: [{ author: { login: 'Reviewer' } }] } },
+        { isResolved: false, comments: { nodes: [{ author: { login: 'ME' } }] } },
+        { isResolved: true, comments: { nodes: [{ author: { login: 'Reviewer' } }] } },
+      ] } }), graphPull(43, { state: 'MERGED', mergedAt: new Date().toISOString() }), graphPull(44, { state: 'CLOSED' })];
+    return { code: 0, stdout: graphResponse(prs), stderr: '' };
+  };
+  render();
+  assert.equal(view.jobs.length, 1);
+  let job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][6], /p41:pullRequest\(number:41\)/);
+  assert.match(calls[0][6], /p42:pullRequest\(number:42\)/);
+  assert.match(calls[0][6], /p43:pullRequest\(number:43\)/);
+  assert.match(calls[0][6], /p44:pullRequest\(number:44\)/);
+  let root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-41').children[0], '#41 🔴');
+  assert.deepEqual(view.movedPulls['a/b#41'].pr.statusCheckRollup, [{ conclusion: 'FAILURE', status: 'COMPLETED' }, { state: 'ERROR' }]);
+  assert.equal(findElement(root, 'pull-t-a/b-42').children[0], '#42 ✍️');
+  assert.equal(state.badge, '1');
+  for (const number of [41, 42, 43, 44]) view.movedPulls[`a/b#${number}`].at -= 90001;
+  render();
+  assert.equal(view.jobs.length, 1);
+  job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1][6], /p41:pullRequest\(number:41\)/);
+  assert.match(calls[1][6], /p42:pullRequest\(number:42\)/);
+  assert.doesNotMatch(calls[1][6], /p43:pullRequest/);
+  assert.doesNotMatch(calls[1][6], /p44:pullRequest/);
+});
+
+test('a failed repo list does not trigger linked pull lookups', async () => {
+  const { state, view, render } = pullFixture([], [41, 42, 43]);
+  delete view.repos['a/b'];
+  view.loginFor = async () => 'me';
+  const calls = [];
+  let recovered = false;
+  state.exec = async (_command, args) => {
+    calls.push(args);
+    return recovered ? { code: 0, stdout: JSON.stringify([[], [], { data: { search: { nodes: [] } } }]), stderr: '' }
+      : { code: 1, stdout: '[null,null,null]', stderr: 'authentication failed' };
+  };
+  render();
+  assert.equal(view.jobs.length, 1);
+  let job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  const root = render();
+  assert.equal(calls.length, 1);
+  assert.equal(view.jobs.length, 0);
+  assert.equal(findElement(root, 'pull-s-a/b-41').children[0], '#41 ·');
+  const error = [...findElement(root, 'workstream-list').children].find(row => row.children[0] === 'GitHub PRs unavailable');
+  assert.equal(error.styles.tooltip[0], 'authentication failed');
+  recovered = true;
+  state.window = { active: true, visible: true };
+  view.repos['a/b'].at -= 90001;
+  render();
+  job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  render();
+  assert.equal(view.jobs.length, 1, 'lookups resume after the list succeeds');
+  assert.equal(view.jobs[0].id, 'moved:a/b');
+});
+
+test('an alias error keeps other pull results and retries only the failed alias', async () => {
+  const { state, view, render } = pullFixture([], [41, 42]);
+  state.window = { active: true, visible: true };
+  state.exec = async () => ({ code: 1, stdout: JSON.stringify({ data: { viewer: { login: 'me' }, repository: { p41: graphPull(41), p42: null } },
+    errors: [{ path: ['repository', 'p42'], message: 'not found' }] }), stderr: 'not found' });
+  render();
+  const job = view.jobs.shift();
+  await job.work();
+  view.pending.delete(job.id);
+  const root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-41').styles.tooltip[0], 'a/b #41: Pull 41');
+  assert.equal(findElement(root, 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: Linked pull request');
+  assert.equal(view.movedPulls['a/b#42'].error, 'not found');
+  assert.equal(view.jobs.length, 0);
+  view.movedPulls['a/b#42'].at -= 90001;
+  let query;
+  state.exec = async (_command, args) => { query = args[6]; return { code: 0, stdout: graphResponse([graphPull(42)]), stderr: '' }; };
+  render();
+  const retry = view.jobs.shift();
+  await retry.work();
+  view.pending.delete(retry.id);
+  assert.match(query, /p42:pullRequest\(number:42\)/);
+  assert.doesNotMatch(query, /p41:pullRequest/);
+  assert.equal(findElement(render(), 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: Pull 42');
 });
