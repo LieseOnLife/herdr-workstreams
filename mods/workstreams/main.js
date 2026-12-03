@@ -67,7 +67,7 @@ threads=$(gh api graphql -f 'query=query($q:String!){search(query:$q,type:ISSUE,
 printf '[%s,%s,%s]\n' "$open" "$merged" "$threads"
 exit "$failed"
 `;
-const FETCH_PULL = String.raw`
+const FETCH_PULL_BATCH = String.raw`
 set +x
 unset GH_DEBUG GITHUB_TOKEN
 export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
@@ -76,22 +76,12 @@ if [ -n "$1" ]; then
   GH_TOKEN="$(gh auth token --user "$1")" || exit $?
   export GH_TOKEN
 fi
-gh pr view "$3" -R "$2" --json "$4"
-`;
-const FETCH_PULL_THREADS = String.raw`
-set +x
-unset GH_DEBUG GITHUB_TOKEN
-export GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
-if [ -n "$1" ]; then
-  unset GH_TOKEN
-  GH_TOKEN="$(gh auth token --user "$1")" || exit $?
-  export GH_TOKEN
-fi
-gh api graphql -f 'query=query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login}}}}}}}}' -f "owner=$2" -f "repo=$3" -F "number=$4"
+gh api graphql -f "query=$4" -f "owner=$2" -f "repo=$3"
 `;
 const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_ddog", LieseOnLife: "LieseOnLife" };
 const keyFor = (machine, cwd) => JSON.stringify([machine ?? null, cwd]);
 const repoKey = repo => repo.toLowerCase();
+const canFetchMissing = data => Boolean(data && !data.listFailed && !(data.listFailed === undefined && data.error));
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -116,6 +106,7 @@ export default class Workstreams extends View {
     this.placeVersions = new Map();
     this.repos = {};
     this.movedPulls = {};
+    this.pullBatches = new Map();
     this.ghLogins = new Map();
     this.sshHosts = new Map();
     this.glances = {};
@@ -380,7 +371,7 @@ export default class Workstreams extends View {
     if (now - (this.repos[key]?.at ?? 0) < PR_INTERVAL) return;
     this.enqueue(`gh:${key}`, async () => {
       const previous = this.repos[key];
-      const record = { at: Date.now(), pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null };
+      const record = { at: Date.now(), pulls: previous?.pulls ?? [], threads: previous?.threads ?? {}, error: null, listFailed: true };
       try {
         const account = this.ghAccounts.get(repo.split("/")[0].toLowerCase()) || "";
         let login = null;
@@ -390,7 +381,7 @@ export default class Workstreams extends View {
         if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
         if (result.stdout.trim()) {
           const [open, merged, response] = JSON.parse(result.stdout);
-          if (Array.isArray(open) && Array.isArray(merged)) record.pulls = [...open, ...merged];
+          if (Array.isArray(open) && Array.isArray(merged)) { record.pulls = [...open, ...merged]; record.listFailed = false; }
           const nodes = response?.data?.search?.nodes;
           if (login && !response?.errors?.length && Array.isArray(nodes)) {
             const threads = { ...record.threads };
@@ -405,41 +396,80 @@ export default class Workstreams extends View {
           } else if (login && result.code === 0) record.error = "GitHub review threads unavailable";
         }
       } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
+      if (record.listFailed && !record.error) record.error = "GitHub PRs unavailable";
       this.repos[key] = record;
-      return previous?.error !== record.error || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
+      return previous?.error !== record.error || previous?.listFailed !== record.listFailed || JSON.stringify(previous?.pulls ?? []) !== JSON.stringify(record.pulls)
         || JSON.stringify(previous?.threads ?? {}) !== JSON.stringify(record.threads);
     });
   }
 
-  requestMovedPull(repo, number) {
-    const key = pullKey(repo, number), now = Date.now(), cached = this.movedPulls[key];
-    if (cached?.pr?.state === "MERGED" || cached?.pr?.state === "CLOSED" || cached?.pr?.mergedAt) return;
-    if (now - (cached?.at ?? 0) < PR_INTERVAL) return;
+  requestMovedPulls(repo, numbers, visible) {
+    const key = repoKey(repo), now = Date.now();
+    const batches = this.pullBatches ??= new Map();
+    let pending = batches.get(key);
+    for (const number of numbers) {
+      if (!Number.isSafeInteger(number) || number <= 0) continue;
+      const cached = this.movedPulls[pullKey(repo, number)];
+      if (cached?.pr?.state === "MERGED" || cached?.pr?.state === "CLOSED" || cached?.pr?.mergedAt) { pending?.delete(number); continue; }
+      if (cached && (!visible || now - cached.at < PR_INTERVAL)) continue;
+      if (!pending) { pending = new Set(); batches.set(key, pending); }
+      pending.add(number);
+    }
+    if (!pending?.size) return;
     this.enqueue(`moved:${key}`, async () => {
-      const previous = this.movedPulls[key];
-      const record = { at: Date.now(), pr: previous?.pr ?? null, threads: previous?.threads, error: null };
+      const queued = [...pending];
+      pending.clear();
+      const data = this.repos[key];
+      if (!canFetchMissing(data)) return false;
+      const listed = new Set(data.pulls.map(pr => pr.number));
+      const selected = queued.filter(number => {
+        const cached = this.movedPulls[pullKey(repo, number)];
+        return !listed.has(number) && cached?.pr?.state !== "MERGED" && cached?.pr?.state !== "CLOSED"
+          && !cached?.pr?.mergedAt && (!cached || Date.now() - cached.at >= PR_INTERVAL);
+      });
+      if (!selected.length) return pending.size > 0;
+      const fields = "number title state isDraft headRefName baseRefName reviewDecision url mergedAt closedAt reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login}}}}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{... on CheckRun{conclusion status} ... on StatusContext{state}}}}}}}";
+      const aliases = selected.map(number => `p${number}:pullRequest(number:${number}){${fields}}`).join(" ");
+      const query = `query($owner:String!,$repo:String!){viewer{login} repository(owner:$owner,name:$repo){${aliases}}}`;
+      let body = null, failure = null;
       try {
         const [owner, name] = repo.split("/");
         const account = this.ghAccounts.get(owner.toLowerCase()) || "";
-        const result = await exec("sh", ["-c", FETCH_PULL, "workstreams-pr", account, repo, String(number), OPEN_FIELDS], { timeout: 30000 });
-        if (result.code !== 0) record.error = (result.stderr || `gh exited ${result.code}`).trim().slice(0, 300);
-        else {
-          record.pr = JSON.parse(result.stdout);
-          if (record.pr.state === "OPEN") {
-            const login = await this.loginFor(account);
-            const response = await exec("sh", ["-c", FETCH_PULL_THREADS, "workstreams-pr-threads", account, owner, name, String(number)], { timeout: 30000 });
-            if (response.code !== 0) throw new Error(response.stderr || `gh exited ${response.code}`);
-            const body = JSON.parse(response.stdout), nodes = body?.data?.repository?.pullRequest?.reviewThreads?.nodes;
-            if (body?.errors?.length || !Array.isArray(nodes)) throw new Error("GitHub review threads unavailable");
-            record.threads = nodes.filter(thread => {
+        const result = await exec("sh", ["-c", FETCH_PULL_BATCH, "workstreams-prs", account, owner, name, query], { timeout: 30000 });
+        if (result.stdout.trim()) body = JSON.parse(result.stdout);
+        if (result.code !== 0 && !body?.errors?.length) failure = result.stderr || `gh exited ${result.code}`;
+        if (!body?.data?.repository && !body?.errors?.length && !failure) failure = "GitHub pull requests unavailable";
+      } catch (error) { failure = String(error.message ?? error); }
+      const errors = body?.errors ?? [];
+      const globalError = errors.find(error => !Array.isArray(error.path) || (error.path[0] !== "viewer"
+        && (error.path[0] !== "repository" || !/^p\d+$/.test(error.path[1] ?? ""))));
+      const login = body?.data?.viewer?.login?.toLowerCase();
+      let changed = false;
+      for (const number of selected) {
+        const pull = pullKey(repo, number), previous = this.movedPulls[pull], alias = `p${number}`;
+        const record = { at: Date.now(), pr: previous?.pr ?? null, threads: previous?.threads, error: null };
+        const aliasErrors = errors.filter(error => error.path?.[0] === "repository" && error.path?.[1] === alias);
+        const raw = body?.data?.repository?.[alias];
+        if (raw) {
+          const { reviewThreads, commits, ...pr } = raw;
+          pr.statusCheckRollup = aliasErrors.some(error => error.path?.includes("commits"))
+            ? previous?.pr?.statusCheckRollup ?? [] : commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+          record.pr = pr;
+          if (pr.state === "OPEN" && login && Array.isArray(reviewThreads?.nodes)) {
+            record.threads = reviewThreads.nodes.filter(thread => {
               const last = thread.comments?.nodes?.[0];
               return !thread.isResolved && last && last.author?.login?.toLowerCase() !== login;
             }).length;
+          } else if (pr.state === "OPEN" && !aliasErrors.length && !failure && !globalError) {
+            record.error = "GitHub review threads unavailable";
           }
         }
-      } catch (error) { record.error = String(error.message ?? error).slice(0, 300); }
-      this.movedPulls[key] = record;
-      return JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.threads !== record.threads || previous?.error !== record.error;
+        const message = aliasErrors[0]?.message || globalError?.message || failure || (!raw ? "GitHub pull request unavailable" : null);
+        if (message) record.error = String(message).trim().slice(0, 300);
+        this.movedPulls[pull] = record;
+        if (JSON.stringify(previous?.pr ?? null) !== JSON.stringify(record.pr) || previous?.threads !== record.threads || previous?.error !== record.error) changed = true;
+      }
+      return changed || pending.size > 0;
     });
   }
 
@@ -810,13 +840,15 @@ export default class Workstreams extends View {
       for (const [pull, cached] of Object.entries(this.movedPulls)) {
         if (pull.startsWith(`${key}#`) && cached.pr && !listed.has(cached.pr.number)) available.push(cached.pr);
       }
+      const missing = [];
       for (const target of [...info.links, ...targets.filter(target => repoKey(target.repo) === key)]) {
         const pull = pullKey(info.repo, target.number);
         if (!listed.has(target.number)) {
-          if (data && !checking() && (visible || !this.movedPulls[pull])) this.requestMovedPull(info.repo, target.number);
+          missing.push(target.number);
           if (this.movedPulls[pull]?.error && !error) error = this.movedPulls[pull].error;
         }
       }
+      if (canFetchMissing(data) && !checking()) this.requestMovedPulls(info.repo, missing, visible);
       const pulls = placedPulls(item ? stackFor(available, info.branches, info.links) : [], available, info.repo, targetSpace, project?.name, overrides);
       const threads = { ...data?.threads };
       for (const pr of pulls) {
@@ -839,7 +871,8 @@ export default class Workstreams extends View {
         }).map(pr => pr.number));
         const stages = { individual: [], folded: [], archived: [] }, now = Date.now();
         for (const pr of pulls) stages[pullStage(pr, now)].push(pr);
-        const large = stages.individual.length + stages.folded.length > 6;
+        // Only open PRs make a stack big: a burst of fresh merges keeps its chips, and the summary always has counts.
+        const large = pulls.filter(pr => pr.state === "OPEN" || pr.state === "UNKNOWN").length > 6;
         const expandedKey = JSON.stringify([scope, key]);
         const expanded = foldKeys(shared("workstreams.pullsExpanded")).has(expandedKey);
         const open = pr => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); };
@@ -872,9 +905,9 @@ export default class Workstreams extends View {
           ...(stages.archived.length ? [groupChip("archived", "🗄")] : []),
         ];
         if (large) {
-          const summary = pullSummary(pulls, threads, stacked) || "Pull requests";
-          rows.push(h_flex().id(`pull-summary-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_none().items_center()
-            .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).cursor_pointer().tooltip(summary)
+          const summary = pullSummary(pulls, threads, stacked);
+          rows.push(h_flex().id(`pull-summary-row-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_none().items_center()
+            .child(div().id(`pull-summary-${rowKey}`).flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).cursor_pointer().tooltip(summary)
               .on_click((_event, cx) => {
                 const keys = foldKeys(shared("workstreams.pullsExpanded"));
                 if (keys.has(expandedKey)) keys.delete(expandedKey); else keys.add(expandedKey);
