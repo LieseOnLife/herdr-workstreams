@@ -30,6 +30,7 @@ export function linkedPulls(note) {
 export function stackFor(prs, branches, linked) {
   const byHead = new Map();
   for (const pr of prs) {
+    if (!pr.headRefName) continue;
     const old = byHead.get(pr.headRefName);
     if (!old || (old.state !== "OPEN" && pr.state === "OPEN")) byHead.set(pr.headRefName, pr);
   }
@@ -41,7 +42,7 @@ export function stackFor(prs, branches, linked) {
     selected.set(pr.number, null);
     visit(byHead.get(pr.baseRefName));
     selected.set(pr.number, pr);
-    for (const child of prs) if (child.state === "OPEN" && child.baseRefName === pr.headRefName) visit(child);
+    if (pr.headRefName) for (const child of prs) if (child.state === "OPEN" && child.baseRefName === pr.headRefName) visit(child);
   };
   for (const branch of branches) visit(byHead.get(branch));
   for (const link of linked) visit(byNumber.get(link.number) ?? { ...link, title: "Linked pull request", state: "UNKNOWN" });
@@ -60,7 +61,7 @@ export function stackFor(prs, branches, linked) {
   return result;
 }
 
-export function pullIcon(pr, threads = 0) {
+export function pullIcon(pr, threads = 0, stacked = false) {
   if (pr.state === "MERGED" || pr.mergedAt) return "✅";
   if (threads && pr.state !== "CLOSED") return "✍️";
   if (pr.isDraft) return "✏️";
@@ -68,5 +69,45 @@ export function pullIcon(pr, threads = 0) {
   if ((pr.statusCheckRollup ?? []).some(check => ["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"].includes(check.conclusion || check.state))) return "🔴";
   if (pr.reviewDecision === "REVIEW_REQUIRED") return "👀";
   if (pr.reviewDecision === "APPROVED") return "✓";
+  if (pr.state === "OPEN" && stacked) return "⛓";
   return pr.state === "CLOSED" ? "×" : "·";
+}
+
+export function pullLabel(pr) {
+  return pr.title?.match(/\bPR#\s*([0-9]+[a-z0-9.]*)/i)?.[1] ?? `#${pr.number}`;
+}
+
+// Count elapsed time on local weekdays, including daylight-saving transitions.
+function workingMilliseconds(from, to, limit = Infinity) {
+  let current = new Date(from).getTime(), end = new Date(to).getTime(), total = 0;
+  while (current < end && total <= limit) {
+    const day = new Date(current);
+    const next = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime();
+    if (day.getDay() !== 0 && day.getDay() !== 6) total += Math.min(next, end) - current;
+    current = next;
+  }
+  return total;
+}
+
+export function workingHours(from, to) {
+  return workingMilliseconds(from, to) / 3600000;
+}
+
+export function pullStage(pr, now = Date.now()) {
+  const date = pr.mergedAt || (pr.state === "CLOSED" ? pr.closedAt : null);
+  if (!date || (pr.state !== "MERGED" && pr.state !== "CLOSED" && !pr.mergedAt)) return "individual";
+  const hours = workingMilliseconds(date, now, 96 * 3600000) / 3600000;
+  return hours < 24 ? "individual" : hours <= 96 ? "folded" : "archived";
+}
+
+export function pullSummary(pulls, threads, stacked) {
+  const counts = { open: 0, "✍️": 0, "🔴": 0, "👀": 0, "✓": 0, "⛓": 0, "✏️": 0, "·": 0 };
+  for (const pr of pulls) {
+    if (pr.state !== "OPEN" && pr.state !== "UNKNOWN") continue;
+    if (pr.state === "OPEN") counts.open++;
+    counts[pullIcon(pr, threads[pr.number] ?? 0, stacked.has(pr.number))]++;
+  }
+  return [["open", "open"], ["✍️", "waiting on you"], ["🔴", "CI failing"], ["👀", "waiting for review"],
+    ["✓", "approved"], ["⛓", "waiting on the PR below"], ["✏️", "draft"], ["·", "no status"]]
+    .filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`).join(" · ");
 }

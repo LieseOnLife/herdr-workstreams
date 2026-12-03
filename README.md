@@ -13,7 +13,8 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
-- **PR chips** show a workstream's stack, found from its branches and its linked note. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
+- **PR chips** show a workstream's stack, found from its branches and its linked note. A chip shows the stack position from the title, or the PR number. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
+- Larger stacks show a summary; click it to show the chips. Merged and closed PRs fold into a count after 24 working hours, then an archive count after 96. Click a count to see its PRs. Weekends don't count toward their age.
 
 Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
 
@@ -33,6 +34,7 @@ Each agent shows one status. A space row shows the most urgent status of its own
 | 🔴 | a check failed |
 | 👀 | waiting on review |
 | ✓ | approved |
+| ⛓ | waiting on the PR below |
 | · | open, with no review decision or no details fetched |
 | × | closed |
 
@@ -120,7 +122,7 @@ herdr_spaces:
 ---
 ```
 
-A space without its own matching note named `Pooling: something` then joins that project. A project-index note also implicitly claims its filename, so `CAVM Account Pooling: something` groups under `🎱 CAVM Account Pooling` without editing the note. Grouping ignores a leading emoji and keeps one on the project header, preferring the project note's emoji. Explicit prefixes take precedence and are used exactly as written in rename suggestions. Notes linking to that project join the same group. Unclaimed `X: y` names group under `X`; other unmatched spaces are tasks, each its own top-level row. `herdr_openspec` and the existing Jira `link` are retained as registry metadata. GitHub pull request URLs in `herdr_links` are also shown as chips, even if the branch is not checked out.
+A space without its own matching note named `Pooling: something` then joins that project. A project-index note also implicitly claims its filename, so `CAVM Account Pooling: something` groups under `🎱 CAVM Account Pooling` without editing the note. Grouping ignores a leading emoji and keeps one on the project header, preferring the project note's emoji. Explicit prefixes take precedence and are used exactly as written in rename suggestions. Notes linking to that project join the same group. Unclaimed `X: y` names group under `X`; other unmatched spaces are tasks, each its own top-level row. `herdr_openspec` and the existing Jira `link` are retained as registry metadata. GitHub pull request URLs in `herdr_links` are included even if the branch is not checked out.
 
 **+ New** names a space directly: `FAFO: herdr-mods` creates the FAFO group, while a plain name is a task. Right-click a project to prefill its prefix, or a workstream to rename, move, link, change or unlink its note, open its note, or close it. Creating a space never writes to a note. Moves are stored per space in Herdr, without changing notes, and override note- and name-based grouping. The note picker searches filenames and folder paths throughout the vault; linking is optional. Changing a linked note replaces its associations; unlinking asks for confirmation and removes the workstream from all linked notes. Linking or moving can suggest a rename, but only renames with confirmation. Note edits preserve unrelated frontmatter and body content and use stale-safe writes.
 
@@ -130,7 +132,7 @@ Bind `workstreams.new`, `workstreams.rename`, and `workstreams.link` in `keys.js
 
 `workstreams.next` and `workstreams.prev` step to the next or previous space in sidebar order, wrapping at the ends and skipping spaces in collapsed groups. Herdr's `space.next`/`space.prev` follow Herdr's own space order instead, so bind these in a `layout:<name>` section of the layout that shows this mod, e.g. `"layout:workstreams": { "cmd-alt-]": "workstreams.next", "cmd-alt-[": "workstreams.prev" }`; other layouts keep the built-in keys.
 
-The mod watches the registry directories and also rescans them once a minute. Git is queried for each pane's current branch and GitHub origin, including SSH aliases resolved through that machine's SSH config. Per repository, the most recent 40 open and 30 merged PRs are cached for 90 seconds; only open PRs include review and check details. A transient GitHub 5xx is retried once. Explicitly linked PRs outside those results remain clickable without a status. Unresolved review threads whose last comment came from someone else mark a PR ✍️; the tooltip gives the count. The badge counts distinct PRs needing a response or changes plus orchestrators that need you. If the thread query fails, the last known thread counts remain in place.
+The mod watches the registry directories and also rescans them once a minute. Git is queried for each pane's current branch and GitHub origin, including SSH aliases resolved through that machine's SSH config. Per repository, the most recent 40 open and 30 merged PRs are cached for 90 seconds; only open PRs include review and check details. A transient GitHub 5xx is retried once. Linked PRs outside those results are fetched individually; merged and closed results stay cached for the session. Unresolved review threads whose last comment came from someone else mark a PR ✍️; the tooltip gives the count. The badge counts distinct PRs needing a response or changes plus orchestrators that need you. If the thread query fails, the last known thread counts remain in place.
 
 The `herdr-glance` publishers for OMP, pi, Claude Code and Codex publish each orchestrator's glance as a live terminal label; the sidebar uses it without polling. If no glance label is present, it reads a published `omp.session` file when available, otherwise it accepts an on-screen `※ recap:` only when it is the last nonblank conversation line before the input box. Ambiguous or unavailable text is left blank rather than showing an old message, prompt, or tool output. Fallbacks refresh on status changes and at least every 30 seconds while visible.
 
