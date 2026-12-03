@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { publishedGlance, screenGlance, sessionGlance, sessionPath } from "../mods/workstreams/glance.js";
+import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "../mods/workstreams/glance.js";
 
 const modules = {
   "gpui-kit": 'export class View {}\nexport const div = () => {}, svg = () => {}',
@@ -29,6 +29,21 @@ function fixture(terminal) {
   sidebar.enqueue = (key, job) => sidebar.jobs.push({ key, job });
   return { state, sidebar };
 }
+
+test("an agent that finished on a question or parked needs you, whatever Herdr calls it", () => {
+  const glance = line => ({ labels: { "workstreams.glance": line } });
+  const asking = glance(" ❓ Want me to merge #13?");
+  const said = glance("Merged #13.");
+  for (const [status, terminal, expected] of [["done", asking, "blocked"], ["idle", asking, "blocked"], ["working", asking, "working"],
+    ["blocked", asking, "blocked"], ["done", said, "done"], ["idle", said, "idle"], ["done", { labels: {} }, "done"], ["idle", undefined, "idle"],
+    ["done", glance("🅿️ parked: pr3 waits on 1Password · needs you: 2"), "blocked"],
+    ["idle", glance("✅ done: pr8a opened · needs you: 1"), "blocked"],
+    ["done", glance("✅ done: pr8a opened · needs you: 0"), "done"],
+    ["done", glance("✅ done: pr8a opened · Needs you: 1"), "blocked"],
+    ["done", glance(`🔁 working: ${"x".repeat(150)} · needs you: 3`), "blocked"],
+    ["done", glance("✅ done: the sidebar now says needs you when an agent asks"), "done"]])
+    assert.equal(agentStatus({ status }, terminal), expected, `${status} ${JSON.stringify(terminal)}`);
+});
 
 test("published labels are preferred, including an intentionally empty glance", () => {
   assert.equal(publishedGlance({ labels: { "workstreams.glance": " ❓ Continue? " } }), "❓ Continue?");
