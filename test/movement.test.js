@@ -90,6 +90,23 @@ test("moving waits for park, preserves the original focus, and names the new tab
   assert.deepEqual(state.commands[3][1], { pane: "new-pane", name: "work" });
 });
 
+test('a confirmed edge move puts the new tab around the current target tab', async () => {
+  for (const [place, expected] of [['before', 1], ['after', 2]]) {
+    const source = space('source', null, [tab('a', 2)]), target = space('target', null, [tab('b', 1), tab('c', 1)]);
+    const state = globalThis.__movementTest = {
+      spaces: [source, target], machines: [{ name: null, layout: 'ready' }],
+      panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null, commands: [],
+      run(name, args) {
+        this.commands.push([name, args]);
+        if (name === 'terminal.park') this.panes = [];
+        if (name === 'terminal.keep') { target.tabs.push(tab('new', 1)); this.panes.push({ pane: 'new-pane', tab: 'new', terminal: 't' }); }
+      },
+    };
+    await moveTerminal('t', { space: target, tab: 'b', place }, false, null, { async sleep() {} });
+    assert.deepEqual(state.commands.find(([name]) => name === 'tab.move'), ['tab.move', { id: 'new', index: expected }]);
+  }
+});
+
 test("a newly last pane cannot be moved without confirming closure", async () => {
   const state = globalThis.__movementTest = {
     spaces: [space("source", null, [tab("a", 1)]), space("target", null, [tab("b", 1)])], machines: [{ name: null, layout: "ready" }],

@@ -81,7 +81,7 @@ It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal
 
 ![Dragging a project onto the top edge of another, and a workstream onto the middle of one](docs/drag.svg)
 
-Drag any row: a copy of it follows the pointer and the original dims. Drop on a row's top or bottom edge to reorder; a pink line shows where it lands, and a project moves with all its workstreams. Drop a space on the middle of another space to nest under it, renamed to match (`Website: Search bugs` becomes `Website: Checkout redesign: Search bugs`). Drag an agent or shell onto a space to move it there instead (see [Move windows](#move-windows)). The sidebar keeps Herdr's own space order, so a reorder sticks, and `workstreams.next` / `workstreams.prev` step through spaces as listed.
+Drag a row: a copy follows the pointer and the original dims. Drop a project or workstream on a row's top or bottom edge to reorder; a pink line shows where it lands, and a project moves with all its workstreams. Drop a space on the middle of another space to nest under it, renamed to match (`Website: Search bugs` becomes `Website: Checkout redesign: Search bugs`). Drag an agent or shell onto another row to move or reorder it (see [Move windows](#move-windows)). The sidebar keeps Herdr's space and tab order, so reordering sticks, and `workstreams.next` / `workstreams.prev` step through spaces as listed.
 
 ## Menus
 
@@ -113,7 +113,7 @@ A sidebar around 268–300 px wide works well.
 
 ## Move windows
 
-Drag an agent or terminal row onto a workstream, or onto a project header to pick a workstream in that project. You can also right-click a row or a terminal and choose **Move to workstream…**. The picker groups existing workstreams like the sidebar and can create a new one. Shell panes appear alongside orchestrators so they can be moved too; subagents remain hidden.
+Drag an agent or shell onto a workstream or the middle of one of its agent or shell rows to move it there, or onto a project header to pick a workstream in that project. Drop on the top or bottom edge of an agent or shell to put its tab before or after that row's tab; in the same tab, the two panes swap places. A move to another workstream asks for confirmation and puts the new tab at the chosen edge. You can also right-click a row or a terminal and choose **Move to workstream…**. The picker groups existing workstreams like the sidebar and can create a new one. Shell panes appear alongside orchestrators so they can be moved too; subagents remain hidden.
 
 The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source workstream, so the dialog asks before doing so. A source that closes cannot be restored as the shown space.
 
