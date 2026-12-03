@@ -3,7 +3,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
 import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
-import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullSummary, sshHost, stackFor, unfiledStale } from "./pulls.js";
+import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullSummary, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
 import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
@@ -1078,7 +1078,8 @@ export default class Workstreams extends View {
     return this.terminalControls(row, pane.terminal, label);
   }
 
-  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0, sink = [], inbox = null) {
+  // `list` draws the PRs tab: one row per PR instead of chips, never a summary line.
+  pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0, sink = [], inbox = null, list = false) {
     const linked = linkedPulls(item?.note);
     const repos = new Map();
     if (inbox) repos.set(repoKey(inbox.repo), { repo: inbox.repo, branches: new Set(), links: [] });
@@ -1134,7 +1135,7 @@ export default class Workstreams extends View {
         sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count });
       }
       if (draw && pulls.length) {
-        const scope = inbox ? "no-workstream" : targetSpace ?? `project-${project.name}`, rowKey = `${scope}-${key}`;
+        const scope = `${list ? "prs-" : ""}${inbox ? "no-workstream" : targetSpace ?? `project-${project.name}`}`, rowKey = `${scope}-${key}`;
         const heads = new Map();
         for (const pr of available) if (pr.headRefName && (!inbox || pr.state === "OPEN")) {
           if (!heads.has(pr.headRefName)) heads.set(pr.headRefName, new Set());
@@ -1147,11 +1148,11 @@ export default class Workstreams extends View {
         const stages = { individual: [], folded: [], archived: [] }, now = Date.now();
         for (const pr of pulls) stages[inbox && unfiledStale(pr, now) ? "archived" : pullStage(pr, now)].push(pr);
         // Only current open PRs make a stack big; archived unfiled PRs stay in their archive.
-        const large = stages.individual.filter(pr => pr.state === "OPEN" || pr.state === "UNKNOWN").length > 6;
+        const large = !list && stages.individual.filter(pr => pr.state === "OPEN" || pr.state === "UNKNOWN").length > 6;
         const expandedKey = JSON.stringify([scope, key]);
         const expanded = foldKeys(shared("workstreams.pullsExpanded")).has(expandedKey);
         const open = pr => { if (/^https:\/\/github\.com\//i.test(pr.url ?? "")) exec("open", ["--", pr.url]).catch(() => {}); };
-        const controls = (element, pr) => element.on_click(() => open(pr)).on_mouse_down("right", (_e, cx) => {
+        const controls = (element, pr) => element.on_click(() => this.terminalClick(() => open(pr))).on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           const placement = overrides[pullKey(info.repo, pr.number)];
           const space = targetSpace ? item.space : null;
@@ -1179,7 +1180,15 @@ export default class Workstreams extends View {
           ...(stages.folded.length ? [groupChip("folded", "✅")] : []),
           ...(stages.archived.length ? [groupChip("archived", "🗄")] : []),
         ];
-        if (large) {
+        if (list) {
+          for (const pr of stages.individual) rows.push(controls(h_flex().id(`pull-row-${rowKey}-${pr.number}`).pl(28 + 12 * depth).pr(8).py(3).gap(6)
+            .flex_none().items_center().rounded(6).text_size(12).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).tooltip(tip(pr))
+            .child(div().w(16).flex_none().child(icon(pr)))
+            .child(div().flex_none().text_color(t.muted).child(pullLabel(pr)))
+            .child(div().flex_1().min_w(0).truncate().child(pr.title ?? ""))
+            .child(div().flex_none().text_size(10.5).text_color(t.dim).child(pullWaiting(icon(pr)))), pr));
+          if (groups().length) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).py(2).gap(4).flex_none().children(groups()));
+        } else if (large) {
           const summary = pullSummary(inbox ? stages.individual : pulls, threads, stacked);
           rows.push(h_flex().id(`pull-summary-row-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_none().items_center()
             .child(div().id(`pull-summary-${rowKey}`).flex_1().min_w(0).truncate().text_size(10.5).text_color(t.muted).cursor_pointer().tooltip(summary)
@@ -1190,7 +1199,7 @@ export default class Workstreams extends View {
                 cx.notify();
               }).child(summary)).children(groups()));
         }
-        if (!large || expanded) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
+        if (!list && (!large || expanded)) rows.push(h_flex().id(`pulls-${rowKey}`).pl(28 + 12 * depth).pr(8).pb(4).gap(4).flex_wrap().flex_none()
           .children(stages.individual.map(chip)).children(large ? [] : groups()));
         for (const stage of ["folded", "archived"]) {
           if (!lists.has(listKey(stage)) || !stages[stage].length) continue;
@@ -1211,6 +1220,24 @@ export default class Workstreams extends View {
     if (draw && error) rows.push(div().pl(28 + 12 * depth).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
       .tooltip(error).child("GitHub PRs unavailable"));
     return rows;
+  }
+
+  // The PRs tab's project (or task) header; clicking it goes to its main space.
+  prsGroupRow(group, t) {
+    const space = group.tasks ? group.items[0]?.space : mainItem(group)?.space;
+    return h_flex().id(`prs-group-${space?.id ?? group.name}`).h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7)
+      .text_size(20).line_height("26px").font_black().text_color(t.accent)
+      .when(Boolean(space), el => el.cursor_pointer().hover(s => s.bg(t.hover)).tooltip(space.name)
+        .on_click(() => this.terminalClick(() => run("space.select", { id: space.id }))))
+      .child(div().flex_1().min_w(0).truncate().child(group.tasks ? space?.name ?? group.name : group.name));
+  }
+
+  prsSpaceRow(entry, t) {
+    const space = entry.item.space;
+    return h_flex().id(`prs-space-${space.id}`).h(30).pl(8 + 12 * entry.depth).pr(8).flex_none().items_center().rounded(8).cursor_pointer()
+      .text_size(15).font_bold().text_color(t.ansi5 ?? t.accent).hover(s => s.bg(t.hover)).tooltip(space.name)
+      .on_click(() => this.terminalClick(() => run("space.select", { id: space.id })))
+      .child(div().flex_1().min_w(0).truncate().child(entry.item.label));
   }
 
   render(cx) {
@@ -1289,6 +1316,8 @@ export default class Workstreams extends View {
     }
     const orderedGroups = sortGroups(groups.flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]), ss);
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+    // The rail has no room for tabs, so it always shows Projects.
+    const prsTab = !rail && shared("workstreams.tab") === "prs";
     const displayed = [];
     const order = [];
     const rows = [];
@@ -1329,13 +1358,15 @@ export default class Workstreams extends View {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const main = mainItem(group);
       const entries = treeOrder(group, folded, expanded);
+      // The PRs tab lists every placed PR under its project and workstream, folded or not.
+      const section = [];
       if (project && !main) {
-        const closed = folded.has(projectLabel(group.name));
-        if (!rail || entries.length) rows.push(this.projectRow(group, closed, t, rail));
+        const closed = folded.has(projectLabel(group.name)), shown = prsTab || (!rail && !closed);
+        if (!prsTab && (!rail || entries.length)) rows.push(this.projectRow(group, closed, t, rail));
         if (after === `group:${group.name}`) pending = 0;
         const pulls = [], tickets = [];
-        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !rail && !closed, !rail && !closed, 0, tickets));
-        rows.push(...this.pullRows(group.projectNote ? { note: group.projectNote } : null, [], t, visible && !rail && !closed, needsYou, !rail && !closed, allLocations, orchestrators, all, project, pullOverrides, 0, pulls));
+        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !prsTab && !rail && !closed, !prsTab && !rail && !closed, 0, tickets));
+        (prsTab ? section : rows).push(...this.pullRows(group.projectNote ? { note: group.projectNote } : null, [], t, visible && shown, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, 0, pulls, null, prsTab));
         collectPlaced(pulls);
         snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls, tickets });
       }
@@ -1348,13 +1379,14 @@ export default class Workstreams extends View {
         const pullItem = !projectNote || item.note === projectNote ? item : { ...item, note: item.note
           ? { ...item.note, links: [...(item.note.links ?? []), ...(projectNote.links ?? [])] } : projectNote };
         const pulls = [], tickets = [], projectPulls = [];
-        const pullRows = this.pullRows(pullItem, locations, t, visible && !rail && !hidden && !closed, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, pulls);
+        const shown = prsTab || (!rail && !hidden), fresh = visible && (prsTab || (!rail && !hidden && !closed));
+        const pullRows = this.pullRows(pullItem, locations, t, fresh, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, depth, pulls, null, prsTab);
         const projectPullRows = project && depth === 0
-          ? this.pullRows(null, [], t, visible && !rail && !hidden && !closed, needsYou, !rail && !hidden, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls) : [];
+          ? this.pullRows(null, [], t, fresh, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls, null, prsTab) : [];
         collectPlaced(pulls);
         collectPlaced(projectPulls);
         if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
-        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${item.space.id}`, t, visible && !rail && !hidden && !closed, !rail && !hidden, depth, tickets);
+        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${item.space.id}`, t, visible && !prsTab && !rail && !hidden && !closed, !prsTab && !rail && !hidden, depth, tickets);
         const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];
         snapshot.workstreams.push({
           space: item.space.id, name: item.space.name, label: depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label,
@@ -1368,6 +1400,14 @@ export default class Workstreams extends View {
           pulls, tickets,
         });
         order.push({ id: item.space.id, hidden });
+        if (prsTab) {
+          // Herdr's agent order is the Projects order, whichever tab is showing.
+          if (!hidden) displayed.push(...members.map(agent => agent.address));
+          const found = [...pullRows, ...projectPullRows];
+          if (found.length && depth > 0) section.push(this.prsSpaceRow(entry, t));
+          section.push(...found);
+          continue;
+        }
         if (hidden) continue;
         const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
@@ -1420,6 +1460,7 @@ export default class Workstreams extends View {
         rows.push(...ticketRows, ...pullRows, ...projectPullRows);
       }
       flush();
+      if (section.length) rows.push(this.prsGroupRow(group, t), ...section);
     }
     const unfiled = [];
     let unfiledCount = 0;
@@ -1442,10 +1483,11 @@ export default class Workstreams extends View {
     for (const group of unfiled.sort((a, b) => a.repo.localeCompare(b.repo))) {
       const draw = !rail && !inboxClosed;
       if (draw) rows.push(div().id(`unfiled-repo-${repoKey(group.repo)}`).pl(28).pr(8).pt(3).pb(3).text_size(13).font_bold().text_color(t.muted).child(group.repo.split("/")[1]));
-      rows.push(...this.pullRows(null, [], t, false, needsYou, draw, allLocations, orchestrators, all, null, pullOverrides, 0, [], group));
+      rows.push(...this.pullRows(null, [], t, false, needsYou, draw, allLocations, orchestrators, all, null, pullOverrides, 0, [], group, prsTab));
     }
     if (!rail && !inboxClosed && searchError) rows.push(div().id("unfiled-error").pl(28).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
       .tooltip(searchError).child("GitHub PRs unavailable"));
+    if (prsTab && !rows.length) rows.push(div().id("prs-empty").px(8).py(6).text_size(12).text_color(t.dim).child("No pull requests"));
     this.sidebarOrder = order;
     if (!checking()) this.snapshot = `${JSON.stringify(snapshot, null, 2)}\n`;
     const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
@@ -1453,6 +1495,13 @@ export default class Workstreams extends View {
     if (!checking()) setAgentOrder(displayed);
     const button = (id, text, tip, action) => div().id(id).h(26).px(5).flex_none().flex().items_center().justify_center().rounded(6)
       .text_size(11).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(action).child(text);
+    const tab = (id, text) => {
+      const selected = (id === "prs") === prsTab;
+      return div().id(`tab-${id}`).h(24).px(7).flex_none().flex().items_center().rounded(6).text_size(11.5).cursor_pointer()
+        .text_color(selected ? t.foreground : t.dim).when(selected, el => el.bg(t.selected))
+        .when(!selected, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)))
+        .on_click((_event, cx) => { if (!selected) { setShared("workstreams.tab", id); cx?.notify(); } }).child(text);
+    };
     // Event positions and bounds are window px; layout lengths are divided by zoom.
     const zoom = Number(settings()?.zoom) || 1;
     return v_flex().id("root").relative().track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
@@ -1462,10 +1511,10 @@ export default class Workstreams extends View {
       .on_mouse_down_out((_event, cx) => this.cancelDrag(cx))
       .on_key_down((event, cx) => { if (event.key === "escape" && this.drag?.moving) { this.cancelDrag(cx); cx.stop_propagation(); } })
       .on_size_change((size, cx) => { this.width = size.width; if (rail !== (size.width < 160)) cx.notify(); })
-      .child(h_flex().h(31).pl(rail ? 0 : 16).pr(rail ? 0 : 10).flex_none().items_center().gap(2)
-        .when(!rail, el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Workstreams")))
+      .child(h_flex().h(31).pl(rail ? 0 : 9).pr(rail ? 0 : 10).flex_none().items_center().gap(2)
+        .when(!rail, el => el.child(h_flex().id("tabs").flex_1().min_w(0).gap(2).items_center().child(tab("projects", "Projects")).child(tab("prs", "PRs"))))
         .when(rail, el => el.justify_center())
-        .child(button("github", rail ? "P" : "PRs", "Open GitHub pull requests", () => run("mod.open", { name: "github" })))
+        .child(button("github", rail ? "G" : "GitHub", "Open the GitHub popup (⌘G)", () => run("mod.open", { name: "github" })))
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))
       // Herdr puts the rail's expand button in its agents list, which this sidebar replaces.

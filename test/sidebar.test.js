@@ -1253,3 +1253,120 @@ test('the inbox header ignores the click that ends a drag, and its error folds a
   assert.equal(findElement(root, 'unfiled-error'), null);
   assert.ok(findElement(root, 'no-workstream'));
 });
+
+const listIds = root => [...findElement(root, 'workstream-list').children].map(node => node.id);
+
+test('the header switches between Projects and PRs and keeps the choice in shared state', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 17).getTime();
+  try {
+    const { state, view, render } = pullFixture([
+      { number: 1, title: 'PR#1: first', state: 'OPEN', headRefName: 'one', baseRefName: 'main', reviewDecision: 'REVIEW_REQUIRED', url: 'https://github.com/a/b/pull/1' },
+      { number: 2, title: 'Second', state: 'MERGED', mergedAt: new Date(2026, 11, 1, 17).toISOString(), url: 'https://github.com/a/b/pull/2' },
+    ]);
+    let root = render();
+    assert.equal(findElement(root, 'github').children[0], 'GitHub');
+    assert.deepEqual(findElement(root, 'tab-projects').styles.bg, ['selected']);
+    assert.ok(findElement(root, 'pull-s-a/b-1'));
+    findElement(root, 'tab-projects').handlers.on_click({}, cx);
+    assert.equal(state.shared['workstreams.tab'], undefined, 'the selected tab does nothing');
+    findElement(root, 'tab-prs').handlers.on_click({}, cx);
+    assert.equal(state.shared['workstreams.tab'], 'prs');
+    root = render();
+    assert.deepEqual(findElement(root, 'tab-prs').styles.bg, ['selected']);
+    assert.equal(findElement(root, 'space-s'), null);
+    assert.equal(findElement(root, 'pull-s-a/b-1'), null);
+    assert.deepEqual(listIds(root), ['prs-group-s', 'pull-row-prs-s-a/b-1', 'pulls-prs-s-a/b']);
+    assert.deepEqual([...findElement(root, 'pull-row-prs-s-a/b-1').children].map(child => child.children[0]), ['👀', '1', 'PR#1: first', 'review']);
+    // The merged PR keeps the chips' aging: two working days old, so it sits in ✅.
+    assert.equal(findElement(root, 'pull-folded-prs-s-a/b').children[0], '✅ 1');
+    findElement(root, 'pull-folded-prs-s-a/b').handlers.on_click({}, cx);
+    assert.ok(findElement(render(), 'pull-list-prs-s-a/b-2'));
+    // The rail has no room for tabs and keeps showing Projects.
+    view.width = 80;
+    root = render();
+    assert.equal(findElement(root, 'tab-prs'), null);
+    assert.ok(findElement(root, 'space-s'));
+    assert.equal(findElement(root, 'github').children[0], 'G');
+    view.width = 300;
+    findElement(render(), 'tab-projects').handlers.on_click({}, cx);
+    assert.equal(state.shared['workstreams.tab'], 'projects');
+    assert.ok(findElement(render(), 'pull-s-a/b-1'));
+  } finally { Date.now = originalNow; }
+});
+
+test('the PRs tab places every PR where Projects does, once, with No workstream at the bottom', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 12).getTime();
+  try {
+    const { state, view, render } = inboxFixture([
+      { id: 'p', name: 'P', machine: null, tabs: [] },
+      { id: 'c', name: 'P: child', machine: null, tabs: [] },
+      { id: 't', name: 'Task', machine: null, tabs: [] },
+    ]);
+    // P is folded, which hides its child workstream in Projects; #3 is moved to the task.
+    state.shared['workstreams.collapsed'] = ['P'];
+    state.shared['workstreams.prs'] = { 'a/b#3': { space: 't' } };
+    view.notes = [
+      { path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/2'] },
+      { path: '/child.md', file: 'child', spaces: ['P: child'], links: ['https://github.com/a/b/pull/1', 'https://github.com/a/b/pull/3'] },
+    ];
+    const prs = Array.from({ length: 5 }, (_, index) => searchPull(index + 1));
+    view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+    view.searchPulls.set('first', searchRecord(prs));
+    let root = render();
+    const placement = JSON.parse(view.snapshot);
+    assert.equal(findElement(root, 'pull-c-a/b-1'), null, 'Projects hides the folded child and its PRs');
+    assert.deepEqual([4, 5].map(number => Boolean(findElement(root, `pull-no-workstream-a/b-${number}`))), [true, true]);
+    state.shared['workstreams.tab'] = 'prs';
+    root = render();
+    assert.deepEqual(JSON.parse(view.snapshot), placement);
+    const ids = listIds(root);
+    assert.deepEqual(ids, ['prs-group-p', 'pull-row-prs-p-a/b-2', 'prs-space-c', 'pull-row-prs-c-a/b-1', 'prs-group-t', 'pull-row-prs-t-a/b-3',
+      'no-workstream', 'unfiled-repo-a/b', 'pull-row-prs-no-workstream-a/b-4', 'pull-row-prs-no-workstream-a/b-5']);
+    for (const workstream of placement.workstreams) {
+      assert.deepEqual(ids.filter(id => id.startsWith(`pull-row-prs-${workstream.space}-`)).map(id => Number(id.split('-').pop())),
+        workstream.pulls.map(pr => pr.number));
+    }
+    assert.equal(findElement(root, 'no-workstream').children[2].children[0], '2');
+  } finally { Date.now = originalNow; }
+});
+
+test('PRs tab rows open on GitHub, ignore the click that ends a drag, and share the chip menu', () => {
+  const { state, view, render } = pullFixture([{ number: 7, title: 'Seven', state: 'OPEN', headRefName: 'x', baseRefName: 'main', url: 'https://github.com/a/b/pull/7' }]);
+  state.shared['workstreams.tab'] = 'prs';
+  const root = render();
+  assertPullActionIds(findElement(root, 'workstream-list'));
+  const calls = [];
+  state.exec = async (...args) => { calls.push(args); return { code: 0, stdout: '', stderr: '' }; };
+  const row = findElement(root, 'pull-row-prs-s-a/b-7');
+  view.suppressClick = true;
+  row.handlers.on_click();
+  assert.equal(calls.length, 0);
+  assert.equal(view.suppressClick, false);
+  row.handlers.on_click();
+  assert.deepEqual(calls[0], ['open', ['--', 'https://github.com/a/b/pull/7']]);
+  let dialog;
+  view.openDialog = (kind, args) => { dialog = { kind, args }; };
+  row.handlers.right({}, { stop_propagation() {} });
+  assert.equal(dialog.kind, 'pull');
+  assert.equal(dialog.args.pr.number, 7);
+  assert.equal(dialog.args.space.id, 's');
+  findElement(root, 'prs-group-s').handlers.on_click();
+  assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 's' } });
+});
+
+test('the Dock badge counts each PR once, whichever tab is showing', () => {
+  const pr = (number, fields) => ({ number, title: `Pull ${number}`, state: 'OPEN', headRefName: `b${number}`, baseRefName: 'main', url: `https://github.com/a/b/pull/${number}`, ...fields });
+  const { state, view, render } = pullFixture([pr(1), pr(2, { reviewDecision: 'CHANGES_REQUESTED' }), pr(3)]);
+  view.repos['a/b'].threads[1] = 2;
+  render();
+  assert.equal(state.badge, '2');
+  for (const tab of ['prs', 'projects', 'prs']) {
+    state.shared['workstreams.tab'] = tab;
+    render();
+    assert.equal(state.badge, '2', tab);
+  }
+  const root = render();
+  assert.equal(findElement(root, 'pull-row-prs-s-a/b-1').children[3].children[0], 'you');
+});

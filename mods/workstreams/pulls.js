@@ -105,6 +105,10 @@ export function pullLabel(pr) {
   return pr.title?.match(/\bPR#\s*([0-9]+[a-z0-9.]*)/i)?.[1] ?? `#${pr.number}`;
 }
 
+// Who a PR is waiting on, from its icon, for the PRs tab's rows.
+const WAITING = { "✅": "merged", "✍️": "you", "✏️": "draft", "🔴": "CI", "👀": "review", "✓": "approved", "⛓": "PR below", "×": "closed" };
+export const pullWaiting = icon => WAITING[icon] ?? "";
+
 // Count elapsed time on local weekdays, including daylight-saving transitions.
 function workingMilliseconds(from, to, limit = Infinity) {
   let current = new Date(from).getTime(), end = new Date(to).getTime(), total = 0;

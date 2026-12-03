@@ -13,11 +13,13 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
-- **PR chips** show a workstream's stack, found from its branches and its linked note. A chip shows the stack position from the title, or the PR number. Click one to open it on GitHub; the **PRs** button opens the Herdr GitHub mod.
+- **PR chips** show a workstream's stack, found from its branches and its linked note. A chip shows the stack position from the title, or the PR number. Click one to open it on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 - A workstream with more than 6 open PRs shows a summary line instead, like `18 open · 6 approved · 12 waiting on the PR below`; click it to show the chips. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96. Click a count to see its PRs. Weekends don't count toward their age.
 - **Ticket chips** sit above the PR chips: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
 **No workstream** at the bottom is an inbox for your open PRs that aren't on a workstream or project yet. Right-click a chip to file it; PRs not updated in more than 14 days sit in that repo's archive instead.
+
+**The PRs tab**, next to **Projects** at the top, lists the same PRs on their own: each project, then each workstream, then one row per PR with its icon, stack position, title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). It shows the PRs of folded workstreams too, and never shortens a big stack to a summary line. Merged PRs fold into `✅ N` and `🗄 N` as they do on the chips, and No workstream stays at the bottom. Click a row to open the PR on GitHub, or right-click it for the chip's menu; click a header to go to that space. The sidebar remembers which tab you picked. The rail has no tabs and always shows Projects.
 
 Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
 
