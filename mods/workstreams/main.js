@@ -1004,8 +1004,14 @@ export default class Workstreams extends View {
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name });
+        this.spaceMenu(entry, project);
       });
+  }
+
+  // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
+  spaceMenu(entry, project, goTo = null) {
+    const space = entry.item.space;
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name, ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, PRs).
@@ -1227,24 +1233,50 @@ export default class Workstreams extends View {
     return rows;
   }
 
-  // The PRs tab's project (or task) header; clicking it goes to its main space.
-  prsGroupRow(group, t) {
-    const space = group.tasks ? group.items[0]?.space : mainItem(group)?.space;
-    return h_flex().id(`prs-group-${space?.id ?? group.name}`).h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7)
-      .text_size(20).line_height("26px").font_black().text_color(t.accent)
-      .when(Boolean(space), el => el.cursor_pointer().hover(s => s.bg(t.hover)).tooltip(space.name)
-        .on_mouse_down("left", () => { this.suppressClick = false; })
-        .on_click(() => this.terminalClick(() => run("space.select", { id: space.id }))))
-      .child(div().flex_1().min_w(0).truncate().child(group.tasks ? space?.name ?? group.name : group.name));
+  togglePrsFold(key) {
+    const keys = foldKeys(shared("workstreams.prsCollapsed"));
+    if (keys.has(key)) keys.delete(key); else keys.add(key);
+    setShared("workstreams.prsCollapsed", [...keys]);
   }
 
-  prsSpaceRow(entry, t) {
-    const space = entry.item.space;
-    return h_flex().id(`prs-space-${space.id}`).h(30).pl(8 + 12 * entry.depth).pr(8).flex_none().items_center().rounded(8).cursor_pointer()
-      .text_size(15).font_bold().text_color(t.ansi5 ?? t.accent).hover(s => s.bg(t.hover)).tooltip(space.name)
+  // Open PRs, and how many wait on you, so a folded header still says what needs you.
+  prsCounts(counts, t) {
+    return h_flex().flex_none().gap(6).items_center().text_size(12)
+      .child(div().child(String(counts.open)))
+      .when(counts.you > 0, el => el.child(div().text_color(stateColor(t, "blocked")).child(`✍️ ${counts.you}`)));
+  }
+
+  prsTip(counts) {
+    return `${counts.open} open${counts.you ? ` · ${counts.you} waiting on you` : ""}`;
+  }
+
+  // The PRs tab's project (or task) header: a click folds it, right-click is its space's menu.
+  prsGroupRow(group, key, entry, project, closed, counts, t) {
+    const space = entry?.item.space;
+    return h_flex().id(`prs-group-${space?.id ?? group.name}`).h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
+      .hover(s => s.bg(t.hover)).text_size(20).line_height("26px").font_black().text_color(t.accent).tooltip(this.prsTip(counts))
       .on_mouse_down("left", () => { this.suppressClick = false; })
-      .on_click(() => this.terminalClick(() => run("space.select", { id: space.id })))
-      .child(div().flex_1().min_w(0).truncate().child(entry.item.label));
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        if (entry) this.spaceMenu(entry, group.tasks ? null : project, { label: group.tasks ? "Go to task" : "Go to project", id: space.id });
+        else this.openDialog("project", { project });
+      })
+      .on_click(() => this.terminalClick(() => this.togglePrsFold(key)))
+      .child(svg(`mods/workspace-chrome/chevron-${closed ? "right" : "down"}.svg`).size(15).flex_none())
+      .child(div().flex_1().min_w(0).truncate().child(group.tasks ? space?.name ?? group.name : group.name))
+      .child(this.prsCounts(counts, t));
+  }
+
+  prsSpaceRow(entry, closed, counts, t) {
+    const space = entry.item.space;
+    return h_flex().id(`prs-space-${space.id}`).h(30).pl(8 + 12 * entry.depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+      .text_size(15).font_bold().text_color(t.ansi5 ?? t.accent).hover(s => s.bg(t.hover)).tooltip(this.prsTip(counts))
+      .on_mouse_down("left", () => { this.suppressClick = false; })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.spaceMenu(entry, null, { label: "Go to workstream", id: space.id }); })
+      .on_click(() => this.terminalClick(() => this.togglePrsFold(`space:${space.id}`)))
+      .child(svg(`mods/workspace-chrome/chevron-${closed ? "right" : "down"}.svg`).size(15).flex_none())
+      .child(div().flex_1().min_w(0).truncate().child(entry.item.label))
+      .child(this.prsCounts(counts, t));
   }
 
   render(cx) {
@@ -1361,19 +1393,34 @@ export default class Workstreams extends View {
       pending = null;
     };
     const snapshot = { workstreams: [], projects: [] };
+    // The PRs tab folds on its own key, so folding in one tab leaves the other alone.
+    const prsFolded = foldKeys(shared("workstreams.prsCollapsed"));
+    const tally = (pulls, into = { open: 0, you: 0 }) => {
+      for (const pr of pulls) if (pr.state !== "✅" && pr.state !== "×") {
+        into.open++;
+        if (needsYou.has(`${repoKey(pr.repo)}#${pr.number}`)) into.you++;
+      }
+      return into;
+    };
     for (const group of orderedGroups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const main = mainItem(group);
       const entries = treeOrder(group, folded, expanded);
-      // The PRs tab lists every placed PR under its project and workstream, folded or not.
-      const section = [];
+      // The PRs tab lists every placed PR under its project and workstream, whatever Projects folds.
+      const section = [], counts = { open: 0, you: 0 };
+      const head = group.tasks ? entries.find(entry => entry.depth === 0) : main && entries.find(entry => entry.item === main);
+      const groupKey = head ? `space:${head.item.space.id}` : projectLabel(group.name);
+      let listed = false;
       if (project && !main) {
         const closed = folded.has(projectLabel(group.name)), shown = prsTab || (!rail && !closed);
         if (!prsTab && (!rail || entries.length)) rows.push(this.projectRow(group, closed, t, rail));
         if (after === `group:${group.name}`) pending = 0;
         const pulls = [], tickets = [];
         rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !prsTab && !rail && !closed, !prsTab && !rail && !closed, 0, tickets));
-        (prsTab ? section : rows).push(...this.pullRows(group.projectNote ? { note: group.projectNote } : null, [], t, visible && shown, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, 0, pulls, null, prsTab));
+        const found = this.pullRows(group.projectNote ? { note: group.projectNote } : null, [], t, visible && shown, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, 0, pulls, null, prsTab);
+        (prsTab ? section : rows).push(...found);
+        listed = found.length > 0;
+        tally(pulls, counts);
         collectPlaced(pulls);
         snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls, tickets });
       }
@@ -1411,8 +1458,13 @@ export default class Workstreams extends View {
           // Herdr's agent order is the Projects order, whichever tab is showing.
           if (!hidden) displayed.push(...members.map(agent => agent.address));
           const found = [...pullRows, ...projectPullRows];
-          if (found.length && depth > 0) section.push(this.prsSpaceRow(entry, t));
-          section.push(...found);
+          tally(pulls, counts);
+          tally(projectPulls, counts);
+          if (!found.length) continue;
+          listed = true;
+          if (depth === 0) { section.push(...found); continue; }
+          const shut = prsFolded.has(`space:${item.space.id}`);
+          section.push(this.prsSpaceRow(entry, shut, tally(pulls), t), ...(shut ? [] : found));
           continue;
         }
         if (hidden) continue;
@@ -1467,7 +1519,10 @@ export default class Workstreams extends View {
         rows.push(...ticketRows, ...pullRows, ...projectPullRows);
       }
       flush();
-      if (section.length) rows.push(this.prsGroupRow(group, t), ...section);
+      if (prsTab && listed) {
+        const shut = prsFolded.has(groupKey);
+        rows.push(this.prsGroupRow(group, groupKey, head, project, shut, counts, t), ...(shut ? [] : section));
+      }
     }
     const unfiled = [];
     let unfiledCount = 0;
@@ -1478,20 +1533,26 @@ export default class Workstreams extends View {
       unfiled.push({ ...group, unfiled: pulls });
     }
     const searchError = [...(this.searchPulls ?? new Map()).values()].find(record => record.error)?.error;
-    const inboxClosed = folded.has(UNFILED_FOLD);
-    if (!rail && (unfiled.length || searchError)) {
-      rows.push(h_flex().id("no-workstream").h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
-        .hover(s => s.bg(t.hover)).text_size(20).line_height("26px").font_black().text_color(t.accent)
-        .on_click(() => this.terminalClick(() => this.setFold(UNFILED_FOLD, !inboxClosed)))
-        .child(svg(`mods/workspace-chrome/chevron-${inboxClosed ? "right" : "down"}.svg`).size(15).flex_none())
-        .child(div().flex_1().min_w(0).truncate().child("No workstream"))
-        .child(div().text_size(12).child(String(unfiledCount))));
-    }
+    const inboxClosed = (prsTab ? prsFolded : folded).has(UNFILED_FOLD);
+    const inboxRows = [], inboxPulls = [];
     for (const group of unfiled.sort((a, b) => a.repo.localeCompare(b.repo))) {
       const draw = !rail && !inboxClosed;
-      if (draw) rows.push(div().id(`unfiled-repo-${repoKey(group.repo)}`).pl(28).pr(8).pt(3).pb(3).text_size(13).font_bold().text_color(t.muted).child(group.repo.split("/")[1]));
-      rows.push(...this.pullRows(null, [], t, false, needsYou, draw, allLocations, orchestrators, all, null, pullOverrides, 0, [], group, prsTab));
+      if (draw) inboxRows.push(div().id(`unfiled-repo-${repoKey(group.repo)}`).pl(28).pr(8).pt(3).pb(3).text_size(13).font_bold().text_color(t.muted).child(group.repo.split("/")[1]));
+      inboxRows.push(...this.pullRows(null, [], t, false, needsYou, draw, allLocations, orchestrators, all, null, pullOverrides, 0, inboxPulls, group, prsTab));
     }
+    if (!rail && (unfiled.length || searchError)) {
+      // Stale unfiled PRs never need you, so they aren't in needsYou and don't count here.
+      const waiting = prsTab ? tally(inboxPulls).you : 0;
+      rows.push(h_flex().id("no-workstream").h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
+        .hover(s => s.bg(t.hover)).text_size(20).line_height("26px").font_black().text_color(t.accent)
+        .on_mouse_down("left", () => { this.suppressClick = false; })
+        .on_click(() => this.terminalClick(() => prsTab ? this.togglePrsFold(UNFILED_FOLD) : this.setFold(UNFILED_FOLD, !inboxClosed)))
+        .child(svg(`mods/workspace-chrome/chevron-${inboxClosed ? "right" : "down"}.svg`).size(15).flex_none())
+        .child(div().flex_1().min_w(0).truncate().child("No workstream"))
+        .child(div().text_size(12).child(String(unfiledCount)))
+        .when(waiting > 0, el => el.child(div().text_size(12).text_color(stateColor(t, "blocked")).child(`✍️ ${waiting}`))));
+    }
+    rows.push(...inboxRows);
     if (!rail && !inboxClosed && searchError) rows.push(div().id("unfiled-error").pl(28).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
       .tooltip(searchError).child("GitHub PRs unavailable"));
     if (prsTab && !rows.length) rows.push(div().id("prs-empty").px(8).py(6).text_size(12).text_color(t.dim).child("No pull requests"));
