@@ -873,11 +873,28 @@ export default class Workstreams extends View {
   }
 
   dropTarget(element, target) {
-    const selected = this.validDrop(target) && this.drag?.moving && this.hoveredDrop?.key === target.key;
+    const selected = this.drag?.moving && this.hoveredDrop?.key === target.key && this.validDrop(target);
     const place = selected ? this.hoveredDrop.place ?? "into" : null;
-    const nests = () => Boolean(this.drag?.terminal && (!target.terminal
-      || terminalSource(this.drag.terminal, panes(), spaces()).space?.id !== terminalSource(target.terminal, panes(), spaces()).space?.id))
-      || Boolean(this.drag?.space && target.space && reparentName(this.drag.space, target.space, this.drag.parent));
+    const nests = () => {
+      if (this.drag?.terminal) {
+        if (!target.terminal) return true;
+        const allPanes = panes(), all = spaces();
+        return terminalSource(this.drag.terminal, allPanes, all).space?.id !== terminalSource(target.terminal, allPanes, all).space?.id;
+      }
+      return Boolean(this.drag?.space && target.space && reparentName(this.drag.space, target.space, this.drag.parent));
+    };
+    const edgeAllowed = place => {
+      if (!target.terminal || !target.tabPanes) return true;
+      const allPanes = panes();
+      const source = allPanes.find(pane => pane.terminal === this.drag.terminal);
+      const destination = allPanes.find(pane => pane.terminal === target.terminal);
+      if (!source || !destination) return false;
+      const over = target.tabPanes.indexOf(destination.pane);
+      if (over < 0) return false;
+      if (source.tab !== destination.tab) return place === "before" ? over === 0 : over === target.tabPanes.length - 1;
+      const from = target.tabPanes.indexOf(source.pane);
+      return from >= 0 && over >= 0 && (place === "before" ? from === over + 1 : from + 1 === over);
+    };
     const update = (event, cx) => {
       if (!this.drag?.moving) return;
       if (!this.validDrop(target)) {
@@ -886,8 +903,9 @@ export default class Workstreams extends View {
       }
       const fraction = event.local_position.y / event.bounds.height;
       const sibling = this.siblings(target) || Boolean(this.drag.terminal && target.terminal);
-      const next = sibling && fraction < 0.3 ? "before" : sibling && fraction > 0.7 ? "after"
+      let next = sibling && fraction < 0.3 ? "before" : sibling && fraction > 0.7 ? "after"
         : nests() ? "into" : target.terminal ? null : fraction < 0.5 ? "before" : "after";
+      if ((next === "before" || next === "after") && !edgeAllowed(next)) next = null;
       if (!next) {
         if (this.hoveredDrop) { this.hoveredDrop = null; cx.notify(); }
         return;
@@ -971,7 +989,9 @@ export default class Workstreams extends View {
       if (source.space.id === destination.space.id) {
         if (target.place !== "before" && target.place !== "after") return;
         if (source.tab.id === destination.tab.id) {
-          run("pane.swap", { pane: source.pane.pane, target: destination.pane.pane });
+          const from = target.tabPanes?.indexOf(source.pane.pane) ?? -1, over = target.tabPanes?.indexOf(destination.pane.pane) ?? -1;
+          if (from >= 0 && over >= 0 && (target.place === "before" ? from === over + 1 : from + 1 === over))
+            run("pane.swap", { pane: source.pane.pane, target: destination.pane.pane });
           return;
         }
         const tabs = source.space.tabs, from = tabs.findIndex(tab => tab.id === source.tab.id), over = tabs.findIndex(tab => tab.id === destination.tab.id);
@@ -1078,8 +1098,8 @@ export default class Workstreams extends View {
     return stripTitleTag(terminal?.name || agent.pane_name || agent.title || agent.program?.name || agent.address);
   }
 
-  // A space's only agent sits right under its title, without a row or glance line of its own.
-  soloAgentRow(agent, terminal, t, depth = 0) {
+  // A space's only agent shows as a small line, without a status or glance row of its own.
+  soloAgentRow(agent, terminal, t, depth = 0, tabPanes = null) {
     const label = this.agentLabel(agent, terminal);
     const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
     const row = this.terminalControls(h_flex().id(`agent-${agent.address}`).h(20).pl(29 + 12 * depth).pr(8).mb(2).flex_none().items_center().rounded(6).cursor_pointer()
@@ -1087,10 +1107,10 @@ export default class Workstreams extends View {
       .tooltip(line || label)
       .on_click(() => this.terminalClick(() => run("agent.focus", { terminal: agent.address })))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label)), agent.address, label);
-    return this.dropTarget(row, { key: `terminal:${agent.address}`, terminal: agent.address });
+    return this.dropTarget(row, { key: `terminal:${agent.address}`, terminal: agent.address, tabPanes });
   }
 
-  agentRow(agent, terminal, t, depth = 0) {
+  agentRow(agent, terminal, t, depth = 0, tabPanes = null) {
     const label = this.agentLabel(agent, terminal);
     const line = publishedGlance(terminal) ?? this.glances[agent.address]?.line;
     const row = this.terminalControls(v_flex().id(`agent-${agent.address}`).pl(28 + 12 * depth).pr(8).py(3).flex_none().rounded(8).cursor_pointer()
@@ -1100,10 +1120,10 @@ export default class Workstreams extends View {
         .child(div().flex_1().min_w(0).truncate().tooltip(label).text_color(t.foreground).child(label))
         .child(this.status(t, agent.status)))
       .when(Boolean(line), el => el.child(div().pl(2).pb(2).min_w(0).truncate().text_size(11).text_color(t.dim).tooltip(line).child(line))), agent.address, label);
-    return this.dropTarget(row, { key: `terminal:${agent.address}`, terminal: agent.address });
+    return this.dropTarget(row, { key: `terminal:${agent.address}`, terminal: agent.address, tabPanes });
   }
 
-  shellRow(pane, terminal, space, t, rail = false, depth = 0) {
+  shellRow(pane, terminal, space, t, rail = false, depth = 0, tabPanes = null) {
     const label = pane.name || terminal?.name || pane.title || pane.terminal;
     const row = h_flex().id(`terminal-${pane.terminal}`).h(rail ? 25 : 30).pl(rail ? 0 : 28 + 12 * depth).pr(rail ? 0 : 8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(pane.focused, el => el.bg(t.selected)).when(!pane.focused, el => el.hover(s => s.bg(t.hover)))
@@ -1114,7 +1134,7 @@ export default class Workstreams extends View {
       }))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(label));
     const controlled = this.terminalControls(row, pane.terminal, label);
-    return rail ? controlled : this.dropTarget(controlled, { key: `terminal:${pane.terminal}`, terminal: pane.terminal });
+    return rail ? controlled : this.dropTarget(controlled, { key: `terminal:${pane.terminal}`, terminal: pane.terminal, tabPanes });
   }
 
   pullRows(item, locations, t, visible, needsYou, draw, allLocations, orchestrators, all, project, overrides, depth = 0, sink = [], inbox = null) {
@@ -1449,7 +1469,7 @@ export default class Workstreams extends View {
           if (solo) {
             displayed.push(solo.address);
             if (visible) this.requestGlance(solo, terminalByAddress.get(solo.address), item.space.machine);
-            terminalRow(this.soloAgentRow(solo, terminalByAddress.get(solo.address), t, depth), solo.address);
+            terminalRow(this.soloAgentRow(solo, terminalByAddress.get(solo.address), t, depth, [solo.pane]), solo.address);
           } else for (const agent of members) displayed.push(agent.address);
           continue;
         }
@@ -1459,16 +1479,22 @@ export default class Workstreams extends View {
           ...shells.map(pane => ({ shell: pane, tab: pane.tab, pane: pane.pane })),
         ].sort((a, b) => (tabOrder.get(a.tab) ?? Infinity) - (tabOrder.get(b.tab) ?? Infinity)
           || (paneOrder.get(a.pane) ?? Infinity) - (paneOrder.get(b.pane) ?? Infinity));
-        for (const entry of terminalsInOrder) {
-          if (entry.agent) {
-            const agent = entry.agent;
+        const tabPanes = new Map();
+        for (const terminalEntry of terminalsInOrder) {
+          if (!tabPanes.has(terminalEntry.tab)) tabPanes.set(terminalEntry.tab, []);
+          tabPanes.get(terminalEntry.tab).push(terminalEntry.pane);
+        }
+        for (const terminalEntry of terminalsInOrder) {
+          const visiblePanes = tabPanes.get(terminalEntry.tab);
+          if (terminalEntry.agent) {
+            const agent = terminalEntry.agent;
             displayed.push(agent.address);
             if (visible) this.requestGlance(agent, terminalByAddress.get(agent.address), item.space.machine);
-            terminalRow(agent === solo ? this.soloAgentRow(agent, terminalByAddress.get(agent.address), t, depth)
-              : this.agentRow(agent, terminalByAddress.get(agent.address), t, depth), agent.address);
+            terminalRow(agent === solo ? this.soloAgentRow(agent, terminalByAddress.get(agent.address), t, depth, visiblePanes)
+              : this.agentRow(agent, terminalByAddress.get(agent.address), t, depth, visiblePanes), agent.address);
           } else {
-            const pane = entry.shell;
-            terminalRow(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth), pane.terminal);
+            const pane = terminalEntry.shell;
+            terminalRow(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth, visiblePanes), pane.terminal);
           }
         }
         rows.push(...ticketRows, ...pullRows, ...projectPullRows);

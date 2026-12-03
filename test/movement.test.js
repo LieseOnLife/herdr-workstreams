@@ -107,6 +107,31 @@ test('a confirmed edge move puts the new tab around the current target tab', asy
   }
 });
 
+test('edge moves tolerate a vanished anchor, a settled position and a new tab before its anchor', async () => {
+  for (const [anchor, place, insertedFirst, vanished, expected] of [
+    ['b', 'before', false, true, null], ['c', 'after', false, false, null],
+    ['b', 'after', true, false, 2], ['c', 'before', true, false, 2],
+  ]) {
+    const source = space('source', null, [tab('a', 2)]), target = space('target', null, [tab('b', 1), tab('c', 1)]);
+    const state = globalThis.__movementTest = {
+      spaces: [source, target], machines: [{ name: null, layout: 'ready' }],
+      panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null, commands: [],
+      run(name, args) {
+        this.commands.push([name, args]);
+        if (name === 'terminal.park') this.panes = [];
+        if (name === 'terminal.keep') {
+          if (vanished) target.tabs = target.tabs.filter(item => item.id !== anchor);
+          if (insertedFirst) target.tabs.unshift(tab('new', 1)); else target.tabs.push(tab('new', 1));
+          this.panes.push({ pane: 'new-pane', tab: 'new', terminal: 't' });
+        }
+      },
+    };
+    await moveTerminal('t', { space: target, tab: anchor, place }, false, null, { async sleep() {} });
+    const move = state.commands.find(([name]) => name === 'tab.move');
+    assert.deepEqual(move, expected === null ? undefined : ['tab.move', { id: 'new', index: expected }]);
+  }
+});
+
 test("a newly last pane cannot be moved without confirming closure", async () => {
   const state = globalThis.__movementTest = {
     spaces: [space("source", null, [tab("a", 1)]), space("target", null, [tab("b", 1)])], machines: [{ name: null, layout: "ready" }],
