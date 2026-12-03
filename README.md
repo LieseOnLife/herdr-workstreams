@@ -1,8 +1,8 @@
 # Workstreams for Herdr
 
-One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: projects, their workstreams, the agents working in each, and each workstream's pull request stack. It shows what's waiting on you, and one click takes you there.
+One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: projects, their workstreams, the agents working in each, and, in its own tab, each workstream's pull requests. It shows what's waiting on you, and one click takes you there.
 
-![The sidebar: two projects, an agent that needs you, and a PR stack](docs/sidebar.svg)
+![The sidebar: two projects, an agent that needs you, and a workstream's ticket chips](docs/sidebar.svg)
 
 *Mockups with made-up projects, in the [Herdr pink](https://github.com/LieseOnLife/herdr-themes) theme.*
 
@@ -13,13 +13,15 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent sits as a small line under its title, with its status on the space row. Subagents stay hidden; plain shells show without a status.
-- **PR chips** show a workstream's stack, found from its branches and its linked note. A chip shows the stack position from the title, or the PR number. Click one to open it on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
-- A workstream with more than 6 open PRs shows a summary line instead, like `18 open · 6 approved · 12 waiting on the PR below`; click it to show the chips. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96. Click a count to see its PRs. Weekends don't count toward their age.
-- **Ticket chips** sit above the PR chips: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
+- **Ticket chips** sit under a workstream's agents: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
-**No workstream** at the bottom is an inbox for your open PRs that aren't on a workstream or project yet. Right-click a chip to file it; PRs not updated in more than 14 days sit in that repo's archive instead.
+**The PRs tab**, next to **Projects** at the top, is where pull requests live: each project, then each workstream, then one row per PR with its icon, stack position (`8.2`, or the PR number), title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). A workstream's PRs are its stack, found from its branches and its linked note. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96; click a count to see its PRs. Weekends don't count toward their age. Click a row to open the PR on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 
-**The PRs tab**, next to **Projects** at the top, lists the same PRs on their own: each project, then each workstream, then one row per PR with its icon, stack position, title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). It shows the PRs of folded workstreams too, and never shortens a big stack to a summary line. Merged PRs fold into `✅ N` and `🗄 N` as they do on the chips, and No workstream stays at the bottom. Click a row to open the PR on GitHub, or right-click it for the chip's menu. Click a project, workstream or No workstream header to fold it; a folded header still shows its open PRs and `✍️ N` for the ones waiting on you. Folding here doesn't fold anything in Projects, or the other way round. Right-click a header for its space's menu, which starts with **Go to project** (or workstream, or task). The sidebar remembers which tab you picked. The rail has no tabs and always shows Projects.
+Click a project, workstream or No workstream header to fold it; a folded header still shows its open PRs and `✍️ N` for the ones waiting on you. The PRs tab folds on its own, apart from Projects. Right-click a header for its space's menu, which starts with **Go to project** (or workstream, or task). The sidebar remembers which tab you picked. The rail has no tabs and always shows Projects.
+
+To see one workstream's PRs, right-click it (or its project) in Projects and choose **See PRs**. The PRs tab opens showing only that workstream and what's nested under it, or the whole project, under a **PRs for …** bar; **✕ Show all**, or clicking the **PRs** tab, shows everything again.
+
+**No workstream** at the bottom of the PRs tab is an inbox for your open PRs that aren't on a workstream or project yet. Right-click a row to file it; PRs not updated in more than 14 days sit in that repo's archive instead.
 
 Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
 
@@ -31,7 +33,7 @@ Each agent shows one status. A space row shows the most urgent status of its own
 | ● working | busy |
 | ● idle | finished, and you've seen it |
 
-| PR chip | Means (the first that applies wins) |
+| PR icon | Means (the first that applies wins) |
 |---|---|
 | ✅ | merged |
 | × | closed |
@@ -87,9 +89,9 @@ Drag any row: a copy of it follows the pointer and the original dims. Drop on a 
 
 ## Menus
 
-![A workstream's right-click menu, the + New menu, and a PR chip's menu](docs/menus.svg)
+![A workstream's right-click menu, the + New menu, and a PR's menu](docs/menus.svg)
 
-Every space has the same right-click menu: open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, close. A project header's menu opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR chip's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
+Every space has the same right-click menu: see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, close. A project header's menu shows its PRs, opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
 
 ## Install
 
@@ -156,7 +158,7 @@ A space without its own matching note named `Pooling: something` then joins that
 
 **+ New** names a space directly: `FAFO: herdr-mods` creates the FAFO group, while a plain name is a task. Right-click a project to prefill its prefix, or a workstream to rename, move, link, change or unlink its note, open its note, or close it. Creating a space never writes to a note. Moves are stored per space in Herdr, without changing notes, and override note- and name-based grouping. The note picker searches filenames and folder paths throughout the vault; linking is optional. Changing a linked note replaces its associations; unlinking asks for confirmation and removes the workstream from all linked notes. Linking or moving can suggest a rename, but only renames with confirmation. Note edits preserve unrelated frontmatter and body content and use stale-safe writes.
 
-Right-click a PR chip to jump to a matching top-level agent, start an OMP agent on the PR, move the PR to a workstream or project, reset its placement, or open it on GitHub. Matching uses both the repository and branch. A new agent starts in an existing worktree when available; otherwise it starts in the main checkout and is asked to create one. Project-level PRs start in a newly named workstream, and a PR pinned to the project moves to that workstream. Placement overrides affect only the selected PR, not its stack, and are removed when their workstream disappears or the PR has been merged for more than 30 days.
+Right-click a PR row to jump to a matching top-level agent, start an OMP agent on the PR, move the PR to a workstream or project, reset its placement, or open it on GitHub. Matching uses both the repository and branch. A new agent starts in an existing worktree when available; otherwise it starts in the main checkout and is asked to create one. Project-level PRs start in a newly named workstream, and a PR pinned to the project moves to that workstream. Placement overrides affect only the selected PR, not its stack, and are removed when their workstream disappears or the PR has been merged for more than 30 days.
 
 Bind `workstreams.new`, `workstreams.rename`, and `workstreams.link` in `keys.json` (e.g. `"cmd-shift-n": "workstreams.new"` under `global`) to create a workstream, rename the current space, or link it to a note.
 

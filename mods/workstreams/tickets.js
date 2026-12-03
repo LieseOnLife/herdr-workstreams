@@ -1,4 +1,4 @@
-// Jira tickets and OpenSpec changes a workstream's note points at, shown as chips beside its PRs.
+// Jira tickets and OpenSpec changes a workstream's note points at, shown as chips under its agents.
 const JIRA = /^https:\/\/[a-z0-9-]+\.atlassian\.net\/browse\/([A-Z][A-Z0-9_]*-\d+)(?:[/?#].*)?$/i;
 
 // The note's own `link` (the Jira ticket on a task note) and any Jira URLs in `herdr_links`.
