@@ -1279,6 +1279,25 @@ export default class Workstreams extends View {
       .child(this.prsCounts(counts, t));
   }
 
+  // Nested workstreams in the PRs tab: a header counts and folds everything under it.
+  prsNested(items, folded, t) {
+    const rows = [];
+    for (let index = 0; index < items.length; index++) {
+      const { entry, found, own } = items[index], sum = { ...own };
+      let end = index + 1, any = found.length > 0;
+      for (; end < items.length && items[end].entry.depth > entry.depth; end++) {
+        sum.open += items[end].own.open;
+        sum.you += items[end].own.you;
+        any ||= items[end].found.length > 0;
+      }
+      if (!any) continue;
+      const shut = folded.has(`space:${entry.item.space.id}`);
+      rows.push(this.prsSpaceRow(entry, shut, sum, t), ...(shut ? [] : found));
+      if (shut) index = end - 1;
+    }
+    return rows;
+  }
+
   render(cx) {
     if (this.dialog) return this.dialog.render(cx);
     const revision = shared("workstreams.registryRevision");
@@ -1407,7 +1426,7 @@ export default class Workstreams extends View {
       const main = mainItem(group);
       const entries = treeOrder(group, folded, expanded);
       // The PRs tab lists every placed PR under its project and workstream, whatever Projects folds.
-      const section = [], counts = { open: 0, you: 0 };
+      const section = [], nested = [], counts = { open: 0, you: 0 };
       const head = group.tasks ? entries.find(entry => entry.depth === 0) : main && entries.find(entry => entry.item === main);
       const groupKey = head ? `space:${head.item.space.id}` : projectLabel(group.name);
       let listed = false;
@@ -1460,11 +1479,9 @@ export default class Workstreams extends View {
           const found = [...pullRows, ...projectPullRows];
           tally(pulls, counts);
           tally(projectPulls, counts);
-          if (!found.length) continue;
-          listed = true;
-          if (depth === 0) { section.push(...found); continue; }
-          const shut = prsFolded.has(`space:${item.space.id}`);
-          section.push(this.prsSpaceRow(entry, shut, tally(pulls), t), ...(shut ? [] : found));
+          if (found.length) listed = true;
+          if (depth === 0) section.push(...found);
+          else nested.push({ entry, found, own: tally(pulls) });
           continue;
         }
         if (hidden) continue;
@@ -1521,7 +1538,7 @@ export default class Workstreams extends View {
       flush();
       if (prsTab && listed) {
         const shut = prsFolded.has(groupKey);
-        rows.push(this.prsGroupRow(group, groupKey, head, project, shut, counts, t), ...(shut ? [] : section));
+        rows.push(this.prsGroupRow(group, groupKey, head, project, shut, counts, t), ...(shut ? [] : [...section, ...this.prsNested(nested, prsFolded, t)]));
       }
     }
     const unfiled = [];
@@ -1544,6 +1561,7 @@ export default class Workstreams extends View {
       // Stale unfiled PRs never need you, so they aren't in needsYou and don't count here.
       const waiting = prsTab ? tally(inboxPulls).you : 0;
       rows.push(h_flex().id("no-workstream").h(45).px(8).pt(4).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
+        .when(prsTab, el => el.tooltip(this.prsTip({ open: unfiledCount, you: waiting })))
         .hover(s => s.bg(t.hover)).text_size(20).line_height("26px").font_black().text_color(t.accent)
         .on_mouse_down("left", () => { this.suppressClick = false; })
         .on_click(() => this.terminalClick(() => prsTab ? this.togglePrsFold(UNFILED_FOLD) : this.setFold(UNFILED_FOLD, !inboxClosed)))

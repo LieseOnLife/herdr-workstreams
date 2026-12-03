@@ -34,6 +34,7 @@ Each agent shows one status. A space row shows the most urgent status of its own
 | PR chip | Means (the first that applies wins) |
 |---|---|
 | ✅ | merged |
+| × | closed |
 | ✍️ | unanswered review comments: waiting on you |
 | ✏️ | draft |
 | ✍️ | changes requested: waiting on you |
@@ -42,7 +43,6 @@ Each agent shows one status. A space row shows the most urgent status of its own
 | ✓ | approved |
 | ⛓ | waiting on the PR below |
 | · | open, with no review decision or no details fetched |
-| × | closed |
 
 The Dock badge counts the agents that need you (now or otherwise) plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
 
