@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pullIcon, pullLabel, pullStage, pullSummary, workingHours } from "../mods/workstreams/pulls.js";
+import { pullIcon, pullLabel, pullStage, pullSummary, unfiledStale, workingHours } from "../mods/workstreams/pulls.js";
 
 const local = (day, hour = 0) => new Date(2026, 10, day, hour);
 
@@ -20,6 +20,13 @@ test("merged and closed pulls move through working-hour stages", () => {
   assert.equal(pullStage({ state: "CLOSED", closedAt: merged.mergedAt }, local(30, 15)), "folded");
   assert.equal(pullStage({ state: "CLOSED" }, new Date(2027, 0, 1)), "individual");
   assert.equal(pullStage({ state: "OPEN" }, new Date(2027, 0, 1)), "individual");
+});
+
+test("unfiled archive starts after fourteen local calendar days", () => {
+  const now = new Date(2026, 11, 3, 12).getTime();
+  assert.equal(unfiledStale({ updatedAt: new Date(2026, 10, 19, 12).toISOString() }, now), false);
+  assert.equal(unfiledStale({ updatedAt: new Date(2026, 10, 19, 11, 59).toISOString() }, now), true);
+  assert.equal(unfiledStale({ updatedAt: "invalid" }, now), false);
 });
 
 test("labels use stack positions when present", () => {

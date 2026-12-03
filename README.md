@@ -17,6 +17,8 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - A workstream with more than 6 open PRs shows a summary line instead, like `18 open · 6 approved · 12 waiting on the PR below`; click it to show the chips. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96. Click a count to see its PRs. Weekends don't count toward their age.
 - **Ticket chips** sit above the PR chips: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
+**No workstream** at the bottom is an inbox for your open PRs that aren't on a workstream or project yet. Right-click a chip to file it; PRs not updated in more than 14 days sit in that repo's archive instead.
+
 Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
 
 | Status | Means |

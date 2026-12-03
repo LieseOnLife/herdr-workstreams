@@ -28,7 +28,7 @@ const modules = {
     const state = () => globalThis.__sidebarTest;
     export const layoutOptions = () => state().layoutOptions ?? {};
     export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => null, home = () => '/home', layout = () => state().layout ?? null;
-    export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
+    export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => state().panes ?? [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
     export const settings = () => state().settings ?? { zoom: 1 };
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => state().window ?? ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
@@ -1006,4 +1006,250 @@ test('an alias error keeps other pull results and retries only the failed alias'
   assert.match(query, /p42:pullRequest\(number:42\)/);
   assert.doesNotMatch(query, /p41:pullRequest/);
   assert.equal(findElement(render(), 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: Pull 42');
+});
+
+function inboxFixture(spaces = []) {
+  const { state, view } = fixture(spaces);
+  state.machines = [];
+  state.window = { active: true, visible: true };
+  view.registryRevision = undefined;
+  view.paneBranches = new Map();
+  view.placeVersions = new Map();
+  view.places = {};
+  view.repos = {};
+  view.movedPulls = {};
+  view.searchPulls = new Map();
+  view.glances = {};
+  view.pending = new Set();
+  view.jobs = [];
+  view.workers = 0;
+  view.ghAccounts = new Map();
+  view.nudgeAgents = false;
+  view.width = 300;
+  const render = () => view.render({ notify() {}, spawn() {} });
+  return { state, view, render };
+}
+
+const searchPull = (number, fields = {}) => graphPull(number, {
+  repository: { nameWithOwner: 'A/B' }, headRefName: `branch-${number}`, baseRefName: 'main',
+  updatedAt: new Date(2026, 11, 2, 12).toISOString(), ...fields,
+});
+const searchResponse = pulls => JSON.stringify({ data: { viewer: { login: 'Me' }, search: { nodes: pulls } } });
+const searchRecord = (pulls, threads = {}) => ({ at: Date.now(), error: null, pulls: pulls.map(pr => {
+  const { repository, reviewThreads, commits, ...rest } = pr;
+  return { repo: repository.nameWithOwner, pr: { ...rest, statusCheckRollup: [] }, threads: threads[pr.number] ?? 0 };
+}) });
+async function runInboxJobs(view) {
+  while (view.jobs.length) {
+    const job = view.jobs.shift();
+    await job.work();
+    view.pending.delete(job.id);
+  }
+}
+
+test('one search per account is single-flight, deduplicated, and retains results on failure', async () => {
+  const originalNow = Date.now;
+  let now = new Date(2026, 11, 3, 12).getTime();
+  Date.now = () => now;
+  try {
+    const { state, view, render } = inboxFixture();
+    view.ghAccounts = new Map([['a', 'first'], ['b', 'first'], ['c', 'second']]);
+    const calls = [];
+    let failing = false;
+    state.exec = async (command, args) => {
+      calls.push({ command, args });
+      assert.equal(args[2], 'workstreams-search');
+      assert.match(args[1], /set \+x/);
+      assert.match(args[1], /GH_PROMPT_DISABLED=1/);
+      assert.match(args[1], /GH_TOKEN="\$\(gh auth token --user "\$1"\)"/);
+      assert.doesNotMatch(JSON.stringify(args), /secret-token/);
+      assert.match(args[4], /search\(type: ISSUE, query: "is:pr is:open author:@me archived:false", first: 100\)/);
+      assert.match(args[4], /reviewThreads\(first:100\)/);
+      assert.equal([...args[4]].filter(char => char === '{').length, [...args[4]].filter(char => char === '}').length, 'GraphQL selections are balanced');
+      if (failing && args[3] === 'first') return { code: 1, stdout: '', stderr: 'network down' };
+      const pr = searchPull(1, { reviewThreads: { nodes: [
+        { isResolved: false, comments: { nodes: [{ author: { login: 'Reviewer' } }] } },
+        { isResolved: false, comments: { nodes: [{ author: { login: 'ME' } }] } },
+        { isResolved: true, comments: { nodes: [{ author: { login: 'Reviewer' } }] } },
+      ] }, commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ name: 'lint', conclusion: 'FAILURE' }] } } } }] } });
+      return { code: 0, stdout: searchResponse([args[3] === 'second' ? { ...pr, repository: { nameWithOwner: 'a/b' } } : pr]), stderr: '' };
+    };
+    render();
+    render();
+    assert.equal(view.jobs.length, 2);
+    await runInboxJobs(view);
+    let root = render();
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(call => call.args[3]), ['first', 'second']);
+    assert.equal(findElement(root, 'no-workstream').children[2].children[0], '1');
+    assert.equal(findElement(root, 'pull-no-workstream-a/b-1').children[0], '#1 ✍️');
+    assert.equal(state.badge, '1');
+    assert.equal(view.searchPulls.get('first').pulls[0].threads, 1);
+    assert.equal(view.searchPulls.get('first').pulls[0].pr.statusCheckRollup[0].name, 'lint');
+    now += 299999;
+    render();
+    assert.equal(view.jobs.length, 0);
+    now++;
+    failing = true;
+    render();
+    await runInboxJobs(view);
+    root = render();
+    assert.equal(calls.length, 4);
+    assert.ok(findElement(root, 'pull-no-workstream-a/b-1'));
+    assert.equal(findElement(root, 'unfiled-error').styles.tooltip[0], 'network down');
+    assert.equal(view.jobs.length, 0, 'failure does not trigger per-PR lookups');
+    assert.equal(state.badge, '1');
+    now += 300000;
+    failing = false;
+    render();
+    await runInboxJobs(view);
+    assert.equal(findElement(render(), 'unfiled-error'), null);
+  } finally { Date.now = originalNow; }
+});
+
+test('placement is computed for folded rows, project notes, overrides, remote branches and large stacks', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 12).getTime();
+  try {
+    const { state, view, render } = inboxFixture([
+      { id: 'p', name: 'P', machine: null, tabs: [] },
+      { id: 'c', name: 'P: child', machine: 'ws', tabs: [{ id: 'tab' }] },
+      { id: 't', name: 'Task', machine: null, tabs: [] },
+    ]);
+    state.shared['workstreams.collapsed'] = ['P'];
+    state.shared['workstreams.prs'] = { 'a/b#3': { space: 't' } };
+    state.panes = [{ pane: 'pane', terminal: 'ws/t1', tab: 'tab', cwd: '/repo', branch: 'branch-4' }];
+    view.places[JSON.stringify(['ws', '/repo'])] = { at: Date.now(), repo: 'a/B', branch: 'branch-4', root: '/repo' };
+    view.notes = [
+      { path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/A/b/pull/2'] },
+      { path: '/child.md', file: 'child', spaces: ['P: child'], links: ['https://github.com/a/B/pull/1'] },
+    ];
+    const prs = Array.from({ length: 10 }, (_, index) => searchPull(index + 1));
+    prs[4].baseRefName = 'branch-4';
+    prs[5].updatedAt = new Date(2026, 10, 1, 12).toISOString();
+    view.notes[1].links.push('https://github.com/A/B/pull/6');
+    // The repo's own list agrees with search about what's open.
+    view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+    view.searchPulls.set('first', searchRecord(prs));
+    let root = render();
+    for (const number of [1, 2, 3, 4, 5, 6]) assert.equal(findElement(root, `pull-no-workstream-a/b-${number}`), null);
+    assert.equal(findElement(root, 'no-workstream').children[2].children[0], '4');
+    assert.ok(findElement(root, 'pull-no-workstream-a/b-7'));
+    view.width = 80;
+    root = render();
+    assert.equal(findElement(root, 'no-workstream'), null);
+  } finally { Date.now = originalNow; }
+});
+
+test('unfiled chips use the existing summary, archive, menus and persisted folding', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 12).getTime();
+  try {
+    const { state, view, render } = inboxFixture();
+    const prs = Array.from({ length: 8 }, (_, i) => searchPull(i + 1, { title: `PR#${i + 1}.1: title ${i + 1}` }));
+    prs[1].baseRefName = prs[0].headRefName;
+    prs[6].reviewDecision = 'CHANGES_REQUESTED';
+    prs[7].updatedAt = new Date(2026, 10, 19, 11).toISOString();
+    prs[7].reviewDecision = 'CHANGES_REQUESTED';
+    view.searchPulls.set('first', searchRecord(prs, { 3: 1, 8: 3 }));
+    let root = render();
+    assert.equal(findElement(root, 'no-workstream').children[2].children[0], '7');
+    assert.equal(state.badge, '2');
+    assert.equal(findElement(root, 'pull-summary-no-workstream-a/b').children[0], '7 open · 2 waiting on you · 1 waiting on the PR below · 4 no status');
+    assert.equal(findElement(root, 'pull-archived-no-workstream-a/b').children[0], '🗄 1');
+    findElement(root, 'pull-summary-no-workstream-a/b').handlers.on_click({}, cx);
+    findElement(root, 'pull-archived-no-workstream-a/b').handlers.on_click({}, cx);
+    root = render();
+    const chip = findElement(root, 'pull-no-workstream-a/b-2');
+    assert.equal(chip.children[0], '2.1 ⛓');
+    assertPullActionIds(findElement(root, 'pulls-no-workstream-a/b'));
+    const archive = findElement(root, 'pull-list-no-workstream-a/b-8');
+    assert.deepEqual([...archive.children].map(child => child.children[0]), ['8.1 ✍️', 'PR#8.1: title 8', 'Nov 19']);
+    let menu;
+    view.openDialog = (kind, args) => { menu = { kind, args }; };
+    chip.handlers.right({}, { stop_propagation() {} });
+    assert.equal(menu.kind, 'pull');
+    assert.equal(menu.args.pr.number, 2);
+    assert.equal(menu.args.space, null);
+    const items = WorkstreamDialog.prototype.menuItems.call({ menu: 'pull', p: menu.args });
+    assert.ok(items.some(item => item.label === 'Move to workstream…'));
+    assert.ok(items.some(item => item.label === 'Move to project…'));
+    state.shared['workstreams.prs'] = { 'a/b#2': { project: 'Filed' } };
+    root = render();
+    assert.equal(findElement(root, 'pull-no-workstream-a/b-2'), null);
+    findElement(root, 'no-workstream').handlers.on_click();
+    root = render();
+    assert.equal(findElement(root, 'unfiled-repo-a/b'), null);
+    assert.ok(state.shared['workstreams.collapsed'].includes('\u0000unfiled'));
+    assert.equal(state.badge, '2', 'folding does not hide attention');
+    view.width = 80;
+    render();
+    assert.equal(state.badge, '2', 'rail mode still counts unfiled PRs needing attention');
+  } finally { Date.now = originalNow; }
+});
+
+test('a project note without a main space places its links, and an empty inbox is hidden', () => {
+  const { view, render } = inboxFixture();
+  view.notes = [{ path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/1'] }];
+  view.repos['a/b'] = { at: Date.now(), pulls: [], threads: {} };
+  view.searchPulls.set('first', searchRecord([searchPull(1)]));
+  const root = render();
+  assert.ok(findElement(root, 'pull-project-P-a/b-1'));
+  assert.equal(findElement(root, 'no-workstream'), null);
+});
+
+test('a summarized workstream still places its PRs and adding a note files the remainder', () => {
+  const originalNow = Date.now;
+  Date.now = () => new Date(2026, 11, 3, 12).getTime();
+  try {
+    const { state, view, render } = inboxFixture([{ id: 's', name: 'Task', machine: null, tabs: [] }]);
+    state.shared['workstreams.expanded'] = ['space:s'];
+    const prs = Array.from({ length: 8 }, (_, i) => searchPull(i + 1));
+    view.notes = [{ path: '/Task.md', file: 'Task', spaces: ['Task'], links: prs.slice(0, 7).map(pr => pr.url) }];
+    view.repos['a/b'] = { at: Date.now(), pulls: [], threads: {} };
+    view.searchPulls.set('first', searchRecord(prs));
+    let root = render();
+    assert.ok(findElement(root, 'pull-summary-s-a/b'));
+    assert.equal(findElement(root, 'no-workstream').children[2].children[0], '1');
+    assert.ok(findElement(root, 'pull-no-workstream-a/b-8'));
+    for (let number = 1; number <= 7; number++) assert.equal(findElement(root, `pull-no-workstream-a/b-${number}`), null);
+    view.notes[0].links.push(prs[7].url);
+    root = render();
+    assert.equal(findElement(root, 'no-workstream'), null);
+  } finally { Date.now = originalNow; }
+});
+
+test('search results fill gaps on placed rows but never shadow fresher lookups', () => {
+  const { state, view, render } = pullFixture([], [42, 43]);
+  state.window = { active: true, visible: true };
+  view.searchPulls = new Map([['first', searchRecord([searchPull(42), searchPull(43)], { 42: 2, 43: 1 })]]);
+  view.movedPulls['a/b#42'] = { at: Date.now(), pr: graphPull(42, { state: 'CLOSED' }), threads: 0 };
+  let root = render();
+  // The lookup says closed; the older search still says open with threads. The lookup wins.
+  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ×');
+  // A complete open list leaves #43 out, so it isn't open any more: no stale search status, and it still gets looked up.
+  assert.equal(findElement(root, 'pull-s-a/b-43').children[0], '#43 ·');
+  assert.ok(view.jobs.some(job => job.id === 'moved:a/b'));
+  assert.equal(state.badge, '');
+  // When the repo list fails, search fills the gap.
+  view.repos['a/b'].listFailed = true;
+  root = render();
+  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ×');
+  assert.equal(findElement(root, 'pull-s-a/b-43').children[0], '#43 ✍️');
+  assert.equal(state.badge, '1');
+});
+
+test('the inbox header ignores the click that ends a drag, and its error folds away', () => {
+  const { state, view, render } = inboxFixture();
+  view.searchPulls.set('first', { at: Date.now(), error: 'rate limited', pulls: [] });
+  let root = render();
+  assert.ok(findElement(root, 'unfiled-error'));
+  view.suppressClick = true;
+  findElement(root, 'no-workstream').handlers.on_click({}, {});
+  assert.equal(view.suppressClick, false);
+  assert.ok(!(state.shared['workstreams.collapsed'] ?? []).includes('\u0000unfiled'));
+  findElement(root, 'no-workstream').handlers.on_click({}, {});
+  root = render();
+  assert.equal(findElement(root, 'unfiled-error'), null);
+  assert.ok(findElement(root, 'no-workstream'));
 });

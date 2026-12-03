@@ -128,6 +128,14 @@ export function pullStage(pr, now = Date.now()) {
   return hours < 24 ? "individual" : hours <= 96 ? "folded" : "archived";
 }
 
+// Fourteen local calendar days, including daylight-saving changes; exactly 14 days stays current.
+export function unfiledStale(pr, now = Date.now()) {
+  const cutoff = new Date(now);
+  cutoff.setDate(cutoff.getDate() - 14);
+  const updated = Date.parse(pr.updatedAt);
+  return Number.isFinite(updated) && updated < cutoff.getTime();
+}
+
 export function pullSummary(pulls, threads, stacked) {
   const counts = { open: 0, "✍️": 0, "🔴": 0, "👀": 0, "✓": 0, "⛓": 0, "✏️": 0, "·": 0 };
   for (const pr of pulls) {
