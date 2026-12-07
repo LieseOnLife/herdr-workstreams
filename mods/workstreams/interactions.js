@@ -408,7 +408,7 @@ export class WorkstreamDialog {
     else if (p.menu === "unlink") this.confirm("unlink-confirm");
     else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
     else if (p.menu === "terminal-pick") this.pick("terminal", cx);
-    else if (p.menu === "terminal-destination") this.requestTerminalMove({ space: p.destination }, cx);
+    else if (p.menu === "terminal-destination") this.requestTerminalMove({ space: p.destination, ...p.position }, cx);
   }
 
   dispose() {
