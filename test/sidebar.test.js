@@ -591,6 +591,7 @@ test("destination pickers list project mains first and omit them as separate par
 test("inherited notes do not duplicate a parent's PRs on children", () => {
   const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: child', machine: null, tabs: [] }];
   const { state, view } = fixture(spaces);
+  state.shared['workstreams.tab'] = 'prs';
   view.notes = [{ path: '/vault/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/7'] }];
   view.registryRevision = undefined;
   view.paneBranches = new Map();
@@ -602,13 +603,14 @@ test("inherited notes do not duplicate a parent's PRs on children", () => {
   const ids = [];
   const visit = node => { if (!node || typeof node !== 'object') return; if (node.id) ids.push(node.id); for (const child of node.children ?? []) visit(child); };
   visit(root);
-  assert.ok(ids.includes('pull-p-a/b-7'));
-  assert.ok(!ids.includes('pull-c-a/b-7'));
+  assert.ok(ids.includes('pull-row-p-a/b-7'));
+  assert.ok(!ids.includes('pull-row-c-a/b-7'));
 });
 
 test("main row shows links from both its own note and its project note", () => {
   const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: child', machine: null, tabs: [] }];
-  const { view } = fixture(spaces);
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.tab'] = 'prs';
   view.notes = [
     { path: '/vault/main.md', file: 'Main', project: '[[P]]', spaces: ['P'], links: ['https://github.com/a/b/pull/8'] },
     { path: '/vault/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/7'] },
@@ -626,10 +628,10 @@ test("main row shows links from both its own note and its project note", () => {
   const ids = [];
   const visit = node => { if (!node || typeof node !== 'object') return; if (node.id) ids.push(node.id); for (const child of node.children ?? []) visit(child); };
   visit(root);
-  assert.ok(ids.includes('pull-p-a/b-7'));
-  assert.ok(ids.includes('pull-p-a/b-8'));
-  assert.ok(!ids.includes('pull-c-a/b-7'));
-  assert.ok(!ids.includes('pull-c-a/b-8'));
+  assert.ok(ids.includes('pull-row-p-a/b-7'));
+  assert.ok(ids.includes('pull-row-p-a/b-8'));
+  assert.ok(!ids.includes('pull-row-c-a/b-7'));
+  assert.ok(!ids.includes('pull-row-c-a/b-8'));
 });
 
 test("an idle agent on a PR's branch hears about each new problem once", async () => {
@@ -712,6 +714,7 @@ test("an urgent glance outranks needs you, toasts once, and reaches the snapshot
 
 function pullFixture(pulls, links = pulls.map(pr => pr.number)) {
   const { state, view } = fixture([{ id: 's', name: 'Task', machine: null, tabs: [] }]);
+  state.shared['workstreams.tab'] = 'prs';
   state.machines = [];
   state.shared['workstreams.expanded'] = ['space:s'];
   view.notes = [{ path: '/vault/Task.md', file: 'Task', spaces: ['Task'], links: links.map(number => `https://github.com/a/b/pull/${number}`) }];
@@ -741,34 +744,6 @@ function assertPullActionIds(node) {
   for (const child of node.children ?? []) assertPullActionIds(child);
 }
 
-test('large pull stacks show a persistent summary and toggle their chips', () => {
-  const pulls = Array.from({ length: 7 }, (_, index) => ({ number: index + 1, title: `PR#${index + 1}: topic`, state: 'OPEN',
-    headRefName: `branch-${index + 1}`, baseRefName: index ? `branch-${index}` : 'main', url: `https://github.com/a/b/pull/${index + 1}` }));
-  const { state, view, render } = pullFixture(pulls);
-  view.repos['a/b'].threads[2] = 1;
-  let root = render();
-  const summary = findElement(root, 'pull-summary-s-a/b');
-  assert.ok(summary);
-  assertPullActionIds(findElement(root, 'pull-summary-row-s-a/b'));
-  assert.equal(summary.children[0], '7 open · 1 waiting on you · 5 waiting on the PR below · 1 no status');
-  assert.equal(findElement(root, 'pull-s-a/b-1'), null);
-  assert.equal(state.badge, '1');
-  summary.handlers.on_click({}, cx);
-  assert.deepEqual(state.shared['workstreams.pullsExpanded'], [JSON.stringify(['s', 'a/b'])]);
-  root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-2').children[0], '2 ✍️');
-  assertPullActionIds(findElement(root, 'pulls-s-a/b'));
-  assert.equal(findElement(root, 'pull-s-a/b-3').children[0], '3 ⛓');
-  let dialog;
-  view.openDialog = (kind, args) => { dialog = { kind, args }; };
-  findElement(root, 'pull-s-a/b-3').handlers.right({}, { stop_propagation() {} });
-  assert.equal(dialog.kind, 'pull');
-  assert.equal(dialog.args.pr.number, 3);
-  findElement(root, 'pull-summary-s-a/b').handlers.on_click({}, cx);
-  assert.deepEqual(state.shared['workstreams.pullsExpanded'], []);
-  assert.equal(findElement(render(), 'pull-s-a/b-3'), null);
-});
-
 test('folded and archived pulls open newest-first lists with working menus', () => {
   const originalNow = Date.now;
   Date.now = () => new Date(2026, 11, 3, 17).getTime();
@@ -780,7 +755,7 @@ test('folded and archived pulls open newest-first lists with working menus', () 
     const { state, view, render } = pullFixture(pulls);
     state.shared['workstreams.prs'] = { 'a/b#4': { space: 's' } };
     let root = render();
-    assert.equal(findElement(root, 'pull-s-a/b-1').children[0], '1a ✅');
+    assert.deepEqual([...findElement(root, 'pull-row-s-a/b-1').children].map(child => child.children[0]), ['✅', '1a', 'PR#1a: title 1', 'merged']);
     assert.equal(findElement(root, 'pull-folded-s-a/b').children[0], '✅ 2');
     assert.equal(findElement(root, 'pull-archived-s-a/b').children[0], '🗄 1');
     assertPullActionIds(findElement(root, 'pulls-s-a/b'));
@@ -817,26 +792,25 @@ test('a linked pull outside the list is fetched and rendered with its real statu
       ] } })]), stderr: '' };
   };
   let root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ·');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-42').children].map(child => child.children[0]), ['·', '#42', 'Linked pull request', '']);
   assert.equal(view.jobs.length, 1);
   const job = view.jobs.shift();
   await job.work();
   view.pending.delete(job.id);
   root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '8.1 ✍️');
-  assert.equal(findElement(root, 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: PR#8.1: linked · 1 thread to answer');
-  assert.equal(findElement(root, 'pull-s-a/b-1').children[0], '#1 ·');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-42').children].map(child => child.children[0]), ['✍️', '8.1', 'PR#8.1: linked', 'you']);
+  assert.equal(findElement(root, 'pull-row-s-a/b-42').styles.tooltip[0], 'a/b #42: PR#8.1: linked · 1 thread to answer');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-1').children].map(child => child.children[0]), ['·', '#1', 'Parent', '']);
   assert.equal(state.badge, '1');
   view.movedPulls['a/b#42'].at -= 90001;
   render();
   assert.equal(view.jobs.length, 0, 'hidden views do not refresh known pulls');
   state.window = { active: true, visible: true };
+  // Projects draws no PRs but owns the badge, so even a folded workstream refreshes.
+  state.shared['workstreams.tab'] = 'projects';
   state.shared['workstreams.expanded'] = [];
   render();
-  assert.equal(view.jobs.length, 0, 'folded workstreams do not refresh known pulls');
-  state.shared['workstreams.expanded'] = ['space:s'];
-  render();
-  assert.equal(view.jobs.length, 1, 'visible open pulls refresh after the interval');
+  assert.equal(view.jobs.length, 1, 'visible pulls refresh after the interval, folded or not');
   view.jobs = [];
   view.pending.clear();
   view.movedPulls['a/b#42'].pr.state = 'MERGED';
@@ -844,33 +818,7 @@ test('a linked pull outside the list is fetched and rendered with its real statu
   assert.equal(view.jobs.length, 0, 'terminal pulls stay cached');
 });
 
-test('only open pulls make a row large: merged ones keep their chips', () => {
-  const originalNow = Date.now;
-  Date.now = () => new Date(2026, 11, 3, 17).getTime();
-  try {
-    const open = Array.from({ length: 6 }, (_, i) => ({ number: i + 1, title: `Pull ${i + 1}`, state: 'OPEN',
-      url: `https://github.com/a/b/pull/${i + 1}` }));
-    const archived = { number: 7, state: 'MERGED', title: 'Old', mergedAt: new Date(2026, 10, 20, 17).toISOString(), url: 'https://github.com/a/b/pull/7' };
-    const folded = { number: 8, state: 'MERGED', title: 'Recent', mergedAt: new Date(2026, 11, 1, 17).toISOString(), url: 'https://github.com/a/b/pull/8' };
-    const today = { number: 9, state: 'MERGED', title: 'Today', mergedAt: new Date(2026, 11, 3, 9).toISOString(), url: 'https://github.com/a/b/pull/9' };
-    const seventh = { number: 10, title: 'Pull 10', state: 'OPEN', url: 'https://github.com/a/b/pull/10' };
-    const { view, render } = pullFixture([...open, archived, folded, today, seventh], [...open.map(pr => pr.number), 7, 8, 9]);
-    let root = render();
-    assert.equal(findElement(root, 'pull-summary-s-a/b'), null);
-    assert.ok(findElement(root, 'pull-s-a/b-6'));
-    assert.ok(findElement(root, 'pull-s-a/b-9'));
-    assert.ok(findElement(root, 'pull-archived-s-a/b'));
-    assert.equal(findElement(root, 'pull-folded-s-a/b').children[0], '✅ 1');
-    findElement(root, 'pull-folded-s-a/b').handlers.on_click({}, cx);
-    assert.ok(findElement(render(), 'pull-list-s-a/b-8'));
-    view.notes[0].links.push('https://github.com/a/b/pull/10');
-    root = render();
-    assert.equal(findElement(root, 'pull-summary-s-a/b').children[0], '7 open · 7 no status');
-    assert.equal(findElement(root, 'pull-s-a/b-6'), null);
-  } finally { Date.now = originalNow; }
-});
-
-test('a failed linked lookup keeps the chip and shows the GitHub error', async () => {
+test('a failed linked lookup keeps the row and shows the GitHub error', async () => {
   const { state, view, render } = pullFixture([], [42]);
   state.exec = async () => ({ code: 1, stdout: '', stderr: 'permission denied' });
   render();
@@ -878,7 +826,7 @@ test('a failed linked lookup keeps the chip and shows the GitHub error', async (
   await job.work();
   view.pending.delete(job.id);
   const root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ·');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-42').children].map(child => child.children[0]), ['·', '#42', 'Linked pull request', '']);
   const rows = [...findElement(root, 'workstream-list').children];
   const error = rows.find(row => row.children[0] === 'GitHub PRs unavailable');
   assert.equal(error.styles.tooltip[0], 'permission denied');
@@ -897,7 +845,7 @@ test('failed thread refresh retains the last count for an open linked pull', asy
   await job.work();
   view.pending.delete(job.id);
   const root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ✍️');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-42').children].map(child => child.children[0]), ['✍️', '#42', 'Linked', 'you']);
   assert.equal(state.badge, '1');
   assert.equal(view.movedPulls['a/b#42'].threads, 2);
   assert.equal(view.movedPulls['a/b#42'].error, 'thread query failed');
@@ -931,9 +879,9 @@ test('missing linked pulls across workstreams use one batch per repo per refresh
   assert.match(calls[0][6], /p43:pullRequest\(number:43\)/);
   assert.match(calls[0][6], /p44:pullRequest\(number:44\)/);
   let root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-41').children[0], '#41 🔴');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-41').children].map(child => child.children[0]), ['🔴', '#41', 'Pull 41', 'CI']);
   assert.deepEqual(view.movedPulls['a/b#41'].pr.statusCheckRollup, [{ conclusion: 'FAILURE', status: 'COMPLETED' }, { state: 'ERROR' }]);
-  assert.equal(findElement(root, 'pull-t-a/b-42').children[0], '#42 ✍️');
+  assert.deepEqual([...findElement(root, 'pull-row-t-a/b-42').children].map(child => child.children[0]), ['✍️', '#42', 'Pull 42', 'you']);
   assert.equal(state.badge, '1');
   for (const number of [41, 42, 43, 44]) view.movedPulls[`a/b#${number}`].at -= 90001;
   render();
@@ -967,7 +915,7 @@ test('a failed repo list does not trigger linked pull lookups', async () => {
   const root = render();
   assert.equal(calls.length, 1);
   assert.equal(view.jobs.length, 0);
-  assert.equal(findElement(root, 'pull-s-a/b-41').children[0], '#41 ·');
+  assert.deepEqual([...findElement(root, 'pull-row-s-a/b-41').children].map(child => child.children[0]), ['·', '#41', 'Linked pull request', '']);
   const error = [...findElement(root, 'workstream-list').children].find(row => row.children[0] === 'GitHub PRs unavailable');
   assert.equal(error.styles.tooltip[0], 'authentication failed');
   recovered = true;
@@ -992,8 +940,8 @@ test('an alias error keeps other pull results and retries only the failed alias'
   await job.work();
   view.pending.delete(job.id);
   const root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-41').styles.tooltip[0], 'a/b #41: Pull 41');
-  assert.equal(findElement(root, 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: Linked pull request');
+  assert.equal(findElement(root, 'pull-row-s-a/b-41').styles.tooltip[0], 'a/b #41: Pull 41');
+  assert.equal(findElement(root, 'pull-row-s-a/b-42').styles.tooltip[0], 'a/b #42: Linked pull request');
   assert.equal(view.movedPulls['a/b#42'].error, 'not found');
   assert.equal(view.jobs.length, 0);
   view.movedPulls['a/b#42'].at -= 90001;
@@ -1005,11 +953,12 @@ test('an alias error keeps other pull results and retries only the failed alias'
   view.pending.delete(retry.id);
   assert.match(query, /p42:pullRequest\(number:42\)/);
   assert.doesNotMatch(query, /p41:pullRequest/);
-  assert.equal(findElement(render(), 'pull-s-a/b-42').styles.tooltip[0], 'a/b #42: Pull 42');
+  assert.equal(findElement(render(), 'pull-row-s-a/b-42').styles.tooltip[0], 'a/b #42: Pull 42');
 });
 
 function inboxFixture(spaces = []) {
   const { state, view } = fixture(spaces);
+  state.shared['workstreams.tab'] = 'prs';
   state.machines = [];
   state.window = { active: true, visible: true };
   view.registryRevision = undefined;
@@ -1082,7 +1031,7 @@ test('one search per account is single-flight, deduplicated, and retains results
     assert.equal(calls.length, 2);
     assert.deepEqual(calls.map(call => call.args[3]), ['first', 'second']);
     assert.equal(findElement(root, 'no-workstream').children[2].children[0], '1');
-    assert.equal(findElement(root, 'pull-no-workstream-a/b-1').children[0], '#1 ✍️');
+    assert.deepEqual([...findElement(root, 'pull-row-no-workstream-a/b-1').children].map(child => child.children[0]), ['✍️', '#1', 'Pull 1', 'you']);
     assert.equal(state.badge, '1');
     assert.equal(view.searchPulls.get('first').pulls[0].threads, 1);
     assert.equal(view.searchPulls.get('first').pulls[0].pr.statusCheckRollup[0].name, 'lint');
@@ -1095,7 +1044,7 @@ test('one search per account is single-flight, deduplicated, and retains results
     await runInboxJobs(view);
     root = render();
     assert.equal(calls.length, 4);
-    assert.ok(findElement(root, 'pull-no-workstream-a/b-1'));
+    assert.ok(findElement(root, 'pull-row-no-workstream-a/b-1'));
     assert.equal(findElement(root, 'unfiled-error').styles.tooltip[0], 'network down');
     assert.equal(view.jobs.length, 0, 'failure does not trigger per-PR lookups');
     assert.equal(state.badge, '1');
@@ -1132,16 +1081,16 @@ test('placement is computed for folded rows, project notes, overrides, remote br
     view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
     view.searchPulls.set('first', searchRecord(prs));
     let root = render();
-    for (const number of [1, 2, 3, 4, 5, 6]) assert.equal(findElement(root, `pull-no-workstream-a/b-${number}`), null);
+    for (const number of [1, 2, 3, 4, 5, 6]) assert.equal(findElement(root, `pull-row-no-workstream-a/b-${number}`), null);
     assert.equal(findElement(root, 'no-workstream').children[2].children[0], '4');
-    assert.ok(findElement(root, 'pull-no-workstream-a/b-7'));
+    assert.ok(findElement(root, 'pull-row-no-workstream-a/b-7'));
     view.width = 80;
     root = render();
     assert.equal(findElement(root, 'no-workstream'), null);
   } finally { Date.now = originalNow; }
 });
 
-test('unfiled chips use the existing summary, archive, menus and persisted folding', () => {
+test('unfiled rows retain archive, menus and persisted folding', () => {
   const originalNow = Date.now;
   Date.now = () => new Date(2026, 11, 3, 12).getTime();
   try {
@@ -1155,19 +1104,17 @@ test('unfiled chips use the existing summary, archive, menus and persisted foldi
     let root = render();
     assert.equal(findElement(root, 'no-workstream').children[2].children[0], '7');
     assert.equal(state.badge, '2');
-    assert.equal(findElement(root, 'pull-summary-no-workstream-a/b').children[0], '7 open · 2 waiting on you · 1 waiting on the PR below · 4 no status');
     assert.equal(findElement(root, 'pull-archived-no-workstream-a/b').children[0], '🗄 1');
-    findElement(root, 'pull-summary-no-workstream-a/b').handlers.on_click({}, cx);
     findElement(root, 'pull-archived-no-workstream-a/b').handlers.on_click({}, cx);
     root = render();
-    const chip = findElement(root, 'pull-no-workstream-a/b-2');
-    assert.equal(chip.children[0], '2.1 ⛓');
-    assertPullActionIds(findElement(root, 'pulls-no-workstream-a/b'));
+    const row = findElement(root, 'pull-row-no-workstream-a/b-2');
+    assert.deepEqual([...row.children].map(child => child.children[0]), ['⛓', '2.1', 'PR#2.1: title 2', 'PR below']);
+    assertPullActionIds(row);
     const archive = findElement(root, 'pull-list-no-workstream-a/b-8');
     assert.deepEqual([...archive.children].map(child => child.children[0]), ['8.1 ✍️', 'PR#8.1: title 8', 'Nov 19']);
     let menu;
     view.openDialog = (kind, args) => { menu = { kind, args }; };
-    chip.handlers.right({}, { stop_propagation() {} });
+    row.handlers.right({}, { stop_propagation() {} });
     assert.equal(menu.kind, 'pull');
     assert.equal(menu.args.pr.number, 2);
     assert.equal(menu.args.space, null);
@@ -1176,29 +1123,30 @@ test('unfiled chips use the existing summary, archive, menus and persisted foldi
     assert.ok(items.some(item => item.label === 'Move to project…'));
     state.shared['workstreams.prs'] = { 'a/b#2': { project: 'Filed' } };
     root = render();
-    assert.equal(findElement(root, 'pull-no-workstream-a/b-2'), null);
+    assert.equal(findElement(root, 'pull-row-no-workstream-a/b-2'), null);
     findElement(root, 'no-workstream').handlers.on_click();
     root = render();
     assert.equal(findElement(root, 'unfiled-repo-a/b'), null);
-    assert.ok(state.shared['workstreams.collapsed'].includes('\u0000unfiled'));
     assert.equal(state.badge, '2', 'folding does not hide attention');
+    assert.ok(state.shared['workstreams.prsCollapsed'].includes('\u0000unfiled'));
     view.width = 80;
     render();
     assert.equal(state.badge, '2', 'rail mode still counts unfiled PRs needing attention');
   } finally { Date.now = originalNow; }
 });
 
-test('a project note without a main space places its links, and an empty inbox is hidden', () => {
+test('a project note without a main space places its links, and an empty inbox is hidden', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
   const { view, render } = inboxFixture();
   view.notes = [{ path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: ['https://github.com/a/b/pull/1'] }];
   view.repos['a/b'] = { at: Date.now(), pulls: [], threads: {} };
   view.searchPulls.set('first', searchRecord([searchPull(1)]));
   const root = render();
-  assert.ok(findElement(root, 'pull-project-P-a/b-1'));
+  assert.ok(findElement(root, 'pull-row-project-P-a/b-1'));
   assert.equal(findElement(root, 'no-workstream'), null);
 });
 
-test('a summarized workstream still places its PRs and adding a note files the remainder', () => {
+test('a large workstream places its PRs and adding a note files the remainder', () => {
   const originalNow = Date.now;
   Date.now = () => new Date(2026, 11, 3, 12).getTime();
   try {
@@ -1209,33 +1157,34 @@ test('a summarized workstream still places its PRs and adding a note files the r
     view.repos['a/b'] = { at: Date.now(), pulls: [], threads: {} };
     view.searchPulls.set('first', searchRecord(prs));
     let root = render();
-    assert.ok(findElement(root, 'pull-summary-s-a/b'));
+    for (let number = 1; number <= 7; number++) assert.ok(findElement(root, `pull-row-s-a/b-${number}`));
     assert.equal(findElement(root, 'no-workstream').children[2].children[0], '1');
-    assert.ok(findElement(root, 'pull-no-workstream-a/b-8'));
-    for (let number = 1; number <= 7; number++) assert.equal(findElement(root, `pull-no-workstream-a/b-${number}`), null);
+    assert.ok(findElement(root, 'pull-row-no-workstream-a/b-8'));
+    for (let number = 1; number <= 7; number++) assert.equal(findElement(root, `pull-row-no-workstream-a/b-${number}`), null);
     view.notes[0].links.push(prs[7].url);
     root = render();
     assert.equal(findElement(root, 'no-workstream'), null);
   } finally { Date.now = originalNow; }
 });
 
-test('search results fill gaps on placed rows but never shadow fresher lookups', () => {
+test('search results fill gaps on placed rows but never shadow fresher lookups', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
   const { state, view, render } = pullFixture([], [42, 43]);
   state.window = { active: true, visible: true };
   view.searchPulls = new Map([['first', searchRecord([searchPull(42), searchPull(43)], { 42: 2, 43: 1 })]]);
   view.movedPulls['a/b#42'] = { at: Date.now(), pr: graphPull(42, { state: 'CLOSED' }), threads: 0 };
   let root = render();
   // The lookup says closed; the older search still says open with threads. The lookup wins.
-  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ×');
-  // A complete open list leaves #43 out, so it isn't open any more: no stale search status, and it still gets looked up.
-  assert.equal(findElement(root, 'pull-s-a/b-43').children[0], '#43 ·');
+  assert.equal(findElement(root, 'pull-row-s-a/b-42').children[0].children[0], '×');
+  // A complete open list omits #43, so it still gets looked up.
+  assert.equal(findElement(root, 'pull-row-s-a/b-43').children[0].children[0], '·');
   assert.ok(view.jobs.some(job => job.id === 'moved:a/b'));
   assert.equal(state.badge, '');
   // When the repo list fails, search fills the gap.
   view.repos['a/b'].listFailed = true;
   root = render();
-  assert.equal(findElement(root, 'pull-s-a/b-42').children[0], '#42 ×');
-  assert.equal(findElement(root, 'pull-s-a/b-43').children[0], '#43 ✍️');
+  assert.equal(findElement(root, 'pull-row-s-a/b-42').children[0].children[0], '×');
+  assert.equal(findElement(root, 'pull-row-s-a/b-43').children[0].children[0], '✍️');
   assert.equal(state.badge, '1');
 });
 
@@ -1247,7 +1196,7 @@ test('the inbox header ignores the click that ends a drag, and its error folds a
   view.suppressClick = true;
   findElement(root, 'no-workstream').handlers.on_click({}, {});
   assert.equal(view.suppressClick, false);
-  assert.ok(!(state.shared['workstreams.collapsed'] ?? []).includes('\u0000unfiled'));
+  assert.ok(!(state.shared['workstreams.prsCollapsed'] ?? []).includes('\u0000unfiled'));
   findElement(root, 'no-workstream').handlers.on_click({}, {});
   root = render();
   assert.equal(findElement(root, 'unfiled-error'), null);
@@ -1264,10 +1213,10 @@ test('the header switches between Projects and PRs and keeps the choice in share
       { number: 1, title: 'PR#1: first', state: 'OPEN', headRefName: 'one', baseRefName: 'main', reviewDecision: 'REVIEW_REQUIRED', url: 'https://github.com/a/b/pull/1' },
       { number: 2, title: 'Second', state: 'MERGED', mergedAt: new Date(2026, 11, 1, 17).toISOString(), url: 'https://github.com/a/b/pull/2' },
     ]);
+    delete state.shared['workstreams.tab'];
     let root = render();
     assert.equal(findElement(root, 'github').children[0], 'GitHub');
     assert.deepEqual(findElement(root, 'tab-projects').styles.bg, ['selected']);
-    assert.ok(findElement(root, 'pull-s-a/b-1'));
     findElement(root, 'tab-projects').handlers.on_click({}, cx);
     assert.equal(state.shared['workstreams.tab'], undefined, 'the selected tab does nothing');
     findElement(root, 'tab-prs').handlers.on_click({}, cx);
@@ -1275,13 +1224,12 @@ test('the header switches between Projects and PRs and keeps the choice in share
     root = render();
     assert.deepEqual(findElement(root, 'tab-prs').styles.bg, ['selected']);
     assert.equal(findElement(root, 'space-s'), null);
-    assert.equal(findElement(root, 'pull-s-a/b-1'), null);
-    assert.deepEqual(listIds(root), ['prs-group-s', 'pull-row-prs-s-a/b-1', 'pulls-prs-s-a/b']);
-    assert.deepEqual([...findElement(root, 'pull-row-prs-s-a/b-1').children].map(child => child.children[0]), ['👀', '1', 'PR#1: first', 'review']);
-    // The merged PR keeps the chips' aging: two working days old, so it sits in ✅.
-    assert.equal(findElement(root, 'pull-folded-prs-s-a/b').children[0], '✅ 1');
-    findElement(root, 'pull-folded-prs-s-a/b').handlers.on_click({}, cx);
-    assert.ok(findElement(render(), 'pull-list-prs-s-a/b-2'));
+    assert.deepEqual(listIds(root), ['prs-group-s', 'pull-row-s-a/b-1', 'pulls-s-a/b']);
+    assert.deepEqual([...findElement(root, 'pull-row-s-a/b-1').children].map(child => child.children[0]), ['👀', '1', 'PR#1: first', 'review']);
+    // The merged PR is two working days old, so it sits in ✅.
+    assert.equal(findElement(root, 'pull-folded-s-a/b').children[0], '✅ 1');
+    findElement(root, 'pull-folded-s-a/b').handlers.on_click({}, cx);
+    assert.ok(findElement(render(), 'pull-list-s-a/b-2'));
     // The rail has no room for tabs and keeps showing Projects.
     view.width = 80;
     root = render();
@@ -1291,7 +1239,6 @@ test('the header switches between Projects and PRs and keeps the choice in share
     view.width = 300;
     findElement(render(), 'tab-projects').handlers.on_click({}, cx);
     assert.equal(state.shared['workstreams.tab'], 'projects');
-    assert.ok(findElement(render(), 'pull-s-a/b-1'));
   } finally { Date.now = originalNow; }
 });
 
@@ -1314,32 +1261,33 @@ test('the PRs tab places every PR where Projects does, once, with No workstream 
     const prs = Array.from({ length: 5 }, (_, index) => searchPull(index + 1));
     view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
     view.searchPulls.set('first', searchRecord(prs));
+    state.shared['workstreams.tab'] = 'projects';
     let root = render();
     const placement = JSON.parse(view.snapshot);
-    assert.equal(findElement(root, 'pull-c-a/b-1'), null, 'Projects hides the folded child and its PRs');
-    assert.deepEqual([4, 5].map(number => Boolean(findElement(root, `pull-no-workstream-a/b-${number}`))), [true, true]);
+    assert.equal(findElement(root, 'pull-row-c-a/b-1'), null);
+    assert.equal(findElement(root, 'no-workstream'), null);
     state.shared['workstreams.tab'] = 'prs';
     root = render();
     assert.deepEqual(JSON.parse(view.snapshot), placement);
     const ids = listIds(root);
-    assert.deepEqual(ids, ['prs-group-p', 'pull-row-prs-p-a/b-2', 'prs-space-c', 'pull-row-prs-c-a/b-1', 'prs-group-t', 'pull-row-prs-t-a/b-3',
-      'no-workstream', 'unfiled-repo-a/b', 'pull-row-prs-no-workstream-a/b-4', 'pull-row-prs-no-workstream-a/b-5']);
+    assert.deepEqual(ids, ['prs-group-p', 'pull-row-p-a/b-2', 'prs-space-c', 'pull-row-c-a/b-1', 'prs-group-t', 'pull-row-t-a/b-3',
+      'no-workstream', 'unfiled-repo-a/b', 'pull-row-no-workstream-a/b-4', 'pull-row-no-workstream-a/b-5']);
     for (const workstream of placement.workstreams) {
-      assert.deepEqual(ids.filter(id => id.startsWith(`pull-row-prs-${workstream.space}-`)).map(id => Number(id.split('-').pop())),
+      assert.deepEqual(ids.filter(id => id.startsWith(`pull-row-${workstream.space}-`)).map(id => Number(id.split('-').pop())),
         workstream.pulls.map(pr => pr.number));
     }
     assert.equal(findElement(root, 'no-workstream').children[2].children[0], '2');
   } finally { Date.now = originalNow; }
 });
 
-test('PRs tab rows open on GitHub, ignore the click that ends a drag, and share the chip menu', () => {
+test('PRs tab rows open on GitHub, ignore the click that ends a drag, and open the PR menu', () => {
   const { state, view, render } = pullFixture([{ number: 7, title: 'Seven', state: 'OPEN', headRefName: 'x', baseRefName: 'main', url: 'https://github.com/a/b/pull/7' }]);
   state.shared['workstreams.tab'] = 'prs';
   const root = render();
   assertPullActionIds(findElement(root, 'workstream-list'));
   const calls = [];
   state.exec = async (...args) => { calls.push(args); return { code: 0, stdout: '', stderr: '' }; };
-  const row = findElement(root, 'pull-row-prs-s-a/b-7');
+  const row = findElement(root, 'pull-row-s-a/b-7');
   view.suppressClick = true;
   row.handlers.on_click();
   assert.equal(calls.length, 0);
@@ -1366,10 +1314,14 @@ test('PRs tab rows open on GitHub, ignore the click that ends a drag, and share 
   header.handlers.right({}, { stop_propagation() {} });
   assert.equal(dialog.kind, 'space');
   assert.deepEqual(dialog.args.goTo, { label: 'Go to task', id: 's' });
-  const [first] = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: dialog.args });
+  const [first, second] = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: dialog.args });
   assert.equal(first.label, 'Go to task');
+  assert.equal(second.label, 'See PRs');
   WorkstreamDialog.prototype.choose.call({ p: dialog.args, close() {} }, first.action);
   assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 's' } });
+  WorkstreamDialog.prototype.choose.call({ p: dialog.args, space: dialog.args.space, project: dialog.args.project, close() {} }, second.action);
+  assert.deepEqual(state.shared['workstreams.prsFilter'], { space: 's', reveal: true });
+  assert.equal(state.shared['workstreams.tab'], 'prs');
 });
 
 test('PRs tab headers fold on their own key and keep their counts', () => {
@@ -1395,37 +1347,37 @@ test('PRs tab headers fold on their own key and keep their counts', () => {
     state.shared['workstreams.tab'] = 'prs';
     const counts = id => [...[...findElement(render(), id).children].at(-1).children].map(child => child.children[0]);
     const click = id => { const header = findElement(render(), id); header.handlers.left({}); header.handlers.on_click({}, cx); };
-    assert.deepEqual(listIds(render()), ['prs-group-p', 'pull-row-prs-p-a/b-2', 'prs-space-c', 'pull-row-prs-c-a/b-1', 'pull-row-prs-c-a/b-6',
-      'prs-space-d', 'pull-row-prs-d-a/b-5', 'prs-group-t', 'pull-row-prs-t-a/b-3', 'no-workstream', 'unfiled-repo-a/b', 'pull-row-prs-no-workstream-a/b-4']);
-    assert.equal(findElement(render(), 'pull-row-prs-c-a/b-6').children[0].children[0], '×');
+    assert.deepEqual(listIds(render()), ['prs-group-p', 'pull-row-p-a/b-2', 'prs-space-c', 'pull-row-c-a/b-1', 'pull-row-c-a/b-6',
+      'prs-space-d', 'pull-row-d-a/b-5', 'prs-group-t', 'pull-row-t-a/b-3', 'no-workstream', 'unfiled-repo-a/b', 'pull-row-no-workstream-a/b-4']);
+    assert.equal(findElement(render(), 'pull-row-c-a/b-6').children[0].children[0], '×');
     click('prs-group-p');
     assert.deepEqual(state.shared['workstreams.prsCollapsed'], ['space:p']);
-    assert.deepEqual(listIds(render()), ['prs-group-p', 'prs-group-t', 'pull-row-prs-t-a/b-3', 'no-workstream', 'unfiled-repo-a/b', 'pull-row-prs-no-workstream-a/b-4']);
+    assert.deepEqual(listIds(render()), ['prs-group-p', 'prs-group-t', 'pull-row-t-a/b-3', 'no-workstream', 'unfiled-repo-a/b', 'pull-row-no-workstream-a/b-4']);
     assert.deepEqual(counts('prs-group-p'), ['3', '✍️ 1'], 'a folded project still says what needs you');
     // Projects keeps its own fold state.
     assert.equal(state.shared['workstreams.collapsed'], undefined);
     state.shared['workstreams.tab'] = 'projects';
-    assert.ok(findElement(render(), 'pull-p-a/b-2'));
     state.shared['workstreams.collapsed'] = ['P'];
     state.shared['workstreams.tab'] = 'prs';
     click('prs-group-p');
     assert.deepEqual(state.shared['workstreams.prsCollapsed'], []);
     assert.deepEqual(state.shared['workstreams.collapsed'], ['P']);
-    assert.ok(findElement(render(), 'pull-row-prs-c-a/b-1'), 'folding P in Projects leaves the PRs tab open');
+    assert.ok(findElement(render(), 'pull-row-c-a/b-1'), 'folding P in Projects leaves the PRs tab open');
     // Folding a workstream folds what's nested under it and counts it too.
     click('prs-space-c');
     const ids = listIds(render());
-    assert.ok(ids.includes('prs-space-c') && !ids.includes('pull-row-prs-c-a/b-1') && !ids.includes('prs-space-d'));
+    assert.ok(ids.includes('prs-space-c') && !ids.includes('pull-row-c-a/b-1') && !ids.includes('prs-space-d'));
     assert.deepEqual(counts('prs-space-c'), ['2', '✍️ 1']);
     click('no-workstream');
-    assert.ok(!listIds(render()).includes('pull-row-prs-no-workstream-a/b-4'));
+    assert.ok(!listIds(render()).includes('pull-row-no-workstream-a/b-4'));
     assert.deepEqual([...findElement(render(), 'no-workstream').children].slice(2).map(child => child.children[0]), ['1', '✍️ 1']);
     assert.ok(!state.shared['workstreams.collapsed'].includes('\u0000unfiled'));
     assert.equal(state.badge, '2');
   } finally { Date.now = originalNow; }
 });
 
-test('the PRs tab lists a big stack row by row and shows a project without a main space', () => {
+test('the PRs tab lists a big stack row by row and shows a project without a main space', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
   const { state, view, render } = inboxFixture([{ id: 'c', name: 'P: child', machine: null, tabs: [] }]);
   state.shared['workstreams.tab'] = 'prs';
   state.shared['workstreams.prs'] = { 'a/b#8': { project: 'P' } };
@@ -1434,8 +1386,8 @@ test('the PRs tab lists a big stack row by row and shows a project without a mai
     { path: '/child.md', file: 'child', spaces: ['P: child'], links: prs.slice(0, 7).map(pr => pr.url) }];
   view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
   const root = render();
-  assert.deepEqual(listIds(root), ['prs-group-P', 'pull-row-prs-project-P-a/b-8', 'prs-space-c',
-    ...[1, 2, 3, 4, 5, 6, 7].map(number => `pull-row-prs-c-a/b-${number}`)]);
+  assert.deepEqual(listIds(root), ['prs-group-P', 'pull-row-project-P-a/b-8', 'prs-space-c',
+    ...[1, 2, 3, 4, 5, 6, 7].map(number => `pull-row-c-a/b-${number}`)]);
   // A project without a main space folds by name, and its menu is the project menu.
   let dialog;
   view.openDialog = (kind, args) => { dialog = { kind, args }; };
@@ -1457,5 +1409,143 @@ test('the Dock badge counts each PR once, whichever tab is showing', () => {
     assert.equal(state.badge, '2', tab);
   }
   const root = render();
-  assert.equal(findElement(root, 'pull-row-prs-s-a/b-1').children[3].children[0], 'you');
+  assert.equal(findElement(root, 'pull-row-s-a/b-1').children[3].children[0], 'you');
+});
+
+function filterFixture() {
+  const { state, view, render } = inboxFixture([
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'c', name: 'P: child', machine: null, tabs: [] },
+    { id: 'd', name: 'P: child: deep', machine: null, tabs: [] },
+    { id: 's', name: 'P: sibling', machine: null, tabs: [] },
+    { id: 't', name: 'Task', machine: null, tabs: [] },
+  ]);
+  const prs = Array.from({ length: 6 }, (_, i) => searchPull(i + 1));
+  view.notes = [
+    { path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: [prs[0].url] },
+    { path: '/child.md', file: 'child', spaces: ['P: child'], links: [prs[1].url] },
+    { path: '/deep.md', file: 'deep', spaces: ['P: child: deep'], links: [prs[2].url] },
+    { path: '/sibling.md', file: 'sibling', spaces: ['P: sibling'], links: [prs[3].url] },
+    { path: '/task.md', file: 'task', spaces: ['Task'], links: [prs[4].url] },
+  ];
+  view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: { 2: 1 } };
+  view.searchPulls.set('first', searchRecord(prs, { 2: 1, 6: 1 }));
+  return { state, view, render };
+}
+
+test('Projects has no PR rows or inbox but counts placed and unfiled PRs needing you', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.tab'] = 'projects';
+  const root = render();
+  assert.ok(findElement(root, 'space-p'));
+  assert.ok(!listIds(root).some(id => id?.startsWith('pull-') || id?.startsWith('pulls-')));
+  assert.equal(findElement(root, 'no-workstream'), null);
+  assert.equal(state.badge, '2');
+});
+
+test('See PRs opens the selected workstream or project from each context menu', () => {
+  const { state, view } = fixture([
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'c', name: 'P: child', machine: null, tabs: [] },
+    { id: 'q', name: 'Q: child', machine: null, tabs: [] },
+  ]);
+  state.shared['workstreams.expanded'] = ['space:p'];
+  view.notes = [
+    { path: '/P.md', file: 'P', type: 'project-index', spaces: [], links: [] },
+    { path: '/Q.md', file: 'Q', type: 'project-index', spaces: [], links: [] },
+  ];
+  let dialog;
+  view.openDialog = (kind, args) => { dialog = { kind, args }; };
+  for (const [id, expected] of [
+    ['space-c', { space: 'c', reveal: true }],
+    ['space-p', { project: 'P', reveal: true }],
+    ['project-name-Q', { project: 'Q', reveal: true }],
+  ]) {
+    state.shared['workstreams.tab'] = 'projects';
+    const root = renderFixture(view, state);
+    const row = findElement(root, id);
+    assert.ok(row, `missing menu target ${id}`);
+    row.handlers.right({}, { stop_propagation() {} });
+    const { kind, args } = dialog;
+    const items = WorkstreamDialog.prototype.menuItems.call({ menu: kind, p: args, project: args.project });
+    assert.equal(items[0].label, 'See PRs');
+    let closed = false;
+    WorkstreamDialog.prototype.choose.call({ p: args, space: args.space, project: args.project, close() { closed = true; } }, items[0].action);
+    assert.deepEqual(state.shared['workstreams.prsFilter'], expected);
+    assert.equal(state.shared['workstreams.tab'], 'prs');
+    assert.equal(closed, true);
+  }
+});
+
+test('a space filter includes descendants, hides the inbox, and can be cleared', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsFilter'] = { space: 'c' };
+  let root = render();
+  assert.equal(findElement(root, 'prs-filter').children[0].children[0], 'PRs for P: child');
+  assert.ok(findElement(root, 'pull-row-c-a/b-2'));
+  assert.ok(findElement(root, 'pull-row-d-a/b-3'));
+  for (const id of ['pull-row-p-a/b-1', 'pull-row-s-a/b-4', 'pull-row-t-a/b-5', 'no-workstream']) assert.equal(findElement(root, id), null);
+  assert.equal(state.badge, '2', 'filtering does not hide attention');
+  findElement(root, 'prs-filter-clear').handlers.on_click({}, cx);
+  assert.equal(state.shared['workstreams.prsFilter'], null);
+  root = render();
+  assert.equal(findElement(root, 'prs-filter'), null);
+  for (const id of ['pull-row-p-a/b-1', 'pull-row-s-a/b-4', 'pull-row-t-a/b-5', 'no-workstream']) assert.ok(findElement(root, id));
+});
+
+test('a project filter shows its project and workstreams but not other PRs', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsFilter'] = { project: 'P' };
+  const root = render();
+  assert.equal(findElement(root, 'prs-filter').children[0].children[0], 'PRs for P');
+  for (const id of ['pull-row-p-a/b-1', 'pull-row-c-a/b-2', 'pull-row-d-a/b-3', 'pull-row-s-a/b-4']) assert.ok(findElement(root, id));
+  assert.equal(findElement(root, 'pull-row-t-a/b-5'), null);
+  assert.equal(findElement(root, 'no-workstream'), null);
+});
+
+test('See PRs unfolds what it opens once, then folding works again', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsCollapsed'] = ['space:p', 'space:c', 'space:t'];
+  state.shared['workstreams.prsFilter'] = { space: 'c', reveal: true };
+  let root = render();
+  assert.ok(findElement(root, 'pull-row-c-a/b-2'), 'the folded target opens');
+  assert.deepEqual(state.shared['workstreams.prsCollapsed'], ['space:t'], 'other folds stay');
+  assert.deepEqual(state.shared['workstreams.prsFilter'], { space: 'c' });
+  findElement(render(), 'prs-space-c').handlers.on_click({}, cx);
+  assert.equal(findElement(render(), 'pull-row-c-a/b-2'), null);
+});
+
+test('a project filter naming a project that is gone is ignored', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsFilter'] = { project: 'Renamed away' };
+  const root = render();
+  assert.equal(findElement(root, 'prs-filter'), null);
+  assert.ok(findElement(root, 'no-workstream'));
+});
+
+test('clicking PRs clears a filter whether the tab is selected or not', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  for (const tab of ['prs', 'projects']) {
+    state.shared['workstreams.tab'] = tab;
+    state.shared['workstreams.prsFilter'] = { space: 'c' };
+    findElement(render(), 'tab-prs').handlers.on_click({}, cx);
+    assert.equal(state.shared['workstreams.prsFilter'], null);
+    assert.equal(state.shared['workstreams.tab'], 'prs');
+    assert.ok(findElement(render(), 'no-workstream'));
+  }
+});
+
+test('a filter for a removed space is ignored', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 3, 12).getTime());
+  const { state, render } = filterFixture();
+  state.shared['workstreams.prsFilter'] = { space: 'gone' };
+  const root = render();
+  assert.equal(findElement(root, 'prs-filter'), null);
+  for (const id of ['pull-row-p-a/b-1', 'pull-row-c-a/b-2', 'pull-row-d-a/b-3', 'pull-row-s-a/b-4', 'pull-row-t-a/b-5', 'no-workstream']) assert.ok(findElement(root, id));
 });
