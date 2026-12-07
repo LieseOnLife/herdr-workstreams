@@ -66,14 +66,15 @@ const failedCheck = check => FAILED.includes(check?.conclusion || check?.state);
 
 export function pullIcon(pr, threads = 0, stacked = false) {
   if (pr.state === "MERGED" || pr.mergedAt) return "✅";
-  if (threads && pr.state !== "CLOSED") return "✍️";
+  if (pr.state === "CLOSED") return "×";
+  if (threads) return "✍️";
   if (pr.isDraft) return "✏️";
   if (pr.reviewDecision === "CHANGES_REQUESTED") return "✍️";
   if ((pr.statusCheckRollup ?? []).some(failedCheck)) return "🔴";
   if (pr.reviewDecision === "REVIEW_REQUIRED") return "👀";
   if (pr.reviewDecision === "APPROVED") return "✓";
   if (pr.state === "OPEN" && stacked) return "⛓";
-  return pr.state === "CLOSED" ? "×" : "·";
+  return "·";
 }
 
 // What an open PR's agent should hear about: failed checks by name, review threads to answer,
@@ -105,6 +106,10 @@ export function pullLabel(pr) {
   return pr.title?.match(/\bPR#\s*([0-9]+[a-z0-9.]*)/i)?.[1] ?? `#${pr.number}`;
 }
 
+// Who a PR is waiting on, from its icon, for the PRs tab's rows.
+const WAITING = { "✅": "merged", "✍️": "you", "✏️": "draft", "🔴": "CI", "👀": "review", "✓": "approved", "⛓": "PR below", "×": "closed" };
+export const pullWaiting = icon => WAITING[icon] ?? "";
+
 // Count elapsed time on local weekdays, including daylight-saving transitions.
 function workingMilliseconds(from, to, limit = Infinity) {
   let current = new Date(from).getTime(), end = new Date(to).getTime(), total = 0;
@@ -134,16 +139,4 @@ export function unfiledStale(pr, now = Date.now()) {
   cutoff.setDate(cutoff.getDate() - 14);
   const updated = Date.parse(pr.updatedAt);
   return Number.isFinite(updated) && updated < cutoff.getTime();
-}
-
-export function pullSummary(pulls, threads, stacked) {
-  const counts = { open: 0, "✍️": 0, "🔴": 0, "👀": 0, "✓": 0, "⛓": 0, "✏️": 0, "·": 0 };
-  for (const pr of pulls) {
-    if (pr.state !== "OPEN" && pr.state !== "UNKNOWN") continue;
-    if (pr.state === "OPEN") counts.open++;
-    counts[pullIcon(pr, threads[pr.number] ?? 0, stacked.has(pr.number))]++;
-  }
-  return [["open", "open"], ["✍️", "waiting on you"], ["🔴", "CI failing"], ["👀", "waiting for review"],
-    ["✓", "approved"], ["⛓", "waiting on the PR below"], ["✏️", "draft"], ["·", "no status"]]
-    .filter(([key]) => counts[key]).map(([key, label]) => `${counts[key]} ${label}`).join(" · ");
 }
