@@ -1,48 +1,80 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
-import { ackToken } from '../mods/workstreams/glance.js';
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { ackToken } from "../mods/workstreams/glance.js";
 
+// As in sidebar.test.js, these describe the native elements and expose their handlers.
 const modules = {
-  'gpui-kit': `
+  "gpui-kit": `
     export class View {}
     function element() {
-      const target = { children: [], styles: {} };
+      const target = { children: [], handlers: {}, styles: {} };
       const proxy = new Proxy(target, { get(object, key) {
         if (key === 'children') return new Proxy(children => { object.children.push(...children); return proxy; }, { get(_fn, property) { return object.children[property]; } });
         if (key in object) return object[key];
         if (key === 'child') return child => { object.children.push(child); return proxy; };
         if (key === 'when') return (condition, apply) => { if (condition) apply(proxy); return proxy; };
+        if (key === 'on_mouse_down' || key === 'on_mouse_up') return (button, handler) => { object.handlers[key + '-' + button] = handler; return proxy; };
+        if (String(key).startsWith('on_')) return handler => { object.handlers[key] = handler; return proxy; };
         return (...args) => { if (key === 'id') object.id = args[0]; else object.styles[key] = args; return proxy; };
       } });
       return proxy;
     }
     export const div = element, svg = element, image = element;
+    export const PathBuilder = { fill() { const b = { move_to: () => b, line_to: () => b, close: () => b, build: () => ({}) }; return b; } };
+    export const Background = { linear_gradient: () => ({}) };
   `,
-  'gpui-base': `
+  "gpui-base": `
     import { div } from 'gpui-kit';
-    export const h_flex = div, Button = { new: div }, Scrollbar = { horizontal: div }, ScrollHandle = { new: () => ({ scroll_to_item() {} }) };
+    export const h_flex = div, v_flex = div, Button = { new: () => div() };
+    export const ScrollHandle = { new: () => ({ x: 0, width: 0, calls: [], offset() { return { x: this.x }; }, viewport_size() { return { width: this.width }; }, scroll_to_item(i) { this.calls.push(i); } }) };
   `,
   herdr: `
     const state = () => globalThis.__tabsTest;
     export const agents = () => state().agents, spaces = () => state().spaces, panes = () => state().panes, terminals = () => state().terminals;
+    export const checking = () => false, props = () => state().props, theme = () => ({ chrome: '#123456', foreground: '#111111', muted: '#333333', blocked: '#ff0000', done: '#00ff00', working: 'blue', ansi6: 'calm', selected: '#eeeeee' });
+    export const window = () => state().window, layout = () => state().layout, layoutOptions = () => ({}), settings = () => ({ zoom: state().zoom });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
-    export const checking = () => false, layout = () => null, layoutOptions = () => ({}), settings = () => ({ zoom: 1 }), window = () => ({});
-    export const run = () => {}, openOverlay = () => {}, theme = () => ({ blocked: 'pink', done: 'green', working: 'blue', ansi6: 'calm', muted: 'muted' });
+    export const run = (name, args) => state().commands.push({ name, args });
+    export const openOverlay = spec => state().overlays.push(spec), closeOverlay = id => state().closed.push(id);
   `,
 };
 registerHooks({ resolve(specifier, context, next) {
   if (modules[specifier]) return { url: `data:text/javascript,${encodeURIComponent(modules[specifier])}`, shortCircuit: true };
   return next(specifier, context);
 } });
-const { default: Tabs } = await import('../mods/workstreams-tabs/main.js');
+const { default: Tabs } = await import("../mods/workstreams-tabs/main.js");
+const { div } = await import("gpui-kit");
+globalThis.window = { paint_path: () => div() };
+globalThis.localStorage = { getItem: () => null, setItem() {} };
+
+function fixture(tabs) {
+  const state = globalThis.__tabsTest = {
+    spaces: [{ id: "space", active: true, tabs }], agents: [], panes: [], terminals: [], props: {},
+    window: {}, layout: null, shared: { "workspace.panels": [] }, zoom: 1,
+    commands: [], overlays: [], closed: [],
+  };
+  const tasks = [];
+  const cx = {
+    notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() {} }),
+    timer: { after(_ms, callback) { const task = { callback, cancel() { this.cancelled = true; } }; tasks.push(task); return task; } },
+  };
+  const flush = () => { while (tasks.length) { const task = tasks.shift(); if (!task.cancelled) task.callback(cx); } };
+  const view = new Tabs();
+  view.init({}, cx);
+  return { state, view, cx, flush };
+}
 
 function find(node, id) {
-  if (!node || typeof node !== 'object') return null;
+  if (!node || typeof node !== "object") return null;
   if (node.id === id) return node;
-  for (const child of node.children ?? []) { const found = find(child, id); if (found) return found; }
+  for (const child of node.children ?? []) {
+    const result = find(child, id);
+    if (result) return result;
+  }
   return null;
 }
+
 function dot(node) {
   if (!node || typeof node !== 'object') return null;
   if (node.styles?.size?.[0] === 6) return node.styles.bg?.[0] ?? null;
@@ -50,37 +82,164 @@ function dot(node) {
   return null;
 }
 
+function measureSlots(root, tabs, cx, width = 100) {
+  for (const tab of tabs) find(root, `tab-slot-${tab.id}`).handlers.on_size_change({ width }, cx);
+}
+
+test("overflow counts follow measured tabs and both sides open the matching tabs", () => {
+  const tabs = ["a", "b", "c", "d"].map(id => ({ id, name: id, named: true, active: id === "c" }));
+  const { state, view, cx, flush } = fixture(tabs);
+  view.scroll.width = 400;
+  let row = view.render(cx);
+  measureSlots(row, tabs, cx);
+  flush();
+  row = view.render(cx);
+  assert.equal(find(row, "more-left"), null);
+  assert.equal(find(row, "more-right"), null);
+
+  view.scroll.x = 150;
+  view.scroll.width = 200;
+  find(row, "tab-scroll").handlers.on_size_change({}, cx);
+  flush();
+  row = view.render(cx);
+  const left = find(row, "more-left"), right = find(row, "more-right");
+  assert.deepEqual([...left.children], ["‹ 2"]);
+  assert.deepEqual([...right.children], ["1 ›"]);
+  assert.deepEqual(left.styles.accessibility_label, ["2 more tabs"]);
+  assert.deepEqual(right.styles.tooltip, ["1 more"]);
+  left.handlers.on_click();
+  right.handlers.on_click();
+  assert.equal(state.overlays[0].mod, "workstreams-tabs");
+  assert.deepEqual(state.overlays.map(overlay => overlay.props.hidden), [["b", "a"], ["d"]]);
+
+  state.props = { ...state.overlays[1].props, overlay: "popup" };
+  const menu = new Tabs();
+  menu.init({}, cx);
+  const popup = menu.render(cx);
+  assert.equal(find(popup, "hidden-tab-a"), null);
+  find(popup, "hidden-tab-d").handlers.on_click();
+  assert.deepEqual(state.closed, ["popup"]);
+  assert.deepEqual(state.commands.at(-1), { name: "tab.select", args: { id: "d" } });
+
+  state.props = {};
+  view.scroll.x = 0;
+  view.scroll.width = 400;
+  find(row, "tab-scroll").handlers.on_size_change({}, cx);
+  flush();
+  row = view.render(cx);
+  assert.equal(find(row, "more-left"), null);
+  assert.equal(find(row, "more-right"), null);
+});
+
+test("overflow counts use logical tab widths at zoom", () => {
+  const tabs = ["a", "b", "c", "d"].map(id => ({ id, name: id, named: true, active: id === "b" }));
+  const { state, view, cx, flush } = fixture(tabs);
+  state.zoom = 2;
+  view.scroll.x = 100;
+  view.scroll.width = 200;
+  let row = view.render(cx);
+  measureSlots(row, tabs, cx, 200);
+  flush();
+  row = view.render(cx);
+  assert.deepEqual([...find(row, "more-left").children], ["‹ 1"]);
+  assert.deepEqual([...find(row, "more-right").children], ["1 ›"]);
+});
+
+test("hidden tab menu retains title stripping, needs-you status, and keyboard selection", () => {
+  const tabs = [
+    { id: "a", name: "shell", named: false, status: "done", active: true },
+    { id: "b", name: "second", named: true, status: "working" },
+  ];
+  const { state, cx } = fixture(tabs);
+  state.panes = [{ tab: "a", terminal: "t1", status: "done", title: "HERDR: Fix the tabs", program: { name: "omp", key: "omp", agent: true } }];
+  state.terminals = [{ address: "t1", labels: { "workstreams.glance": "❓ needs an answer" } }];
+  state.props = { hidden: ["a", "b"], overlay: "popup" };
+  const menu = new Tabs();
+  menu.init({}, cx);
+  let popup = menu.render(cx);
+  const first = find(popup, "hidden-tab-a");
+  assert.equal(first.children[1].children[0], "Fix the tabs");
+  assert.deepEqual(first.children[2].styles.bg, ["#ff0000"]);
+  popup.handlers.on_key_down({ key: "down" }, cx);
+  popup = menu.render(cx);
+  popup.handlers.on_key_down({ key: "enter" }, cx);
+  assert.deepEqual(state.closed, ["popup"]);
+  assert.deepEqual(state.commands.at(-1), { name: "tab.select", args: { id: "b" } });
+});
+
+test("closed tabs disappear from overflow counts and an empty space clears them", () => {
+  const tabs = ["a", "b", "c"].map(id => ({ id, name: id, named: true, active: id === "a" }));
+  const { state, view, cx, flush } = fixture(tabs);
+  view.scroll.width = 100;
+  let row = view.render(cx);
+  measureSlots(row, tabs, cx);
+  flush();
+  row = view.render(cx);
+  assert.deepEqual([...find(row, "more-right").children], ["2 ›"]);
+  state.spaces[0].tabs = tabs.slice(0, 2);
+  row = view.render(cx);
+  assert.equal(view.widths.has("c"), false);
+  flush();
+  row = view.render(cx);
+  assert.deepEqual([...find(row, "more-right").children], ["1 ›"]);
+  find(row, "tab-scroll").handlers.on_size_change({}, cx);
+  const pending = view.measuring;
+  assert.ok(pending);
+  assert.deepEqual(view.edges, { left: [], right: ["b"] });
+  state.spaces[0].tabs = [];
+  row = view.render(cx);
+  assert.equal(pending.cancelled, true);
+  assert.equal(view.measuring, null);
+  assert.deepEqual(view.edges, { left: [], right: [] });
+  flush();
+  row = view.render(cx);
+  assert.equal(find(row, "more-left"), null);
+  assert.equal(find(row, "more-right"), null);
+});
+
 test('tab marks follow checked and done acknowledgements, and return for a new turn', () => {
   const agent = { address: 't', status: 'done', since: 10 }, terminal = { address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } };
-  const state = globalThis.__tabsTest = {
-    agents: [agent], terminals: [terminal], panes: [{ tab: 'tab', terminal: 't', status: 'done', program: { agent: true, name: 'OMP' } }],
-    spaces: [{ id: 'space', active: true, tabs: [{ id: 'tab', name: 'OMP', status: 'done', active: false }] }], shared: {},
-  };
-  const view = new Tabs(); view.init();
-  const marker = () => dot(find(view.render({ notify() {} }), 'tab-tab'));
-  assert.equal(marker(), 'pink');
+  const { state, view, cx } = fixture([{ id: 'tab', name: 'OMP', status: 'done', active: false }]);
+  state.agents = [agent]; state.terminals = [terminal];
+  state.panes = [{ tab: 'tab', terminal: 't', status: 'done', program: { agent: true, name: 'OMP' } }];
+  const marker = () => dot(find(view.render(cx), 'tab-tab'));
+  assert.equal(marker(), '#ff0000');
   state.shared['workstreams.acks'] = { t: { kind: 'checked', token: ackToken(agent, terminal) } };
   assert.equal(marker(), 'calm');
   state.shared['workstreams.acks'].t.kind = 'done';
   assert.equal(marker(), null);
   agent.since++;
-  assert.equal(marker(), 'pink');
+  assert.equal(marker(), '#ff0000');
   state.shared['workstreams.acks'].t = { kind: 'done', token: ackToken(agent, terminal) };
   terminal.labels['workstreams.glance'] = '❓ Another question?';
-  assert.equal(marker(), 'pink');
+  assert.equal(marker(), '#ff0000');
 });
 
 test('a checked agent never hides another pane needing attention', () => {
   const agents = [{ address: 'a', status: 'blocked', since: 1 }, { address: 'b', status: 'blocked', since: 2 }];
   const terminals = agents.map(agent => ({ address: agent.address, labels: {} }));
-  const state = globalThis.__tabsTest = {
-    agents, terminals, panes: agents.map(agent => ({ tab: 'tab', terminal: agent.address, status: 'blocked' })),
-    spaces: [{ id: 'space', active: true, tabs: [{ id: 'tab', name: 'Tab', status: 'blocked' }] }],
-    shared: { 'workstreams.acks': { a: { kind: 'checked', token: ackToken(agents[0], terminals[0]) } } },
-  };
-  const view = new Tabs(); view.init();
-  const marker = () => dot(find(view.render({ notify() {} }), 'tab-tab'));
-  assert.equal(marker(), 'pink');
+  const { state, view, cx } = fixture([{ id: 'tab', name: 'Tab', status: 'blocked' }]);
+  state.agents = agents; state.terminals = terminals;
+  state.panes = agents.map(agent => ({ tab: 'tab', terminal: agent.address, status: 'blocked' }));
+  state.shared['workstreams.acks'] = { a: { kind: 'checked', token: ackToken(agents[0], terminals[0]) } };
+  const marker = () => dot(find(view.render(cx), 'tab-tab'));
+  assert.equal(marker(), '#ff0000');
   state.shared['workstreams.acks'].b = { kind: 'done', token: ackToken(agents[1], terminals[1]) };
   assert.equal(marker(), 'calm');
+});
+
+test('hidden tabs use the same acknowledgement and urgency marks as the tab bar', () => {
+  const agent = { address: 't', status: 'blocked', since: 10 }, terminal = { address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } };
+  const { state, view, cx } = fixture([{ id: 'tab', name: 'Tab', status: 'blocked' }]);
+  state.agents = [agent]; state.terminals = [terminal]; state.panes = [{ tab: 'tab', terminal: 't', status: 'blocked' }];
+  state.props = { hidden: ['tab'], overlay: 'popup' };
+  const menu = new Tabs(); menu.init({}, cx);
+  const marks = () => [dot(find(view.render(cx), 'tab-tab')), dot(find(menu.render(cx), 'hidden-tab-tab'))];
+  assert.deepEqual(marks(), ['#ff0000', '#ff0000']);
+  state.shared['workstreams.acks'] = { t: { kind: 'checked', token: ackToken(agent, terminal) } };
+  assert.deepEqual(marks(), ['calm', 'calm']);
+  state.shared['workstreams.acks'].t.kind = 'done';
+  assert.deepEqual(marks(), [null, null]);
+  terminal.labels['workstreams.glance'] = '🚨 Needs you now';
+  assert.deepEqual(marks(), ['#ff0000', '#ff0000']);
 });
