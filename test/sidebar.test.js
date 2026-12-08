@@ -12,7 +12,7 @@ const modules = {
         if (key in object) return object[key];
         if (key === 'child') return child => { object.children.push(child); return proxy; };
         if (key === 'when') return (condition, apply) => { if (condition) apply(proxy); return proxy; };
-        if (key === 'on_click' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move') return handler => { object.handlers[key] = handler; return proxy; };
+        if (key === 'on_click' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move' || key === 'on_item_click') return handler => { object.handlers[key] = handler; return proxy; };
         if (key === 'on_mouse_down' || key === 'on_window_mouse_up') return (button, handler) => { object.handlers[key === 'on_mouse_down' ? button : key] = handler; return proxy; };
         return (...args) => { if (key === 'id') object.id = args[0]; else object.styles[key] = args; return proxy; };
       } });
@@ -22,7 +22,8 @@ const modules = {
   `,
   "gpui-base": `
     import { div } from 'gpui-kit';
-    export const v_flex = div, h_flex = div, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = { new: () => ({ release() {} }) };
+    export const v_flex = div, h_flex = div, InputState = {}, Input = { new: div }, Scrollbar = { vertical: div }, VirtualListScrollHandle = { new: () => ({ release() {} }) };
+    export const v_virtual_list = (id, count, _heights, key) => { const el = div().id(id); el.keys = Array.from({ length: count }, (_, i) => key(i)); return el; };
   `,
   herdr: `
     const state = () => globalThis.__sidebarTest;
@@ -45,10 +46,11 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const { default: Workstreams } = await import("../mods/workstreams/main.js");
-const { groupSpaces, treeOrder } = await import("../mods/workstreams/registry.js");
+const { groupSpaces, treeOrder, workstreamKey } = await import("../mods/workstreams/registry.js");
 const { WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const { div } = await import("gpui-kit");
 const theme = { selected: "selected", hover: "hover", accent: "accent", foreground: "foreground", dim: "dim", raised: "raised" };
+const derivedKey = (group, name) => workstreamKey({ space: null, group, name });
 function fixture(spaces) {
   const state = globalThis.__sidebarTest = { spaces, shared: {}, commands: [], notifications: [], overlays: [] };
   const view = new Workstreams();
@@ -240,22 +242,22 @@ test('entering a row does not undo the edge zone the pointer is in', () => {
   assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: '3', index: 2 } }]);
 });
 
-test('a sibling that cannot take the space as a child reorders from its middle', () => {
+test('flat tasks with matching name prefixes can nest when neither is a tree descendant', async () => {
   const spaces = [{ id: 'x', name: 'X', machine: null }, { id: 'xy', name: 'X: y', machine: null }];
-  for (const [y, place, moves] of [[13, 'before', []], [17, 'after', [{ name: 'space.move', args: { id: 'x', index: 2 } }]]]) {
-    const { state, view } = fixture(spaces);
-    state.shared['workstreams.projects'] = { xy: null };
-    const group = groupSpaces(spaces, [], { xy: null }).find(item => item.tasks), entries = treeOrder(group, new Set());
-    const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
-    row('x').handlers.left(press);
-    view.dragMove(move(116, 230, 26, 30), cx);
-    row('xy').handlers.on_hover(true, cx);
-    assert.equal(view.hoveredDrop, null);
-    row('xy').handlers.on_mouse_move(over(y), cx);
-    assert.equal(view.hoveredDrop.place, place);
-    view.drop(cx);
-    assert.deepEqual(state.commands, moves);
-  }
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.projects'] = { xy: null };
+  view.dirs = [];
+  const group = groupSpaces(spaces, [], { xy: null }).find(item => item.tasks), entries = treeOrder(group, new Set());
+  const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
+  row('x').handlers.left(press);
+  view.dragMove(move(116, 230, 26, 30), cx);
+  row('xy').handlers.on_hover(true, cx);
+  assert.equal(view.hoveredDrop.place, 'into');
+  let pending;
+  view.drop({ notify() {}, spawn(work) { pending = work(); } });
+  await pending;
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'x', name: 'X: y: X' } }]);
+  assert.equal(state.shared['workstreams.projects'].x, 'X: y');
 });
 
 test('sibling edge drops move to the first and last positions without renaming', () => {
@@ -879,6 +881,76 @@ test("ticket and OpenSpec chips show on the workstream and in the agents' snapsh
   ]);
 });
 
+test("workstreams without spaces fold, roll up status, and appear in the snapshot and rail", () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: a: child', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.agents = [{ address: 't', space: 'c', status: 'blocked', title: 'agent' }];
+  const key = derivedKey('P', 'P: a');
+  let root = renderFixture(view, state), row = findElement(root, `space-${key}`);
+  assert.ok(row.id);
+  assert.equal(row.children.at(-1).children[0], '● needs you');
+  assert.ok(findElement(row, `fold-${key}`).id);
+  const item = JSON.parse(view.snapshot).workstreams.find(entry => entry.name === 'P: a');
+  assert.equal(item.space, null);
+  assert.equal(item.status, 'blocked');
+  assert.deepEqual(item.agents, []);
+  row.handlers.left(press);
+  row.handlers.on_click();
+  assert.deepEqual(state.shared['workstreams.collapsed'], [key]);
+  assert.equal(findElement(renderFixture(view, state), 'space-c'), null);
+  row = findElement(renderFixture(view, state, 100), `space-${key}`);
+  row.handlers.left(press);
+  row.handlers.on_click();
+  assert.ok(findElement(renderFixture(view, state, 100), 'space-c'));
+  assert.deepEqual(state.commands, []);
+});
+
+test("a spaceless workstream drags its descendants as a block", () => {
+  const spaces = ['P', 'P: a: x', 'P: a: y', 'P: b'].map((name, index) => ({ id: String(index), name, machine: null, tabs: [] }));
+  const { state, view } = fixture(spaces);
+  let root = renderFixture(view, state);
+  findElement(root, `space-${derivedKey('P', 'P: a')}`).handlers.left(press);
+  root.handlers.on_window_mouse_move(dragTo, cx);
+  findElement(renderFixture(view, state), 'space-3').handlers.on_mouse_move(over(29), cx);
+  view.drop(cx);
+  assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: '1', index: 4 } }, { name: 'space.move', args: { id: '2', index: 4 } }]);
+});
+
+test("spaces and workstreams without spaces can nest into each other", async () => {
+  for (const [source, target, expected] of [
+    ['space-3', `space-${derivedKey('P', 'P: a')}`, ['P: a: b']],
+    [`space-${derivedKey('P', 'P: a')}`, 'space-3', ['P: b: a: x', 'P: b: a: y']],
+  ]) {
+    const spaces = ['P', 'P: a: x', 'P: a: y', 'P: b'].map((name, index) => ({ id: String(index), name, machine: null, tabs: [] }));
+    const { state, view } = fixture(spaces);
+    view.dirs = [];
+    let root = renderFixture(view, state);
+    findElement(root, source).handlers.left(press);
+    root.handlers.on_window_mouse_move(dragTo, cx);
+    findElement(renderFixture(view, state), target).handlers.on_mouse_move(over(15), cx);
+    state.machines = [{ name: null, layout: 'ready' }];
+    let pending;
+    view.drop({ notify() {}, spawn(work) { pending = work(); } });
+    await pending;
+    assert.deepEqual(state.commands.filter(command => command.name === 'space.rename').map(command => command.args.name), expected);
+    assert.deepEqual(state.notifications, []);
+  }
+});
+
+test("an agent dropped on a workstream without a space targets its name", () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [{ id: 'tab', panes: 1 }] }, { id: 'c', name: 'P: a: child', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.panes = [{ pane: 'pane', tab: 'tab', terminal: 't' }];
+  let destination;
+  view.openDialog = (menu, details) => { destination = { menu, ...details }; };
+  const root = renderFixture(view, state), row = findElement(root, `space-${derivedKey('P', 'P: a')}`);
+  view.drag = { terminal: 't', moving: true };
+  row.handlers.on_mouse_move(over(15), cx);
+  view.drop(cx);
+  assert.equal(destination.menu, 'terminal-destination');
+  assert.deepEqual(destination.destination, { name: 'P: a', group: 'P', machine: null, withoutSpace: true });
+});
+
 test("an urgent glance outranks needs you, toasts once, and reaches the snapshot", () => {
   const spaces = [{ id: 'a', name: 'P: alpha', machine: null, tabs: [] }, { id: 'b', name: 'P: beta', machine: null, tabs: [] }];
   const { state, view } = fixture(spaces);
@@ -957,7 +1029,7 @@ test('folded and archived pulls open newest-first lists with working menus', () 
     view.openDialog = (kind, args) => { dialog = { kind, args }; };
     rows[2].handlers.right({}, { stop_propagation() {} });
     assert.equal(dialog.kind, 'pull');
-    assert.deepEqual(dialog.args.placement, { space: 's' });
+    assert.equal(dialog.args.placement.space, 's');
     findElement(root, 'pull-archived-s-a/b').handlers.on_click({}, cx);
     assert.equal(findElement(render(), 'pull-list-s-a/b-4'), null);
   } finally { Date.now = originalNow; }
@@ -1170,6 +1242,176 @@ const searchRecord = (pulls, threads = {}) => ({ at: Date.now(), error: null, pu
   const { repository, reviewThreads, commits, ...rest } = pr;
   return { repo: repository.nameWithOwner, pr: { ...rest, statusCheckRollup: [] }, threads: threads[pr.number] ?? 0 };
 }) });
+
+test("a note on a workstream without a space places its PR and ticket", () => {
+  const { state, view, render } = inboxFixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: a: child', machine: null, tabs: [] }]);
+  const key = derivedKey('P', 'P: a');
+  view.notes = [{ path: '/a.md', file: 'a', spaces: ['P: a'], links: ['https://github.com/a/b/pull/1'], link: 'https://datadoghq.atlassian.net/browse/CLOUDA-1' }];
+  const prs = [searchPull(1), searchPull(2)];
+  view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+  view.searchPulls.set('first', searchRecord(prs));
+  state.shared['workstreams.tab'] = 'projects';
+  let root = render();
+  assert.ok(findElement(root, `ticket-space-${key}-CLOUDA-1`));
+  const entry = JSON.parse(view.snapshot).workstreams.find(item => item.name === 'P: a');
+  assert.equal(entry.space, null);
+  assert.deepEqual(entry.pulls.map(pr => pr.number), [1]);
+  assert.equal(entry.tickets[0].key, 'CLOUDA-1');
+  state.shared['workstreams.tab'] = 'prs';
+  root = render();
+  assert.ok(findElement(root, `prs-space-${key}`));
+  assert.ok(findElement(root, `pull-row-${key}-a/b-1`));
+  assert.equal(findElement(root, 'pull-row-no-workstream-a/b-1'), null);
+  assert.ok(findElement(root, 'pull-row-no-workstream-a/b-2'));
+  assertPullActionIds(findElement(root, `prs-space-${key}`));
+  findElement(root, `prs-space-${key}`).handlers.right({}, { stop_propagation() {} });
+  const details = state.overlays.at(-1).props;
+  WorkstreamDialog.prototype.choose.call({ p: details, space: details.space, project: details.project, close() {} }, 'see-prs', cx);
+  assert.deepEqual(state.shared['workstreams.prsFilter'], { workstream: key, reveal: true });
+  root = render();
+  assert.ok(findElement(root, `pull-row-${key}-a/b-1`));
+  assert.equal(findElement(root, 'no-workstream'), null);
+});
+
+test('spaceless workstreams appear and are selectable in every workstream picker', () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [{ id: 'tab', panes: 2 }] }, { id: 'c', name: 'P: a: child', machine: null, tabs: [] }];
+  const { state, view } = fixture(spaces);
+  state.panes = [{ pane: 'pane', tab: 'tab', terminal: 'agent' }, { pane: 'shell', tab: 'tab', terminal: 'shell' }];
+  const pick = (kind, terminal) => {
+    view.openDialog(kind === 'parent' ? 'new-workstream' : kind === 'terminal' ? 'terminal-pick' : 'pr-space', { terminal });
+    const p = state.overlays.at(-1).props;
+    const dialog = { p, alive: () => true, at: 0, inputFor() { this.input = { value: () => '' }; },
+      filtered: WorkstreamDialog.prototype.filtered, prompt(kind) { this.prompted = kind; },
+      requestTerminalMove(destination) { this.destination = destination; }, placePr(placement) { this.placement = placement; } };
+    WorkstreamDialog.prototype.pick.call(dialog, kind, { notify() {} });
+    dialog.at = dialog.choices.findIndex(choice => choice.space?.withoutSpace && choice.space.name === 'P: a');
+    assert.ok(dialog.at >= 0);
+    WorkstreamDialog.prototype.submit.call(dialog, {});
+    return dialog;
+  };
+  const parent = pick('parent');
+  assert.equal(parent.prompted, 'new');
+  assert.equal(parent.p.parent, 'P: a');
+  for (const terminal of ['agent', 'shell']) {
+    const dialog = pick('terminal', terminal);
+    assert.equal(dialog.destination.name, 'P: a');
+    assert.equal(dialog.destination.workstream.group, 'P');
+  }
+  assert.deepEqual(pick('pr-space').placement, { space: derivedKey('P', 'P: a'), workstream: { name: 'P: a', group: 'P' } });
+});
+
+test('dragging onto a same-named parent in another project moves the subtree without renaming', async () => {
+  const spaces = ['P', 'P: a: x', 'Q', 'P: a: y'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [] }));
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.projects'] = { '3': 'Q' };
+  view.dirs = [];
+  let root = renderFixture(view, state);
+  findElement(root, 'space-1').handlers.left(press);
+  root.handlers.on_window_mouse_move(dragTo, cx);
+  findElement(renderFixture(view, state), `space-${derivedKey('Q', 'P: a')}`).handlers.on_mouse_move(over(15), cx);
+  state.machines = [{ name: null, layout: 'ready' }];
+  let pending;
+  view.drop({ notify() {}, spawn(work) { pending = work(); } });
+  await pending;
+  assert.equal(state.shared['workstreams.projects']['1'], 'Q');
+  assert.equal(state.commands.filter(command => command.name === 'space.rename').length, 0);
+});
+
+test('a matching prefix in another project is not a descendant of the dragged subtree', async () => {
+  const spaces = ['P', 'P: a: x', 'Q', 'P: a: branch: y'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [] }));
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.projects'] = { '3': 'Q' };
+  view.dirs = [];
+  let root = renderFixture(view, state);
+  findElement(root, `space-${derivedKey('P', 'P: a')}`).handlers.left(press);
+  root.handlers.on_window_mouse_move(dragTo, cx);
+  findElement(renderFixture(view, state), `space-${derivedKey('Q', 'P: a: branch')}`).handlers.on_mouse_move(over(15), cx);
+  state.machines = [{ name: null, layout: 'ready' }];
+  let pending;
+  view.drop({ notify() {}, spawn(work) { pending = work(); } });
+  await pending;
+  assert.deepEqual(state.commands.filter(command => command.name === 'space.rename').map(command => command.args.name), ['P: a: branch: a: x']);
+  assert.equal(state.shared['workstreams.projects']['1'], 'Q');
+});
+
+test('clicking a later spaceless row selects that row in every picker', () => {
+  fixture([]);
+  const spaces = [{ name: 'P: one', group: 'P', withoutSpace: true }, { name: 'P: two', group: 'P', withoutSpace: true }, { name: 'P: two', group: 'Q', withoutSpace: true }];
+  for (const pickKind of ['terminal', 'parent', 'pr-space']) {
+    const choices = spaces.map(space => ({ label: space.name, group: space.group, space }));
+    const dialog = { view: 'picker', pickKind, choices, at: 0, input: { value: () => '' }, handle: {}, scroll: {},
+      filtered: WorkstreamDialog.prototype.filtered, submit() { this.selected = this.choices[this.at].space; } };
+    const root = WorkstreamDialog.prototype.render.call(dialog);
+    const list = findElement(root, 'workstreams-choices');
+    const key = derivedKey('Q', 'P: two');
+    assert.ok(list.keys.includes(key));
+    list.handlers.on_item_click(key, {});
+    assert.equal(dialog.selected, spaces[2]);
+  }
+});
+
+test('PR placements survive note registry loading before they are reconciled', () => {
+  for (const initial of ['derived', 'closed-space']) {
+    const { state, view, render } = inboxFixture([{ id: 'c', name: 'P: parent: child', machine: null, tabs: [] }]);
+    state.machines = [{ name: null, layout: 'ready' }];
+    view.registryReady = false;
+    const key = derivedKey('Project', 'P: parent');
+    const placement = { space: initial === 'derived' ? key : 'closed-id', workstream: { name: 'P: parent', group: 'Project' } };
+    state.shared['workstreams.prs'] = { 'a/b#1': placement };
+    render();
+    assert.deepEqual(state.shared['workstreams.prs']['a/b#1'], placement);
+    view.notes = [{ type: 'project-index', file: 'Project', prefix: 'P', spaces: [], links: [] }];
+    view.registryReady = true;
+    render();
+    assert.equal(state.shared['workstreams.prs']['a/b#1'].space, key);
+  }
+});
+
+test('same-named workstreams in different projects have independent rows, filters and PR placements', () => {
+  const spaces = ['P', 'P: a: x', 'Q', 'P: a: y'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [] }));
+  const { state, view, render } = inboxFixture(spaces);
+  state.shared['workstreams.projects'] = { '3': 'Q' };
+  const p = derivedKey('P', 'P: a'), q = derivedKey('Q', 'P: a');
+  state.shared['workstreams.prs'] = { 'a/b#1': { space: q }, 'a/b#3': { space: p } };
+  view.notes = [{ path: '/a.md', file: 'a', spaces: ['P: a'], links: ['https://github.com/a/b/pull/2'] }];
+  const prs = [searchPull(1), searchPull(2), searchPull(3)];
+  view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+  view.searchPulls.set('first', searchRecord(prs));
+  let root = render();
+  assert.ok(findElement(root, `prs-space-${p}`));
+  assert.ok(findElement(root, `prs-space-${q}`));
+  assert.ok(findElement(root, `pull-row-${q}-a/b-1`));
+  assert.equal(findElement(root, `pull-row-${p}-a/b-1`), null);
+  assert.ok(findElement(root, 'pull-row-no-workstream-a/b-2'));
+  findElement(root, `prs-space-${q}`).handlers.right({}, { stop_propagation() {} });
+  const details = state.overlays.at(-1).props;
+  assert.equal(details.currentProject, 'Q');
+  WorkstreamDialog.prototype.choose.call({ p: details, space: details.space, project: details.project, close() {} }, 'see-prs', cx);
+  root = render();
+  assert.ok(findElement(root, `prs-space-${q}`));
+  assert.equal(findElement(root, `prs-space-${p}`), null);
+});
+
+test('manual PR placement survives closing and recreating a workstream', () => {
+  const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: a', machine: null, tabs: [] }, { id: 'c', name: 'P: a: child', machine: null, tabs: [] }];
+  const { state, view, render } = inboxFixture(spaces);
+  state.machines = [{ name: null, layout: 'ready' }];
+  state.shared['workstreams.prs'] = { 'a/b#1': { space: 'a' } };
+  const prs = [searchPull(1)];
+  view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+  view.searchPulls.set('first', searchRecord(prs));
+  render();
+  state.spaces = state.spaces.filter(space => space.id !== 'a');
+  const key = derivedKey('P', 'P: a');
+  let root = render();
+  assert.equal(state.shared['workstreams.prs']['a/b#1'].space, key);
+  assert.ok(findElement(root, `pull-row-${key}-a/b-1`));
+  assert.equal(findElement(root, 'pull-row-no-workstream-a/b-1'), null);
+  state.spaces.push({ id: 'new', name: 'P: a', machine: null, tabs: [] });
+  root = render();
+  assert.equal(state.shared['workstreams.prs']['a/b#1'].space, 'new');
+  assert.ok(findElement(root, 'pull-row-new-a/b-1'));
+});
 async function runInboxJobs(view) {
   while (view.jobs.length) {
     const job = view.jobs.shift();

@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
-import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus } from "./registry.js";
+import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, treeStatus, workstreamKey, workstreamName } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -122,6 +122,9 @@ const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_dd
 const keyFor = (machine, cwd) => JSON.stringify([machine ?? null, cwd]);
 const repoKey = repo => repo.toLowerCase();
 const canFetchMissing = data => Boolean(data && !data.listFailed && !(data.listFailed === undefined && data.error));
+const workstreamTarget = item => item.space ?? { name: item.name, group: item.group, machine: item.machine, withoutSpace: true };
+const rowId = item => item.space?.id ?? workstreamKey(item);
+const targetKey = space => space.withoutSpace ? workstreamKey({ space: null, name: space.name, group: space.group }) : `space:${space.id}`;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -786,12 +789,12 @@ export default class Workstreams extends View {
     projects.sort((a, b) => a.name.localeCompare(b.name));
     const workstreams = groups.flatMap(group => {
       const main = mainItem(group);
-      const items = main ? [main, ...group.items.filter(item => item !== main)] : group.items;
-      return items.map(item => item === main
+      return treeOrder(group, new Set()).map(({ item }) => item === main
         ? { space: item.space, group: group.name, main: true, label: group.name }
-        : { space: item.space, group: group.name });
+        : { space: workstreamTarget(item), group: group.name });
     });
-    const currentProject = groups.find(group => group.items.some(item => item.space.id === details.space?.id));
+    const currentProject = groups.find(group => (!details.space?.withoutSpace || !details.space.group || projectLabel(group.name) === projectLabel(details.space.group))
+      && treeOrder(group, new Set()).some(entry => details.space?.withoutSpace ? !entry.item.space && entry.item.name === details.space.name : details.space?.id && entry.item.space?.id === details.space.id));
     showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 280, height: Math.min(400, menuRows * 31 + 10) } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
       props: { dialog: true, menu, notes: this.notes, projects, workstreams, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
   }
@@ -836,9 +839,9 @@ export default class Workstreams extends View {
   siblings(target, drag = this.drag) {
     if (!drag || drag.terminal) return false;
     if (drag.top || target.top) return Boolean(drag.top && target.top && drag.key !== target.key && drag.top.machine === target.top.machine);
-    if (!drag.space || !target.space || !target.entry || drag.space.id === target.space.id
+    if (!drag.space || !target.space || !target.entry || drag.key === target.key
         || (drag.space.machine ?? null) !== (target.space.machine ?? null)) return false;
-    return drag.group === target.group && (drag.parent?.id ?? null) === (target.entry.parent?.item.space.id ?? null);
+    return drag.group === target.group && (drag.parent ? workstreamKey(drag.node.parent.item) : null) === (target.entry.parent ? workstreamKey(target.entry.parent.item) : null);
   }
 
   // A top-level row's spaces on its anchor's machine, in sidebar order: what moves when the row moves.
@@ -848,15 +851,21 @@ export default class Workstreams extends View {
     const anchor = (mainItem(group) ?? group.items[0])?.space;
     if (!anchor) return null;
     const machine = anchor.machine ?? null;
-    return { machine, anchor: anchor.id, ids: treeOrder(group, new Set()).map(entry => entry.item.space).filter(member => (member.machine ?? null) === machine).map(member => member.id) };
+    const ids = [];
+    const visit = node => {
+      if (node.item.space && (node.item.space.machine ?? null) === machine) ids.push(node.item.space.id);
+      for (const child of node.children) visit(child);
+    };
+    for (const node of spaceTree(group)) visit(node);
+    return { machine, anchor: anchor.id, ids };
   }
 
   validDrop(target) {
     const drag = this.drag;
     if (target.terminal && !drag?.terminal) return false;
     if (drag && !drag.space && !drag.terminal) return this.siblings(target);
-    if (drag?.space) return Boolean(this.siblings(target) || (target.space && !this.containsNode(drag.node, target.space.id)
-      && reparentName(drag.space, target.space, drag.parent)));
+    if (drag?.space) return Boolean(this.siblings(target) || (target.space && !this.containsNode(drag.node, targetKey(target.space))
+      && reparentName(drag.space, target.space, drag.parent, drag.group, target.group)));
     if (!drag?.moving || !drag.terminal) return false;
     const all = spaces(), allPanes = panes();
     const source = terminalSource(drag.terminal, allPanes, all);
@@ -865,11 +874,11 @@ export default class Workstreams extends View {
       return Boolean(source.pane && source.space && source.tab && destination.pane && destination.space && destination.tab && drag.terminal !== target.terminal
         && source.machine === destination.machine);
     }
-    return !target.space || (source.machine === (target.space.machine ?? null) && source.space?.id !== target.space.id);
+    return !target.space || target.space.withoutSpace || (source.machine === (target.space.machine ?? null) && source.space?.id !== target.space.id);
   }
 
   containsNode(node, id) {
-    return node.item.space.id === id || node.children.some(child => this.containsNode(child, id));
+    return workstreamKey(node.item) === id || node.children.some(child => this.containsNode(child, id));
   }
 
   dropTarget(element, target) {
@@ -881,7 +890,7 @@ export default class Workstreams extends View {
         const allPanes = panes(), all = spaces();
         return terminalSource(this.drag.terminal, allPanes, all).space?.id !== terminalSource(target.terminal, allPanes, all).space?.id;
       }
-      return Boolean(this.drag?.space && target.space && reparentName(this.drag.space, target.space, this.drag.parent));
+      return Boolean(this.drag?.space && target.space && !this.containsNode(this.drag.node, targetKey(target.space)) && reparentName(this.drag.space, target.space, this.drag.parent, this.drag.group, target.group));
     };
     const edgeAllowed = place => {
       if (!target.terminal || !target.tabPanes) return true;
@@ -963,17 +972,19 @@ export default class Workstreams extends View {
     }
     if (!drag.space && !drag.terminal) return;
     if (drag.space) {
-      if (!target.space || this.containsNode(drag.node, target.space.id)) return;
+      if (!target.space || this.containsNode(drag.node, targetKey(target.space))) return;
       if (target.place === "before" || target.place === "after") {
         if (!this.siblings(target, drag)) return;
-        const all = spaces(), from = all.findIndex(space => space.id === drag.space.id);
-        const over = all.findIndex(space => space.id === target.space.id);
-        if (from < 0 || over < 0) return;
-        const index = over - Number(from < over) + Number(target.place === "after") + 1;
-        run("space.move", { id: drag.space.id, index });
+        const members = (node, machine) => [node.item.space, ...node.children.flatMap(child => members(child, machine))].filter(space => space && (space.machine ?? null) === machine);
+        const machine = drag.space.machine ?? null, block = members(drag.node, machine).map(space => space.id), targetBlock = members(target.entry, machine).map(space => space.id);
+        const anchor = target.entry.item.space?.id ?? targetBlock[0];
+        if (block.length === 1 && targetBlock.length === 1) {
+          const all = spaces(), from = all.findIndex(space => space.id === block[0]), over = all.findIndex(space => space.id === anchor);
+          if (from >= 0 && over >= 0) run("space.move", { id: block[0], index: over - Number(from < over) + Number(target.place === "after") + 1 });
+        } else for (const move of blockMoves(spaces().map(space => space.id), block, targetBlock, target.place, anchor)) run("space.move", move);
         return;
       }
-      const name = reparentName(drag.space, target.space, drag.parent);
+      const name = reparentName(drag.space, target.space, drag.parent, drag.group, target.group);
       if (!name) return;
       cx.spawn(async () => {
         try { await renameWorkstream(drag.space, name, this.dirs, undefined, this.notes, target.group); }
@@ -1002,9 +1013,13 @@ export default class Workstreams extends View {
       const position = target.place === "before" || target.place === "after" ? { tab: destination.tab.id, place: target.place } : null;
       this.openDialog("terminal-destination", { terminal: drag.terminal, destination: destination.space, position });
     } else if (target.space) {
-      const destination = all.find(space => space.id === target.space.id);
-      if (!destination || source.machine !== (destination.machine ?? null) || source.space?.id === destination.id) return;
-      this.openDialog("terminal-destination", { terminal: drag.terminal, destination });
+      if (target.space.withoutSpace) {
+        this.openDialog("terminal-destination", { terminal: drag.terminal, destination: { ...target.space, machine: source.machine } });
+      } else {
+        const destination = all.find(space => space.id === target.space.id);
+        if (!destination || source.machine !== (destination.machine ?? null) || source.space?.id === destination.id) return;
+        this.openDialog("terminal-destination", { terminal: drag.terminal, destination });
+      }
     } else this.openDialog("terminal-pick", { terminal: drag.terminal, filterGroup: target.group, project: target.project });
   }
 
@@ -1050,12 +1065,12 @@ export default class Workstreams extends View {
   }
 
   spaceControls(element, entry, group, project, label) {
-    const space = entry.item.space;
-    return element.when(this.drag?.moving && this.drag.space?.id === space.id, el => el.opacity(0.5))
+    const space = workstreamTarget(entry.item), key = workstreamKey(entry.item);
+    return element.when(this.drag?.moving && this.drag.key === key, el => el.opacity(0.5))
       .on_mouse_down("left", event => {
         this.suppressClick = false;
         this.hoveredDrop = null;
-        this.drag = { key: `space:${space.id}`, space, node: entry, parent: entry.parent?.item.space, depth: entry.depth, group: group.name, label,
+        this.drag = { key, space, node: entry, parent: entry.parent ? workstreamTarget(entry.parent.item) : null, depth: entry.depth, group: group.name, label,
           top: entry.depth === 0 ? this.topBlock(group, space) : null,
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_e, cx) => {
@@ -1066,30 +1081,30 @@ export default class Workstreams extends View {
 
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
   spaceMenu(entry, project, goTo = null) {
-    const space = entry.item.space;
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name, ...(goTo ? { goTo } : {}) });
+    const space = workstreamTarget(entry.item);
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
   // Clicking a folded row's title opens it; leaving it changes nothing.
   spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0) {
-    const { item, depth, closed } = entry, space = item.space;
-    const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : `space:${space.id}`;
+    const { item, depth, closed } = entry, space = workstreamTarget(item);
+    const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
     const emoji = EMOJI.exec(label)?.[0], letter = !emoji && layoutOptions().space_marks === "letter";
-    const row = h_flex().id(`space-${space.id}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+    const row = h_flex().id(`space-${rowId(item)}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(top, el => el.pt(4).text_size(20).line_height("26px").font_black().text_color(t.accent))
       .when(!top, el => el.text_size(15).font_bold().text_color(t.ansi5 ?? t.accent))
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
       .tooltip(`${space.name}${item.moved ? " · moved" : ""}`)
       .on_click(() => this.terminalClick(() => {
-        if (closed && foldable) this.setFold(key, false);
-        run("space.select", { id: space.id });
+        if (space.withoutSpace) this.setFold(key, !closed);
+        else { if (closed && foldable) this.setFold(key, false); run("space.select", { id: space.id }); }
       }))
       .child(this.chevron(key, closed, foldable, entry.children.length === 0))
       .when(Boolean(emoji), el => el.child(h_flex().w(15).flex_none().items_center().justify_center().child(div().text_size(13).child(emoji))))
       .when(letter, el => {
-        const color = spaceColor(space.id);
+        const color = spaceColor(space.id ?? workstreamKey(item));
         const fill = STRONG[color] ?? (/^#[0-9a-f]{6}$/i.test(color) ? color : t[color] ?? t.ansi6);
         return el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center()
           .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?"));
@@ -1097,7 +1112,7 @@ export default class Workstreams extends View {
       .child(div().flex_1().min_w(0).truncate().child(emoji ? label.slice(emoji.length).trimStart() : label))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null, label),
-      { key: `space:${space.id}`, space, entry, group: group.tasks ? space.name : group.name, project, top: top ? this.topBlock(group, space) : null });
+      { key: workstreamKey(item), space, entry, group: group.tasks ? space.name : group.name, project, top: top ? this.topBlock(group, space) : null });
   }
 
   agentLabel(agent, terminal) {
@@ -1159,7 +1174,7 @@ export default class Workstreams extends View {
       if (!repos.has(key)) repos.set(key, { repo: link.repo, branches: new Set(), links: [] });
       repos.get(key).links.push(link);
     }
-    const targetSpace = item?.space?.id ?? null;
+    const targetSpace = item?.space?.id ?? (item?.name ? workstreamKey(item) : null);
     const targets = overridesFor(overrides, targetSpace, project?.name);
     for (const target of targets) {
       const key = repoKey(target.repo);
@@ -1217,7 +1232,7 @@ export default class Workstreams extends View {
           .on_click(() => this.terminalClick(() => open(pr))).on_mouse_down("right", (_e, cx) => {
           cx.stop_propagation();
           const placement = overrides[pullKey(info.repo, pr.number)];
-          const space = targetSpace ? item.space : null;
+          const space = item?.space || item?.name ? workstreamTarget(item) : null;
           const matches = matchingAgents(pr, info.repo, allLocations, orchestrators, all, focused()?.space, space?.id);
           this.openDialog("pull", { pr, repo: info.repo, space, project, placement, locations: allLocations, matches });
         });
@@ -1305,12 +1320,12 @@ export default class Workstreams extends View {
   }
 
   prsSpaceRow(entry, closed, counts, t) {
-    const space = entry.item.space;
-    return h_flex().id(`prs-space-${space.id}`).h(30).pl(8 + 12 * entry.depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
+    const space = entry.item.space, key = workstreamKey(entry.item);
+    return h_flex().id(`prs-space-${rowId(entry.item)}`).h(30).pl(8 + 12 * entry.depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .text_size(15).font_bold().text_color(t.ansi5 ?? t.accent).hover(s => s.bg(t.hover)).tooltip(this.prsTip(counts))
       .on_mouse_down("left", () => { this.suppressClick = false; })
-      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.spaceMenu(entry, null, { label: "Go to workstream", id: space.id }); })
-      .on_click(() => this.terminalClick(() => this.togglePrsFold(`space:${space.id}`)))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.spaceMenu(entry, null, space ? { label: "Go to workstream", id: space.id } : null); })
+      .on_click(() => this.terminalClick(() => this.togglePrsFold(key)))
       .child(svg(`mods/workspace-chrome/chevron-${closed ? "right" : "down"}.svg`).size(15).flex_none())
       .child(div().flex_1().min_w(0).truncate().child(entry.item.label))
       .child(this.prsCounts(counts, t));
@@ -1328,7 +1343,7 @@ export default class Workstreams extends View {
         any ||= items[end].found.length > 0;
       }
       if (!any) continue;
-      const shut = isShut(`space:${entry.item.space.id}`);
+      const shut = isShut(workstreamKey(entry.item));
       rows.push(this.prsSpaceRow(entry, shut, sum, t), ...(shut ? [] : found));
       if (shut) index = end - 1;
     }
@@ -1391,14 +1406,39 @@ export default class Workstreams extends View {
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) this.promote(groups, ss, cx);
     if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
-    const pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
-    if (!checking()) {
+    let pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
+    if (!checking() && this.registryReady && Object.keys(pullOverrides).length) {
       const ready = layouts.length > 0 && layouts.every(machine => machine.layout === "ready");
-      const entries = prunePullOverrides(pullOverrides, new Set(ss.map(space => space.id)), ready, key => {
+      const bySpace = new Map(), byWorkstream = new Map();
+      if (Object.values(pullOverrides).some(placement => placement?.space)) for (const group of groups) {
+        const visit = node => {
+          const item = node.item;
+          const identity = workstreamKey({ space: null, name: workstreamName(item), group: group.name });
+          const target = { id: item.space?.id ?? identity, name: workstreamName(item), group: group.name };
+          bySpace.set(target.id, target);
+          byWorkstream.set(identity, byWorkstream.has(identity) ? null : target);
+          for (const child of node.children) visit(child);
+        };
+        for (const node of spaceTree(group)) visit(node);
+      }
+      let reconciled = pullOverrides;
+      for (const [key, placement] of Object.entries(pullOverrides)) {
+        if (!placement?.space) continue;
+        const remembered = placement.workstream;
+        const identity = remembered && workstreamKey({ space: null, name: remembered.name, group: remembered.group });
+        const target = bySpace.get(placement.space) ?? (identity && byWorkstream.get(identity));
+        if (!target) continue;
+        if (placement.space !== target.id || remembered?.name !== target.name || remembered?.group !== target.group) {
+          if (reconciled === pullOverrides) reconciled = { ...pullOverrides };
+          reconciled[key] = { ...placement, space: target.id, workstream: { name: target.name, group: target.group } };
+        }
+      }
+      const entries = prunePullOverrides(reconciled, new Set(bySpace.keys()), ready, key => {
         const [repo, number] = key.split("#");
         return this.repos[repoKey(repo)]?.pulls.find(pr => pr.number === Number(number)) ?? this.movedPulls[key]?.pr;
       });
-      if (Object.keys(entries).length !== Object.keys(pullOverrides).length) setShared("workstreams.prs", entries);
+      if (reconciled !== pullOverrides || Object.keys(entries).length !== Object.keys(pullOverrides).length) setShared("workstreams.prs", entries);
+      pullOverrides = entries;
     }
     for (const placement of Object.values(pullOverrides)) {
       if (typeof placement?.project !== "string" || groups.some(group => !group.tasks && projectLabel(group.name) === projectLabel(placement.project))) continue;
@@ -1411,6 +1451,7 @@ export default class Workstreams extends View {
       groups.push({ name: note.file, tasks: false, projectNote: note, items: [] });
     }
     const orderedGroups = sortGroups(groups.flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]), ss);
+    const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     // The rail has no room for tabs, so it always shows Projects.
     const prsTab = !rail && shared("workstreams.tab") === "prs";
@@ -1456,6 +1497,7 @@ export default class Workstreams extends View {
     const savedFilter = shared("workstreams.prsFilter");
     const filter = prsTab && savedFilter && typeof savedFilter === "object"
       && ((typeof savedFilter.space === "string" && ss.some(space => space.id === savedFilter.space))
+        || (typeof savedFilter.workstream === "string" && orderedGroups.some(group => orders.get(group).some(entry => !entry.item.space && workstreamKey(entry.item) === savedFilter.workstream)))
         || (typeof savedFilter.project === "string" && orderedGroups.some(group => !group.tasks && projectLabel(group.name) === projectLabel(savedFilter.project)))) ? savedFilter : null;
     // See PRs opens what it names: on its first render, the target and its group unfold.
     const reveal = new Set();
@@ -1470,7 +1512,7 @@ export default class Workstreams extends View {
     for (const group of orderedGroups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const main = mainItem(group);
-      const entries = treeOrder(group, folded, expanded);
+      const entries = orders.get(group);
       // The PRs tab lists every placed PR under its project and workstream, whatever Projects folds.
       // Projects draws none; it still places them, for the badge and No workstream.
       const section = [], nested = [], counts = { open: 0, you: 0 };
@@ -1496,17 +1538,17 @@ export default class Workstreams extends View {
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
         flush(depth);
-        if (after === `space:${item.space.id}`) pending = depth;
-        const locations = locationsBySpace.get(item.space.id) ?? [];
+        if (after === workstreamKey(item)) pending = depth;
+        const locations = locationsBySpace.get(item.space?.id) ?? [];
         const projectNote = main === item && group.projectNote?.links?.length ? group.projectNote : null;
         const pullItem = !projectNote || item.note === projectNote ? item : { ...item, note: item.note
           ? { ...item.note, links: [...(item.note.links ?? []), ...(projectNote.links ?? [])] } : projectNote };
         const pulls = [], tickets = [], projectPulls = [];
-        if (filter?.space) {
+        if (filter?.space || filter?.workstream) {
           if (filterDepth !== null && depth <= filterDepth) filterDepth = null;
-          if (item.space.id === filter.space) {
+          if ((filter.space && item.space?.id === filter.space) || (filter.workstream && !item.space && workstreamKey(item) === filter.workstream)) {
             filterDepth = depth;
-            if (filter.reveal) reveal.add(groupKey).add(`space:${item.space.id}`);
+            if (filter.reveal) reveal.add(groupKey).add(workstreamKey(item));
           }
         }
         const shown = prsTab && (groupShown || filterDepth !== null), fresh = visible;
@@ -1516,11 +1558,11 @@ export default class Workstreams extends View {
         collectPlaced(pulls);
         collectPlaced(projectPulls);
         if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
-        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${item.space.id}`, t, visible && !prsTab && !rail && !hidden && !closed, !prsTab && !rail && !hidden, depth, tickets);
-        const members = bySpace.get(item.space.id) ?? [], shells = shellsBySpace.get(item.space.id) ?? [];
+        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed, !prsTab && !rail && !hidden, depth, tickets);
+        const members = bySpace.get(item.space?.id) ?? [], shells = shellsBySpace.get(item.space?.id) ?? [];
         snapshot.workstreams.push({
-          space: item.space.id, name: item.space.name, label: depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label,
-          project: project?.name ?? null, parent: entry.parent?.item.space.name ?? null, machine: item.space.machine ?? null,
+          space: item.space?.id ?? null, name: workstreamName(item), label: depth === 0 ? (group.tasks ? workstreamName(item) : group.name) : item.label,
+          project: project?.name ?? null, parent: entry.parent ? workstreamName(entry.parent.item) : null, machine: item.space?.machine ?? item.machine ?? null,
           status: treeStatus(entry, bySpace), note: item.note?.path ?? null,
           agents: members.map(agent => {
             const terminal = terminalByAddress.get(agent.address);
@@ -1529,7 +1571,7 @@ export default class Workstreams extends View {
           shells: shells.map(pane => ({ address: pane.terminal, label: pane.name || terminalByAddress.get(pane.terminal)?.name || pane.title || pane.terminal })),
           pulls, tickets,
         });
-        order.push({ id: item.space.id, hidden });
+        if (item.space) order.push({ id: item.space.id, hidden });
         if (prsTab) {
           // Herdr's agent order is the Projects order, whichever tab is showing.
           if (!hidden) displayed.push(...members.map(agent => agent.address));
@@ -1545,18 +1587,18 @@ export default class Workstreams extends View {
         if (hidden) continue;
         const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
-          const key = depth === 0 && !group.tasks ? projectLabel(group.name) : `space:${item.space.id}`;
-          const label = depth === 0 ? (group.tasks ? item.space.name : group.name) : item.label;
+          const space = workstreamTarget(item), key = depth === 0 && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
+          const label = depth === 0 ? (group.tasks ? space.name : group.name) : item.label;
           const emoji = EMOJI.exec(label)?.[0];
-          const row = h_flex().id(`space-${item.space.id}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
-            .when(item.space.active, el => el.bg(t.selected)).when(!item.space.active, el => el.hover(s => s.bg(t.hover)))
-            .tooltip(`${item.space.name}${state ? ` · ${statusWord(state)}` : ""}${item.moved ? " · moved" : ""}`)
-            .on_click(() => this.terminalClick(() => run("space.select", { id: item.space.id })))
+          const row = h_flex().id(`space-${rowId(item)}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
+            .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
+            .tooltip(`${space.name}${state ? ` · ${statusWord(state)}` : ""}${item.moved ? " · moved" : ""}`)
+            .on_click(() => this.terminalClick(() => space.withoutSpace ? this.setFold(key, !closed) : run("space.select", { id: space.id })))
             .child(this.chevron(key, closed, entry.children.length > 0))
-            .child(div().text_color(t.muted).child(emoji ?? String(item.space.index)))
+            .child(div().text_color(t.muted).child(emoji ?? (space.withoutSpace ? [...label][0] ?? "" : String(space.index))))
             .when(Boolean(state), el => el.child(div().text_color(stateColor(t, state)).text_size(10).child("●")));
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
-            { key: `space:${item.space.id}`, space: item.space, entry, group: group.tasks ? item.space.name : group.name, project, top: depth === 0 ? this.topBlock(group, item.space) : null })));
+            { key: workstreamKey(item), space, entry, group: group.tasks ? space.name : group.name, project, top: depth === 0 ? this.topBlock(group, space) : null })));
           if (closed && entry.children.length) continue;
           for (const agent of members) {
             displayed.push(agent.address);
@@ -1587,7 +1629,7 @@ export default class Workstreams extends View {
           } else for (const agent of members) displayed.push(agent.address);
           continue;
         }
-        const tabOrder = new Map((item.space.tabs ?? []).map((tab, index) => [tab.id, index]));
+        const tabOrder = new Map((item.space?.tabs ?? []).map((tab, index) => [tab.id, index]));
         const terminalsInOrder = [
           ...members.map(agent => ({ agent, tab: agent.tab, pane: agent.pane })),
           ...shells.map(pane => ({ shell: pane, tab: pane.tab, pane: pane.pane })),
@@ -1694,7 +1736,7 @@ export default class Workstreams extends View {
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .when(Boolean(filter), el => el.child(h_flex().id("prs-filter").h(28).mx(8).mb(4).px(8).gap(6).flex_none().items_center().rounded(6)
         .bg(t.raised).text_size(12).text_color(t.muted)
-        .child(div().flex_1().min_w(0).truncate().child(`PRs for ${filter?.space ? ss.find(space => space.id === filter.space)?.name : filter?.project}`))
+        .child(div().flex_1().min_w(0).truncate().child(`PRs for ${filter?.space ? ss.find(space => space.id === filter.space)?.name : filter?.workstream ? orderedGroups.flatMap(group => orders.get(group)).find(entry => workstreamKey(entry.item) === filter.workstream)?.item.name : filter?.project}`))
         .child(div().id("prs-filter-clear").flex_none().cursor_pointer().text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Show every PR")
           .on_click((_event, cx) => { setShared("workstreams.prsFilter", null); cx?.notify(); }).child("✕ Show all"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))

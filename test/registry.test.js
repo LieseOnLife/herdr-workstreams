@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { adjacentSpace, blockMoves, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus } from "../mods/workstreams/registry.js";
+import { adjacentSpace, blockMoves, editPrefix, editSpaces, foldChange, foldKeys, groupSpaces, mainItem, parseNote, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, subtreeRenames, suggestedSpaceName, treeOrder, treeStatus, workstreamKey, workstreamName } from "../mods/workstreams/registry.js";
 
 test("block moves leave the block contiguous before or after the target, everything else in order", () => {
   const apply = (order, moves) => moves.reduce((list, { id, index }) => { const next = list.filter(item => item !== id); next.splice(index - 1, 0, id); return next; }, order);
@@ -239,18 +239,73 @@ test("promotion chooses the first member and the specified prefix", () => {
   assert.deepEqual(promotions(groupSpaces([{ id: '3', name: 'freeform' }], [noPrefix, linked])), [{ space: { id: '3', name: 'freeform' }, name: 'Pooling' }]);
 });
 
-test("tree nests existing name ancestors, preserves orphans, and navigates visible order", () => {
+test("tree derives missing ancestors and navigates visible spaces", () => {
   const names = ['P: a: b', 'P: orphan: x', 'P: a', 'P', 'P: a: b: c', 'P: z'];
   const spaces = names.map((name, i) => ({ id: String(i), name }));
   const group = groupSpaces(spaces, [])[0];
   const entries = treeOrder(group, new Set());
-  assert.deepEqual(entries.map(entry => [entry.item.label, entry.depth]), [['P', 0], ['orphan: x', 1], ['a', 1], ['b', 2], ['c', 3], ['z', 1]]);
+  assert.deepEqual(entries.map(entry => [entry.item.label, entry.depth]), [['P', 0], ['orphan', 1], ['x', 2], ['a', 1], ['b', 2], ['c', 3], ['z', 1]]);
   const folded = treeOrder(group, new Set(['space:2']));
-  assert.deepEqual(folded.filter(entry => !entry.hidden).map(entry => entry.item.space.id), ['3', '1', '2', '5']);
-  const order = folded.map(entry => ({ id: entry.item.space.id, hidden: entry.hidden }));
+  assert.deepEqual(folded.filter(entry => !entry.hidden && entry.item.space).map(entry => entry.item.space.id), ['3', '1', '2', '5']);
+  const order = folded.filter(entry => entry.item.space).map(entry => ({ id: entry.item.space.id, hidden: entry.hidden }));
   assert.equal(adjacentSpace(order, '2', 1), '5');
   assert.equal(adjacentSpace(order, '4', -1), '2');
   assert.deepEqual(treeOrder(group, new Set(['P'])).filter(entry => !entry.hidden).map(entry => entry.item.space.id), ['3']);
+});
+
+test("missing workstreams share ancestors, follow their first descendant, and disappear", () => {
+  const all = [{ id: 'p', name: 'P' }, { id: 'z', name: 'P: z' }, { id: 'c', name: 'P: a: b: c' }, { id: 'd', name: 'P: a: d' }];
+  const entries = treeOrder(groupSpaces(all, [])[0], new Set());
+  assert.deepEqual(entries.map(entry => workstreamName(entry.item)), ['P', 'P: z', 'P: a', 'P: a: b', 'P: a: b: c', 'P: a: d']);
+  assert.equal(entries[2].item.space, null);
+  assert.equal(entries[3].item.space, null);
+  assert.equal(entries[5].parent.item, entries[2].item);
+  assert.notEqual(workstreamKey(entries[2].item), 'space:P: a');
+  assert.deepEqual([...foldKeys([workstreamKey(entries[2].item)])], [workstreamKey(entries[2].item)]);
+  const withReal = treeOrder(groupSpaces([...all, { id: 'a', name: 'P: a' }], [])[0], new Set());
+  assert.equal(withReal.filter(entry => workstreamName(entry.item) === 'P: a').length, 1);
+  assert.equal(withReal.find(entry => workstreamName(entry.item) === 'P: a').item.space.id, 'a');
+  const after = treeOrder(groupSpaces(all.slice(0, 2), [])[0], new Set());
+  assert.ok(!after.some(entry => workstreamName(entry.item) === 'P: a'));
+  const only = treeOrder(groupSpaces([{ id: 'c', name: 'P: a: b: c' }], [])[0], new Set());
+  assert.deepEqual(only.map(entry => workstreamName(entry.item)), ['P: a', 'P: a: b', 'P: a: b: c']);
+});
+
+test("spaceless workstreams roll up status, inherit notes, and rename descendants", () => {
+  const note = parseNote('/a.md', '---\nherdr_spaces: ["P: a"]\n---\n');
+  const spaces = [{ id: 'c', name: 'P: a: b: c' }, { id: 'd', name: 'P: a: d' }];
+  const entries = treeOrder(groupSpaces(spaces, [note])[0], new Set());
+  const parent = entries[0];
+  assert.equal(parent.item.note, note);
+  assert.equal(entries[1].inheritedNote, note);
+  assert.equal(treeStatus(parent, new Map([['c', [{ status: 'working' }]], ['d', [{ status: 'urgent' }]]])), 'urgent');
+  assert.deepEqual(subtreeRenames(parent, 'Q: x').map(change => change.name), ['Q: x: b: c', 'Q: x: d']);
+});
+
+test("same-named derived workstreams are scoped to their projects and do not share ambiguous notes", () => {
+  const note = parseNote('/a.md', '---\nherdr_spaces: ["P: a"]\n---\n');
+  const spaces = [{ id: 'p', name: 'P' }, { id: 'x', name: 'P: a: x' }, { id: 'q', name: 'Q' }, { id: 'y', name: 'P: a: y' }];
+  const groups = groupSpaces(spaces, [note], { y: 'Q' });
+  const p = treeOrder(groups.find(group => group.name === 'P'), new Set()).find(entry => entry.item.name === 'P: a');
+  const q = treeOrder(groups.find(group => group.name === 'Q'), new Set()).find(entry => entry.item.name === 'P: a');
+  assert.notEqual(workstreamKey(p.item), workstreamKey(q.item));
+  assert.equal(p.item.label, 'a');
+  assert.equal(q.item.label, 'P: a');
+  assert.equal(p.item.note, null);
+  assert.equal(q.item.note, null);
+});
+
+test("a spaceless workstream rolls up through real intermediate workstreams", () => {
+  const spaces = [{ id: 'b', name: 'P: a: b' }, { id: 'c', name: 'P: a: b: c' }];
+  const root = treeOrder(groupSpaces(spaces, [])[0], new Set())[0];
+  assert.equal(treeStatus(root, new Map([['b', [{ status: 'working' }]], ['c', [{ status: 'urgent' }]]])), 'urgent');
+});
+
+test("the project prefix is not synthesized as a workstream", () => {
+  const group = { name: 'Project', prefix: 'P: special', tasks: false, projectNote: null,
+    items: [{ space: { id: 'c', name: 'P: special: a: child' }, label: 'special: a: child' }] };
+  const entries = treeOrder(group, new Set());
+  assert.deepEqual(entries.map(entry => [workstreamName(entry.item), entry.item.label]), [['P: special: a', 'a'], ['P: special: a: child', 'child']]);
 });
 
 test("leaf rows start folded, open once expanded, and only rows with children hide spaces", () => {
@@ -300,15 +355,22 @@ test("children inherit the closest parent note without replacing their own", () 
   assert.equal(entries[2].inheritedNote, child);
 });
 
-test("reparenting rejects self, descendants and the current parent", () => {
+test("reparenting rejects self and the current parent", () => {
   const parent = { id: 'p', name: 'P' }, child = { id: 'a', name: 'P: a' }, descendant = { id: 'b', name: 'P: a: b' };
   assert.equal(reparentName(child, child, parent), null);
   assert.equal(reparentName(child, parent, parent), null);
-  assert.equal(reparentName(child, descendant, parent), null);
   assert.equal(reparentName(child, { id: 'x', name: 'Other: x' }, parent), 'Other: x: a');
   const group = groupSpaces([parent, child, descendant], [])[0];
   const node = spaceTree(group)[0].children[0];
   assert.deepEqual(subtreeRenames(node, 'Other: a').map(change => change.name), ['Other: a', 'Other: a: b']);
+});
+
+test("reparenting distinguishes equal parent names in different projects", () => {
+  const source = { id: 's', name: 'P: a: child' };
+  const parent = { name: 'P: a', group: 'P', withoutSpace: true };
+  const target = { name: 'P: a', group: 'Q', withoutSpace: true };
+  assert.equal(reparentName(source, parent, parent), null);
+  assert.equal(reparentName(source, target, parent, 'P', 'Q'), 'P: a: child');
 });
 
 test("a moved, differently prefixed member does not redefine its project's prefix", () => {

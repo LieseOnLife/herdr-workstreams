@@ -90,6 +90,116 @@ test("moving waits for park, preserves the original focus, and names the new tab
   assert.deepEqual(state.commands[3][1], { pane: "new-pane", name: "work" });
 });
 
+test('moving a terminal to a workstream without a space creates the named space and keeps the terminal there', async () => {
+  const source = space('source', null, [tab('a', 2)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't', name: 'work' }], terminals: [{ address: 't', state: 'live' }], focused: null, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === 'space.new') this.spaces.push({ id: 'new', name: args.name, machine: null, tabs: [tab('created', 1)] });
+      if (name === 'terminal.park') this.panes = [];
+      if (name === 'terminal.keep') { this.spaces[1].tabs.push(tab('moved', 1)); this.panes.push({ pane: 'moved-pane', tab: 'moved', terminal: 't' }); }
+    },
+  };
+  await moveTerminal('t', { name: 'P: parent' }, true, null, { async sleep() {} });
+  assert.deepEqual(state.commands[0], ['space.new', { name: 'P: parent', machine: '', focus: false }]);
+  assert.ok(state.commands.some(([name, args]) => name === 'space.select' && args.id === 'new'));
+  assert.ok(state.commands.some(([name, args]) => name === 'terminal.keep' && args.terminal === 't'));
+  assert.equal(state.panes[0].tab, 'moved');
+});
+
+test('a queued move reuses the newly appeared space in the selected project', async () => {
+  const source = space('source', null, [tab('a', 2)]);
+  const other = { ...space('other', null, [tab('b', 1)]), name: 'P: parent' };
+  const target = { ...space('target', null, [tab('c', 1)]), name: 'P: parent' };
+  const state = globalThis.__movementTest = {
+    spaces: [source, other, target], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null,
+    shared: { 'workstreams.projects': { other: 'P', target: 'Q' } }, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === 'terminal.park') this.panes = [];
+      if (name === 'terminal.keep') { target.tabs.push(tab('moved', 1)); this.panes.push({ pane: 'moved-pane', tab: 'moved', terminal: 't' }); }
+    },
+  };
+  const destination = { name: 'P: parent', workstream: { name: 'P: parent', group: 'Q', withoutSpace: true } };
+  await moveTerminal('t', destination, true, null, { async sleep() {} });
+  assert.ok(!state.commands.some(([name]) => name === 'space.new'));
+  assert.ok(state.commands.some(([name, args]) => name === 'space.select' && args.id === 'target'));
+  assert.equal(state.panes[0].tab, 'moved');
+});
+
+test('failed terminal creation clears only its own project reservation', async () => {
+  const source = space('source', null, [tab('a', 2)]), child = { ...space('child', null, [tab('b', 1)]), name: 'P: parent: child' };
+  const unrelated = { project: 'R', machine: null, previous: ['source'], expires: Date.now() + 60000 };
+  const state = globalThis.__movementTest = {
+    spaces: [source, child], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null,
+    shared: { 'workstreams.projects': { child: 'Q' }, 'workstreams.pendingProjects': { 'R: pending': unrelated } },
+    run(name) { if (name === 'space.new') throw new Error('creation failed'); },
+  };
+  const destination = { name: 'P: parent', workstream: { name: 'P: parent', group: 'Q', withoutSpace: true } };
+  await assert.rejects(moveTerminal('t', destination, false, null, { async sleep() {} }), /creation failed/);
+  assert.deepEqual(state.shared['workstreams.pendingProjects'], { 'R: pending': unrelated });
+  assert.deepEqual(state.shared['workstreams.projects'], { child: 'Q' });
+});
+
+test('a queued move cannot steal an in-flight same-name creation in another project', async () => {
+  const source = space('source', null, [tab('a', 2)]), child = { ...space('child', null, [tab('b', 1)]), name: 'P: parent: child' };
+  const pending = { project: 'P', machine: null, previous: ['source', 'child'], expires: Date.now() + 60000 };
+  const state = globalThis.__movementTest = {
+    spaces: [source, child], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null,
+    shared: { 'workstreams.projects': { child: 'Q' }, 'workstreams.pendingProjects': { 'P: parent': pending } }, commands: [],
+    run(name) { this.commands.push(name); },
+  };
+  const destination = { name: 'P: parent', workstream: { name: 'P: parent', group: 'Q', withoutSpace: true } };
+  await assert.rejects(moveTerminal('t', destination, false, null, { async sleep() {} }), /another project/);
+  assert.deepEqual(state.shared['workstreams.pendingProjects'], { 'P: parent': pending });
+  assert.deepEqual(state.commands, []);
+});
+
+test('creating a queued destination assigns its new space to the selected project', async () => {
+  const source = space('source', null, [tab('a', 2)]), child = { ...space('child', null, [tab('b', 1)]), name: 'P: parent: child' };
+  const state = globalThis.__movementTest = {
+    spaces: [source, child], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null,
+    shared: { 'workstreams.projects': { child: 'Q' } }, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === 'space.new') this.spaces.push({ ...space('new', null, [tab('created', 1)]), name: args.name });
+      if (name === 'terminal.park') this.panes = [];
+      if (name === 'terminal.keep') { this.spaces[2].tabs.push(tab('moved', 1)); this.panes.push({ pane: 'mwed', tab: 'moved', terminal: 't' }); }
+    },
+  };
+  const destination = { name: 'P: parent', workstream: { name: 'P: parent', group: 'Q', withoutSpace: true } };
+  await moveTerminal('t', destination, false, null, { async sleep() {} });
+  assert.equal(state.shared['workstreams.projects'].new, 'Q');
+  assert.deepEqual(state.shared['workstreams.pendingProjects'], {});
+});
+
+test('an expired reservation for the same workstream does not block creating it', async () => {
+  const source = space('source', null, [tab('a', 2)]), child = { ...space('child', null, [tab('b', 1)]), name: 'P: parent: child' };
+  const key = `\u0000terminal:${JSON.stringify(['P: parent', null, 'Q'])}`;
+  const state = globalThis.__movementTest = {
+    spaces: [source, child], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null,
+    shared: { 'workstreams.projects': { child: 'Q' }, 'workstreams.pendingProjects': { [key]: { name: 'P: parent', project: 'Q', machine: null, previous: [], expires: Date.now() - 1 } } }, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === 'space.new') this.spaces.push({ ...space('new', null, [tab('created', 1)]), name: args.name });
+      if (name === 'terminal.park') this.panes = [];
+      if (name === 'terminal.keep') { this.spaces[2].tabs.push(tab('moved', 1)); this.panes.push({ pane: 'mwed', tab: 'moved', terminal: 't' }); }
+    },
+  };
+  const destination = { name: 'P: parent', workstream: { name: 'P: parent', group: 'Q', withoutSpace: true } };
+  await moveTerminal('t', destination, false, null, { async sleep() {} });
+  assert.equal(state.commands.filter(([name]) => name === 'space.new').length, 1);
+  assert.equal(state.shared['workstreams.projects'].new, 'Q');
+  assert.deepEqual(state.shared['workstreams.pendingProjects'], {});
+});
+
 test('a confirmed edge move puts the new tab around the current target tab', async () => {
   for (const [place, expected] of [['before', 1], ['after', 2]]) {
     const source = space('source', null, [tab('a', 2)]), target = space('target', null, [tab('b', 1), tab('c', 1)]);
