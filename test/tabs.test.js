@@ -32,7 +32,7 @@ const modules = {
   herdr: `
     const state = () => globalThis.__tabsTest;
     export const agents = () => state().agents, spaces = () => state().spaces, panes = () => state().panes, terminals = () => state().terminals;
-    export const checking = () => false, props = () => state().props, theme = () => ({ chrome: '#123456', foreground: '#111111', muted: '#333333', blocked: '#ff0000', done: '#00ff00', working: 'blue', ansi6: 'calm', selected: '#eeeeee' });
+    export const checking = () => false, props = () => state().props, theme = () => ({ chrome: '#123456', foreground: '#111111', muted: '#333333', blocked: '#ff0000', done: '#00ff00', working: 'blue', ansi1: 'urgent-red', ansi6: 'calm', selected: '#eeeeee' });
     export const window = () => state().window, layout = () => state().layout, layoutOptions = () => ({}), settings = () => ({ zoom: state().zoom });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
@@ -240,6 +240,7 @@ test('hidden tabs use the same acknowledgement and urgency marks as the tab bar'
   assert.deepEqual(marks(), ['calm', 'calm']);
   state.shared['workstreams.acks'].t.kind = 'done';
   assert.deepEqual(marks(), [null, null]);
+  agent.status = 'idle';
   terminal.labels['workstreams.glance'] = '🚨 Needs you now';
-  assert.deepEqual(marks(), ['#ff0000', '#ff0000']);
+  assert.deepEqual(marks(), ['urgent-red', 'urgent-red']);
 });

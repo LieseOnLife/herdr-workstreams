@@ -1423,17 +1423,17 @@ export default class Workstreams extends View {
     const listedMachines = new Set(allSpaces.map(space => space.machine ?? null));
     for (const [address, ack] of Object.entries(savedAcks)) {
       const agent = agentByAddress.get(address), terminal = terminalByAddress.get(address);
-      if (agent && (agent.status === "working" || (terminal && ack.token !== ackToken(agent, terminal)))) forgetAck(address);
-      else if (!agent && !terminal) {
+      if (!ack || (terminal?.state && terminal.state !== "live") || (agent && (agent.status === "working" || (terminal && ack.token !== ackToken(agent, terminal))))) forgetAck(address);
+      else if (!agent) {
         const machine = address.includes("/") ? address.slice(0, address.indexOf("/")) : null;
         if (machineLayouts.get(machine) === "ready" && (machine === null || listedMachines.has(machine))) forgetAck(address);
       }
     }
-    const focus = window()?.active === false ? null : focused();
-    const focusedTerminal = focus?.pane ? focus.terminal : null;
+    const win = window(), focus = !win || win.active === false || win.visible === false ? null : focused();
+    const focusedTerminal = focus?.pane ? (focus.shown ?? focus.terminal) : null;
     if (!checking() && focusedTerminal && focusedTerminal !== this.lastFocusedTerminal) {
       const agent = agentByAddress.get(focusedTerminal), terminal = terminalByAddress.get(focusedTerminal);
-      const status = agent && effectiveStatus(agent, terminal, acks);
+      const status = agent && (!terminal?.state || terminal.state === "live") && effectiveStatus(agent, terminal, acks);
       if (status === "urgent" || status === "blocked") {
         if (acks === savedAcks) acks = { ...savedAcks };
         acks[focusedTerminal] = { kind: "checked", token: ackToken(agent, terminal) };
@@ -1465,7 +1465,7 @@ export default class Workstreams extends View {
       shellsBySpace.get(space.id).push(pane);
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked" || agent.status === "urgent").length;
-    if (!checking()) this.announceUrgent(rawOrchestrators, terminalByAddress);
+    if (!checking()) this.announceUrgent(orchestrators, terminalByAddress);
     const needsYou = new Set();
     const folded = foldKeys(shared("workstreams.collapsed")), expanded = foldKeys(shared("workstreams.expanded"));
     if (!checking()) reconcilePendingProjects(ss);

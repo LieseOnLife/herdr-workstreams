@@ -31,7 +31,7 @@ const modules = {
     export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => state().focus ?? null, home = () => '/home', layout = () => state().layout ?? null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => state().panes ?? [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
     export const settings = () => state().settings ?? { zoom: 1 };
-    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => state().window ?? ({ active: true });
+    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => Object.hasOwn(state(), 'window') ? state().window : ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
     export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async path => state().read ? state().read(path) : null, writeTextFile = async (...args) => state().write ? state().write(...args) : null;
@@ -2644,6 +2644,7 @@ test('persisted checked survives a sidebar restart and unfocused windows do not 
   state.window.active = true;
   renderFixture(view, state);
   assert.equal(state.shared['workstreams.acks'].t.kind, 'checked');
+  state.focus = null;
   view.lastFocusedTerminal = undefined;
   renderFixture(view, state);
   assert.equal(JSON.parse(view.snapshot).workstreams[0].status, 'checked');
@@ -2658,4 +2659,51 @@ test('the PRs project header offers Mark done for its workstreams', () => {
   const row = view.prsGroupRow(group, 'P', null, project, false, { open: 0, you: 0 }, theme);
   row.handlers.right({}, { stop_propagation() {} });
   assert.deepEqual(state.overlays.at(-1).props.doneTargets, ['t']);
+});
+
+test('focus acknowledges the shown terminal, never the pane it replaces', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.agents = ['under', 'shown'].map(address => ({ address, space: 'a', pane: 'pane', status: 'blocked', since: 1 }));
+  state.terminals = state.agents.map(agent => ({ address: agent.address, state: 'live', labels: {} }));
+  state.focus = { pane: 'pane', terminal: 'under', shown: 'shown' };
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.acks'].shown.kind, 'checked');
+  assert.equal(state.shared['workstreams.acks'].under, undefined);
+});
+
+test('hidden or missing windows never acknowledge the focused ask', () => {
+  for (const win of [null, { active: false, visible: true }, { active: true, visible: false }]) {
+    const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [] }]);
+    state.agents = [{ address: 't', space: 'a', status: 'blocked', since: 1 }];
+    state.terminals = [{ address: 't', state: 'live', labels: { 'workstreams.glance': '❓ Proceed?' } }];
+    state.window = win; state.focus = { pane: 'pane', terminal: 't' };
+    renderFixture(view, state);
+    assert.equal(state.shared['workstreams.acks'], undefined);
+    assert.equal(state.badge, '1');
+  }
+});
+
+test('acks prune exited agents and ended terminals while preserving offline ones', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'unavailable' }];
+  state.agents = [{ address: 'dead', space: 'p', status: 'blocked', since: 1 }, { address: 'bad', space: 'p', status: 'done', since: 1 }];
+  state.terminals = [{ address: 'shell', state: 'live' }, { address: 'dead', state: 'exited' }, { address: 'ws/dead', state: 'exited' }, { address: 'ws/offline', state: 'live' }, { address: 'bad', state: 'live' }];
+  state.focus = { pane: 'pane', terminal: 'dead' };
+  state.shared['workstreams.acks'] = { shell: { kind: 'done', token: 'x' }, dead: { kind: 'done', token: ackToken(state.agents[0], state.terminals[1]) }, 'ws/dead': { kind: 'done', token: 'x' }, 'ws/offline': { kind: 'done', token: 'x' }, bad: null };
+  renderFixture(view, state);
+  assert.deepEqual(state.shared['workstreams.acks'], { 'ws/offline': { kind: 'done', token: 'x' } });
+});
+
+test('checked and marked-done urgent asks do not toast again on sidebar restart', () => {
+  for (const kind of ['checked', 'done']) {
+    const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [] }]);
+    const agent = { address: 't', space: 'a', status: 'idle', since: 1 }, terminal = { address: 't', state: 'live', labels: { 'workstreams.glance': '🚨 Critical' } };
+    state.agents = [agent]; state.terminals = [terminal];
+    state.shared['workstreams.acks'] = { t: { kind, token: ackToken(agent, terminal) } };
+    renderFixture(view, state);
+    assert.equal(state.notifications.length, 0);
+    terminal.labels['workstreams.glance'] = '🚨 New critical ask';
+    renderFixture(view, state);
+    assert.equal(state.notifications.length, 1);
+  }
 });

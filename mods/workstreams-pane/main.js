@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, terminals, props, run, theme, home } from "herdr";
+import { agents, panes, terminals, props, run, theme, home, shared } from "herdr";
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -62,11 +62,18 @@ export default class Pane extends View {
     const title = p.title && p.title !== p.terminal && !/^t\d+$/.test(p.title) ? p.title : null;
     const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || title || p.program?.name || "terminal";
     const pic = icon(p.program, 14, p.focused ? t.foreground : t.dim);
-    // Same needs-you and urgent rules as agentStatus in mods/workstreams/glance.js; mods cannot import each other.
-    const glance = String(terminals().find(terminal => terminal.address === p.terminal)?.labels?.["workstreams.glance"] ?? "").trim();
-    const finished = p.status === "done" || p.status === "idle";
-    const st = (finished || p.status === "blocked") && /^(?:🚨|❗)|needs you now/iu.test(glance) ? "urgent"
-      : finished && /^(?:❓|🅿)|needs you:\s*[1-9]/iu.test(glance) ? "blocked" : p.status;
+    // Mirrors the sidebar's status and acknowledgement rules; Herdr mods cannot import each other.
+    const agent = agents().find(agent => agent.address === p.terminal) ?? { address: p.terminal, status: p.status };
+    const terminal = terminals().find(terminal => terminal.address === p.terminal);
+    const glance = String(terminal?.labels?.["workstreams.glance"] ?? "").trim();
+    const finished = agent.status === "done" || agent.status === "idle";
+    let st = (finished || agent.status === "blocked") && /^(?:🚨|❗)|needs you now/iu.test(glance) ? "urgent"
+      : finished && /^(?:❓|🅿)|needs you:\s*[1-9]/iu.test(glance) ? "blocked" : agent.status;
+    const ack = (shared("workstreams.acks") ?? {})[agent.address];
+    if (ack?.token === JSON.stringify([agent.since ?? null, glance]) && st !== "working") {
+      if (ack.kind === "done" && ["idle", "done", "checked", "blocked", "urgent"].includes(st)) st = "idle";
+      else if (ack.kind === "checked" && (st === "urgent" || st === "blocked")) st = "checked";
+    }
     const ask = st === "urgent" ? t.ansi1 ?? t.blocked : t.blocked;
     return h_flex()
       .id(`pane-head-${pane}`)
@@ -89,6 +96,7 @@ export default class Pane extends View {
       .child(div().flex_1().truncate().text_color(t.dim).child(p.branch ? `${folder(p.cwd)} · ${p.branch}` : folder(p.cwd)))
       .when(st === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
       .when(st === "blocked" || st === "urgent", el => el.child(div().flex_none().px(6).h(18).flex().items_center().rounded(5).bg(ask + "26").text_size(10.5).font_semibold().text_color(ask).child(st === "urgent" ? "Needs you now" : "Needs you")))
+      .when(st === "checked", el => el.child(div().size(7).flex_none().rounded(4).bg(t.ansi6 ?? t.muted ?? t.dim)))
       .when(st === "done", el => el.child(div().size(7).flex_none().rounded(4).bg(t.done)))
       .when(this.hovered, el => el
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
