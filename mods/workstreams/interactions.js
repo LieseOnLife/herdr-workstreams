@@ -1065,6 +1065,7 @@ export class WorkstreamDialog {
           this.moveId = null;
           if (status.phase === "done") { this.close(); return; }
           this.busy = false;
+          this.tooLate = false;
           this.error = status.error;
           cx.notify();
           return;
