@@ -28,7 +28,8 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createProject, createWorkstream, linkWorkstream, pendingRenames, reconcilePendingProjects, reconcilePrPlacements, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { createProject, createWorkstream, deleteWorkstream, linkWorkstream, pendingRenames, processDeleteRequests, reconcilePendingProjects, reconcilePrPlacements, rememberWorkstreams, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { groupSpaces } = await import("../mods/workstreams/registry.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
 
@@ -47,6 +48,240 @@ function fixture() {
   globalThis.__workstreamsTest = state;
   return state;
 }
+
+test("delete closes tabs and forgets only the requested machine's subtree", () => {
+  const state = fixture();
+  state.spaces = [
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }, { id: 'a2' }] },
+    { id: 'b', name: 'P: a: b', machine: null, tabs: [{ id: 'b1' }] },
+    { id: 'other', name: 'P: other', machine: null, tabs: [] },
+    { id: 'remote', name: 'P: a', machine: 'ws', tabs: [] },
+  ];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  assert.deepEqual(deleteWorkstream('P: a', null), { ok: true, deleted: ['P: a', 'P: a: b'], tabsClosed: 3 });
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [
+    { name: 'space.close', args: { id: 'a', confirmed: true } }, { name: 'space.close', args: { id: 'b', confirmed: true } },
+  ]);
+  assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => [item.name, item.machine]), [['P', null], ['P: other', null], ['P: a', 'ws']]);
+  assert.throws(() => deleteWorkstream('P: missing', null), /Unknown workstream/);
+});
+
+test("deleting a duplicate-name workstream closes all of its spaces", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: same', machine: null, tabs: [{ id: 'a1' }] }, { id: 'b', name: 'P: same', machine: null, tabs: [{ id: 'b1' }, { id: 'b2' }] }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  assert.deepEqual(deleteWorkstream('P: same', null), { ok: true, deleted: ['P: same'], tabsClosed: 3 });
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'b']);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: same'])], undefined);
+});
+
+test("delete request writes a result once and unknown names fail", async () => {
+  const state = fixture(), dir = '/requests';
+  state.spaces = [{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.files = new Map([
+    [`${dir}/one.request.json`, JSON.stringify({ id: 'one', name: 'P: a', machine: null, at: 1000 })],
+    [`${dir}/two.request.json`, JSON.stringify({ id: 'two', name: 'missing', machine: null, at: 1000 })],
+    [`${dir}/stale.request.json`, JSON.stringify({ id: 'stale', name: 'P', machine: null, at: -60000 })],
+  ]);
+  state.write = async (path, text, expected) => { assert.equal(state.files.get(path) ?? null, expected); state.files.set(path, text); };
+  await processDeleteRequests(dir, [], 1000);
+  assert.deepEqual(JSON.parse(state.files.get(`${dir}/one.result.json`)), { ok: true, deleted: ['P: a'], tabsClosed: 1 });
+  assert.match(JSON.parse(state.files.get(`${dir}/two.result.json`)).error, /Unknown workstream/);
+  assert.equal(state.files.has(`${dir}/stale.result.json`), false);
+  await processDeleteRequests(dir, [], 1000);
+  assert.equal(state.commands.length, 1);
+  state.files.delete(`${dir}/one.result.json`);
+  await processDeleteRequests(dir, [], 1000);
+  assert.deepEqual(JSON.parse(state.files.get(`${dir}/one.result.json`)), { ok: true, deleted: ['P: a'], tabsClosed: 1 });
+  assert.equal(state.commands.length, 1);
+});
+
+test("offline deletion refuses a remembered space and its parent without changing either", () => {
+  const state = fixture(), remote = { id: 'ws/a', name: 'P: parent: child', machine: 'ws', tabs: [{ id: 'ws/t' }] };
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, remote];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces = [state.spaces[0]];
+  state.machines[1].layout = 'unavailable';
+  const saved = state.shared['workstreams.known'];
+  for (const name of ['P: parent', 'P: parent: child']) assert.throws(() => deleteWorkstream(name, 'ws'), /ws is offline; delete it once it's back/);
+  assert.equal(state.shared['workstreams.known'], saved);
+  assert.deepEqual(state.commands, []);
+  state.machines[1].layout = 'ready';
+  state.spaces.push(remote);
+  assert.deepEqual(deleteWorkstream('P: parent', 'ws'), { ok: true, deleted: ['P: parent', 'P: parent: child'], tabsClosed: 1 });
+  assert.deepEqual(state.commands.map(command => command.args.id), ['ws/a']);
+});
+
+test("an offline derived workstream with no remembered spaces can be deleted", () => {
+  const state = fixture(), remote = { id: 'ws/a', name: 'P: empty: child', machine: 'ws', tabs: [] };
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, remote];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  deleteWorkstream('P: empty: child', 'ws');
+  state.commands = [];
+  state.spaces = [state.spaces[0]];
+  state.machines[1].layout = 'unavailable';
+  assert.equal(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: empty'])].spaceId, undefined);
+  assert.deepEqual(deleteWorkstream('P: empty', 'ws'), { ok: true, deleted: ['P: empty'], tabsClosed: 0 });
+  assert.deepEqual(state.commands, []);
+});
+
+test("a ready remote with no listed spaces keeps its id and refuses offline deletion", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'ws/a', name: 'P: a', machine: 'ws' }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces = [state.spaces[0]];
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']));
+  assert.equal(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a'])].spaceId, 'ws/a');
+  assert.throws(() => deleteWorkstream('P: a', 'ws'), /ws is offline; delete it once it's back/);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a space observed closed on a ready local machine has nothing left to close offline", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces = [state.spaces[0]];
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']));
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].spaceId, undefined);
+  state.machines[0].layout = 'unavailable';
+  assert.equal(deleteWorkstream('P: a', null).ok, true);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a delete request reports the offline refusal without closing or forgetting", async () => {
+  const state = fixture(), dir = '/requests';
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'ws/a', name: 'P: a', machine: 'ws' }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces = [state.spaces[0]];
+  state.machines[1].layout = 'unavailable';
+  state.files = new Map([[`${dir}/one.request.json`, JSON.stringify({ id: 'one', name: 'P: a', machine: 'ws', at: 1000 })]]);
+  state.write = async (path, text) => state.files.set(path, text);
+  await processDeleteRequests(dir, [], 1000);
+  assert.deepEqual(JSON.parse(state.files.get(`${dir}/one.result.json`)), { ok: false, error: "ws is offline; delete it once it's back" });
+  assert.ok(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a'])]);
+  assert.deepEqual(state.commands, []);
+});
+
+test("expired or withdrawn requests do not delete, and one result write race does not block the batch", async () => {
+  const state = fixture(), dir = '/requests';
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.files = new Map([
+    [`${dir}/old.request.json`, JSON.stringify({ id: 'old', name: 'P: a', machine: null, at: 1 })],
+    [`${dir}/withdrawn.request.json`, JSON.stringify({ id: 'withdrawn', name: 'P: a', machine: null, at: 10001 })],
+    [`${dir}/one.request.json`, JSON.stringify({ id: 'one', name: 'missing', machine: null, at: 10001 })],
+    [`${dir}/two.request.json`, JSON.stringify({ id: 'two', name: 'missing', machine: null, at: 10001 })],
+  ]);
+  let reads = 0;
+  state.read = async path => path.endsWith('/withdrawn.request.json') && ++reads === 2 ? null : state.files.get(path) ?? null;
+  state.write = async (path, text) => {
+    if (path.endsWith('/one.result.json')) { state.files.set(path, text); throw new Error('already written'); }
+    state.files.set(path, text);
+  };
+  assert.equal(await processDeleteRequests(dir, [], 10001), true);
+  assert.equal(state.commands.length, 0);
+  assert.equal(state.files.has(`${dir}/old.result.json`), false);
+  assert.equal(state.files.has(`${dir}/withdrawn.result.json`), false);
+  assert.match(JSON.parse(state.files.get(`${dir}/two.result.json`)).error, /Unknown workstream/);
+  assert.deepEqual(state.notifications, []);
+});
+
+test("finalized projects stay finalized when spaces reappear during a registry scan", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].project = 'Manually moved';
+  state.spaces[1] = { ...state.spaces[1], id: 'replacement' };
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']), new Set(), false);
+  const record = state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])];
+  assert.equal(record.project, 'Manually moved');
+  assert.equal(record.tentative, undefined);
+  assert.equal(record.spaceId, 'replacement');
+});
+
+test("remembered renames use both a project's prefix and main-space name", async () => {
+  const state = fixture();
+  const main = { id: 'p', name: 'Account Pooling', machine: null };
+  state.spaces = [main, { id: 'a', name: 'Account Pooling: direct', machine: null }, { id: 'b', name: 'Pool: child', machine: null }];
+  state.files = new Map([['/vault/project.md', '---\ntype: project-index\nherdr_prefix: Pool\n---\n']]);
+  const note = { path: '/vault/project.md', file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pool', spaces: [], links: [] };
+  rememberWorkstreams(groupSpaces(state.spaces, [note], { a: '🎱 Account Pooling' }));
+  state.shared['workstreams.projects'] = { a: '🎱 Account Pooling' };
+  await renameWorkstream(main, 'New Pool', ['/vault'], undefined, [note]);
+  const names = Object.values(state.shared['workstreams.known']).map(record => record.name);
+  assert.ok(names.includes('New Pool: direct'));
+  assert.ok(!names.includes('Account Pooling: direct'));
+});
+
+test("a remembered spaceless rename rolls back if a live space appears during note writes", async () => {
+  const state = fixture(), missing = { name: 'P: parent', group: 'P', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+  state.files = new Map([['/vault/parent.md', original(missing.name)]]);
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  const write = state.write;
+  state.write = async function(path, text, expected) {
+    await write.call(this, path, text, expected);
+    if (!this.spaces.some(item => item.id === 'new')) this.spaces.push({ id: 'new', name: 'P: parent', machine: null });
+  };
+  await assert.rejects(renameWorkstream(missing, 'P: renamed', ['/vault']), /no longer exists/);
+  assert.equal(state.files.get('/vault/parent.md'), original(missing.name));
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: parent'])]);
+  assert.deepEqual(state.commands, []);
+});
+
+
+test("renaming a remembered tree moves the records including spaceless descendants", async () => {
+  const state = fixture();
+  state.files.clear();
+  const parent = { id: 'p', name: 'P', machine: null }, child = { id: 'c', name: 'P: a: b', machine: null };
+  state.spaces = [parent, child];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  await renameWorkstream({ name: 'P: a', machine: null, group: 'P', withoutSpace: true }, 'P: x', ['/vault']);
+  assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => item.name).sort(), ['P', 'P: x', 'P: x: b']);
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'c', name: 'P: x: b' } }]);
+});
+
+test("a rename cannot overwrite another remembered workstream", async () => {
+  const state = fixture();
+  state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }, { id: 'b', name: 'P: b', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  const saved = state.shared['workstreams.known'];
+  await assert.rejects(renameWorkstream(state.spaces[1], 'P: b', ['/vault']), /already exists/);
+  assert.equal(state.shared['workstreams.known'], saved);
+  assert.deepEqual(state.commands, []);
+});
+
+test("moving a remembered subtree updates each record's project", async () => {
+  const state = fixture();
+  state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a: child', machine: null }, { id: 'q', name: 'Q', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, [], { q: 'Q' }));
+  await renameWorkstream({ name: 'P: a', machine: null, group: 'P', withoutSpace: true }, 'P: a', ['/vault'], () => true, [], 'Q');
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].project, 'Q');
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a: child'])].project, 'Q');
+});
+
+test("moving provisional workstreams finalizes their selected project", async () => {
+  const state = fixture();
+  state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a: child', machine: null }, { id: 'q', name: 'Q', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, [], { q: 'Q' }), new Set(), false);
+  await renameWorkstream({ name: 'P: a', machine: null, group: 'P', withoutSpace: true }, 'P: a', ['/vault'], () => true, [], 'Q');
+  for (const name of ['P: a', 'P: a: child']) {
+    const record = state.shared['workstreams.known'][JSON.stringify([null, name])];
+    assert.equal(record.project, 'Q');
+    assert.equal(record.tentative, undefined);
+  }
+});
+
+
 
 test("rename updates only matching notes before changing the space", async () => {
   const state = fixture();
@@ -106,9 +341,9 @@ test("creation never modifies a project note", async () => {
 
 test("linked and unlinked workstreams offer the correct note actions", () => {
   const linked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: { note: { file: "a" } } });
-  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "New tab", "Close…"]);
+  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "New tab", "Close…", "Delete workstream…"]);
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
-  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…"]);
+  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…", "Delete workstream…"]);
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", project: { note: { file: "p" } } });
   assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…"]);
 });

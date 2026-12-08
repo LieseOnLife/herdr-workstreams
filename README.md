@@ -15,7 +15,7 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent shows as a small line, with its status on the space row. Subagents stay hidden; plain shells show without a status.
 - **Ticket chips** sit under a workstream's agents: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
-A workstream stays while it has a tab or another workstream under it. If it has no tabs, click it to fold or unfold it, or right-click and choose **New tab** to open one there.
+A workstream stays in the sidebar until you explicitly delete it, even after its last tab closes or its machine goes offline. A workstream with no tabs can be folded or unfolded; right-click and choose **New tab** to open one there. An offline workstream shows `offline` until its machine is available again. Loose tasks without a project are not remembered. Moving a workstream to Tasks makes its space a loose task and forgets that workstream; its nested workstreams remain in their project. To move one without a space to Tasks, open a tab there first.
 
 **The PRs tab**, next to **Projects** at the top, is where pull requests live: each project, then each workstream, then one row per PR with its icon, stack position (`8.2`, or the PR number), title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). A workstream's PRs are its stack, found from its branches and its linked note. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96; click a count to see its PRs. Weekends don't count toward their age. Click a row to open the PR on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 
@@ -79,9 +79,13 @@ The sidebar writes what it shows to `${HERDR_APP_HOME:-~/.config/herdr-app}/work
 herdr-workstreams          # this terminal's workstream, project, PRs, tickets, and its sibling workstreams' agents
 herdr-workstreams ls       # every workstream by project
 herdr-workstreams --json   # either one as JSON; --terminal t7 looks up another terminal
+herdr-workstreams delete 'Website: Checkout redesign'             # delete it and its descendants
+herdr-workstreams delete 'Website: Checkout redesign' --machine ws # on a remote machine
 ```
 
 It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
+Agents delete workstreams with `herdr-workstreams delete`. It asks the sidebar to close their tabs and forget them; an unknown workstream is an error. If a machine is offline, deletion is refused until it returns, unless the workstream and its descendants have no remembered spaces to close. Herdr must be running with the workstreams mod loaded.
+`herdr-workstreams delete` is for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
 
 ## Reorder and nest
 
@@ -93,7 +97,7 @@ Drag a row: a copy follows the pointer and the original dims. Drop a project or 
 
 ![A workstream's right-click menu, the + New menu, and a PR's menu](docs/menus.svg)
 
-Every space has the same right-click menu: see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, close. A project header's menu shows its PRs, opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
+Every workstream has a right-click menu: see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, close its own tabs, or **Delete workstream…**. Delete asks for confirmation and also deletes workstreams nested under it and closes their tabs. A project header's menu shows its PRs, opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
 
 ## Install
 
@@ -121,7 +125,7 @@ A sidebar around 268–300 px wide works well.
 
 Drag an agent or shell onto a workstream or the middle of one of its agent or shell rows to move it there, or onto a project header to pick a workstream in that project. Drop on the top or bottom edge of an agent or shell to put its tab before or after that row's tab. If a tab has several panes, use the top edge of its first row or the bottom edge of its last. In the same tab, an edge drop can swap adjacent panes; other pane drops leave them in place. A move to another workstream asks for confirmation and puts the new tab at the chosen edge. You can also right-click a row or a terminal and choose **Move to workstream…**. The picker groups existing workstreams like the sidebar and can create a new one. Shell panes appear alongside orchestrators so they can be moved too; subagents remain hidden.
 
-The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source workstream, so the dialog asks before doing so. A source that closes cannot be restored as the shown space.
+The terminal keeps running and opens in a new tab named after its pane. Moves stay on the same machine. Choose **Move** to return to the previous space and focus, or **Move & go there** to follow the terminal. Moving the last pane in the last tab closes its source space, so the dialog asks before doing so; the remembered workstream stays in the sidebar.
 
 If a move fails after the terminal leaves its pane, the sidebar returns it to its source, recreating the source workstream if it closed. If recovery also fails, the error includes a command for keeping the still-running terminal again.
 

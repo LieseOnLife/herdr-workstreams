@@ -34,7 +34,7 @@ const modules = {
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => state().window ?? ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
-    export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async () => null, writeTextFile = async () => null;
+    export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async path => state().read ? state().read(path) : null, writeTextFile = async (...args) => state().write ? state().write(...args) : null;
     export const notify = value => state().notifications.push(value);
     export const hc = async (...args) => state().hc ? state().hc(...args) : ({ code: 1, stdout: '', stderr: '' }), nextCommand = () => {}, setAgentOrder = () => {}, setBadge = value => { state().badge = value; }, watchFolder = () => {};
     export const closeOverlay = () => {}, openOverlay = spec => { state().overlays.push(spec); return 'overlay'; };
@@ -47,7 +47,7 @@ registerHooks({ resolve(specifier, context, next) {
 
 const { default: Workstreams } = await import("../mods/workstreams/main.js");
 const { groupSpaces, treeOrder, workstreamKey } = await import("../mods/workstreams/registry.js");
-const { WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { deleteWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const { div } = await import("gpui-kit");
 const theme = { selected: "selected", hover: "hover", accent: "accent", foreground: "foreground", dim: "dim", raised: "raised" };
 const derivedKey = (group, name) => workstreamKey({ space: null, group, name });
@@ -64,7 +64,7 @@ function fixture(spaces) {
 }
 
 function renderFixture(view, state, width = 300) {
-  state.machines = [];
+  state.machines ??= [];
   view.paneBranches = new Map();
   view.places = {};
   view.repos = {};
@@ -83,6 +83,258 @@ function findElement(node, id) {
   }
   return null;
 }
+
+test("remembered workstreams survive closing, child loss, and an unavailable machine", () => {
+  const all = [
+    { id: 'p', name: 'P', machine: null, tabs: [{ id: 'p1' }] },
+    { id: 'c', name: 'P: parent: child', machine: null, tabs: [{ id: 'c1' }] },
+    { id: 'r', name: 'P: remote', machine: 'ws', tabs: [{ id: 'r1' }] },
+    { id: 'task', name: 'Dentist', machine: null, tabs: [] },
+  ];
+  const { state, view } = fixture(all);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  renderFixture(view, state);
+  const saved = state.shared['workstreams.known'];
+  assert.deepEqual(Object.values(saved).map(item => item.name).sort(), ['P', 'P: parent', 'P: parent: child', 'P: remote']);
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'], saved);
+  assert.equal(JSON.parse(view.snapshot).workstreams.filter(item => item.name === 'P: parent').length, 1);
+  state.spaces = [all[0]];
+  state.machines[1].layout = 'unavailable';
+  const root = renderFixture(view, state), items = JSON.parse(view.snapshot).workstreams;
+  assert.deepEqual(items.filter(item => item.name.startsWith('P: parent')).map(item => [item.name, item.space, item.offline]), [
+    ['P: parent', null, false], ['P: parent: child', null, false],
+  ]);
+  const remote = items.find(item => item.name === 'P: remote');
+  assert.equal(remote.space, null);
+  assert.equal(remote.offline, true);
+  const row = findElement(root, `space-${workstreamKey({ space: null, group: 'P', name: 'P: remote', machine: 'ws' })}`);
+  assert.ok(row?.id);
+  assert.equal(row.children.at(-1).children[0], 'offline');
+  row.handlers.on_click();
+  assert.equal(state.commands.length, 0);
+  state.machines[1].layout = 'ready';
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams.find(item => item.name === 'P: remote').offline, true);
+});
+
+test("a remembered parent remains after its last child is explicitly deleted", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: parent: child', machine: null, tabs: [] }]);
+  renderFixture(view, state);
+  deleteWorkstream('P: parent: child', null);
+  state.spaces = [state.spaces[0]];
+  renderFixture(view, state);
+  assert.ok(JSON.parse(view.snapshot).workstreams.some(item => item.name === 'P: parent' && item.space === null));
+});
+
+test("delete menu confirms descendant and tab counts before deleting", () => {
+  const { state, view } = fixture([
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }] },
+    { id: 'b', name: 'P: a: b', machine: null, tabs: [{ id: 'b1' }, { id: 'b2' }] },
+  ]);
+  const root = renderFixture(view, state);
+  findElement(root, 'space-a').handlers.right({}, { stop_propagation() {} });
+  const p = state.overlays.at(-1).props;
+  const dialog = { p, space: p.space, open(menu) { this.menu = menu; } };
+  WorkstreamDialog.prototype.choose.call(dialog, 'delete', {});
+  assert.equal(dialog.menu, 'delete-confirm');
+  const handle = { focus() {} };
+  const confirm = new WorkstreamDialog({ ...p, menu: 'delete-confirm', overlay: 'overlay' }, { focus_handle: () => handle });
+  const content = confirm.render();
+  assert.equal(content.children[1].children[0], 'This also deletes 1 workstream under it and closes 3 tabs.');
+  confirm.submit({ notify() {} });
+  assert.deepEqual(state.commands.filter(item => item.name === 'space.close').map(item => item.args.id), ['a', 'b']);
+  assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => item.name), ['P']);
+  assert.equal(state.overlays.at(-1).kind, 'popup');
+});
+
+test("offline delete dialog refuses an open remembered space and permits deletion after return", () => {
+  const remote = { id: 'ws/a', name: 'P: a', machine: 'ws', tabs: [{ id: 'ws/t' }] };
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, remote]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  renderFixture(view, state);
+  state.spaces = [state.spaces[0]];
+  state.machines[1].layout = 'unavailable';
+  const root = renderFixture(view, state);
+  const key = workstreamKey({ space: null, group: 'P', name: 'P: a', machine: 'ws' });
+  findElement(root, `space-${key}`).handlers.right({}, { stop_propagation() {} });
+  const p = state.overlays.at(-1).props, handle = { focus() {} };
+  const dialog = new WorkstreamDialog({ ...p, menu: 'delete-confirm', overlay: 'overlay' }, { focus_handle: () => handle });
+  let content = dialog.render();
+  assert.equal(content.children[1].children[0], "ws is offline; delete it once it's back");
+  assert.equal(findElement(content, 'workstreams-confirm-delete'), null);
+  dialog.submit({ notify() {} });
+  assert.ok(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a'])]);
+  assert.deepEqual(state.commands, []);
+  state.machines[1].layout = 'ready';
+  state.spaces.push(remote);
+  content = dialog.render();
+  assert.notEqual(content.children[1].children[0], "ws is offline; delete it once it's back");
+  assert.ok(findElement(content, 'workstreams-confirm-delete'));
+  dialog.submit({ notify() {} });
+  assert.deepEqual(state.commands.map(command => command.args.id), ['ws/a']);
+});
+
+test("an external Herdr rename keeps the original workstream", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: old', machine: null, tabs: [] }]);
+  renderFixture(view, state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: new' };
+  renderFixture(view, state);
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.find(item => item.name === 'P: old').space, null);
+  assert.equal(rows.find(item => item.name === 'P: new').space, 'a');
+});
+
+test("the first render remembers workstreams even while the note registry loads", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: parent: child', machine: null, tabs: [] }]);
+  view.registryReady = false;
+  renderFixture(view, state);
+  state.spaces = [state.spaces[0]];
+  renderFixture(view, state);
+  assert.ok(JSON.parse(view.snapshot).workstreams.some(item => item.name === 'P: parent: child' && item.space === null));
+});
+
+test("registry readiness reconciles provisional projects using the loaded note", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'Pool', machine: null, tabs: [] }, { id: 'c', name: 'Pool: work', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  view.registryReady = false;
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'Pool: work'])].tentative, true);
+  view.notes = [{ file: 'Project', type: 'project-index', prefix: 'Pool', spaces: [], links: [] }];
+  view.registryReady = true;
+  renderFixture(view, state);
+  const record = state.shared['workstreams.known'][JSON.stringify([null, 'Pool: work'])];
+  assert.equal(record.project, 'Project');
+  assert.equal(record.tentative, undefined);
+  assert.equal(JSON.parse(view.snapshot).workstreams.find(item => item.name === 'Pool: work').project, 'Project');
+});
+
+test("registry readiness reconciles workstreams whose spaces closed during loading", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'Pool', machine: null, tabs: [] }, { id: 'c', name: 'Pool: work', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  view.registryReady = false;
+  renderFixture(view, state);
+  state.spaces = [];
+  view.notes = [{ file: 'Project', type: 'project-index', prefix: 'Pool', spaces: [], links: [] }];
+  view.registryReady = true;
+  renderFixture(view, state);
+  const record = state.shared['workstreams.known'][JSON.stringify([null, 'Pool: work'])];
+  assert.equal(record.project, 'Project');
+  assert.equal(record.tentative, undefined);
+  assert.equal(JSON.parse(view.snapshot).workstreams.find(item => item.name === 'Pool: work').project, 'Project');
+});
+
+test("an offline remembered project main remains the only project header", () => {
+  const { state, view } = fixture([{ id: 'ws/p', name: 'P', machine: 'ws', tabs: [] }, { id: 'ws/a', name: 'P: a', machine: 'ws', tabs: [] }]);
+  state.machines = [{ name: 'ws', layout: 'ready' }];
+  renderFixture(view, state);
+  state.spaces = [];
+  state.machines[0].layout = 'unavailable';
+  const root = renderFixture(view, state);
+  assert.equal(findElement(root, 'project-name-P'), null);
+  const row = findElement(root, `space-${workstreamKey({ space: null, group: 'P', name: 'P', machine: 'ws' })}`);
+  assert.ok(row);
+  assert.equal(row.children.at(-1).children[0], 'offline');
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.filter(item => item.name === 'P').length, 1);
+  assert.equal(rows.find(item => item.name === 'P: a').parent, 'P');
+});
+
+test("duplicate named spaces settle without rewriting shared state every render", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: same', machine: null, tabs: [] }, { id: 'b', name: 'P: same', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  renderFixture(view, state);
+  const saved = state.shared['workstreams.known'];
+  assert.equal(saved[JSON.stringify([null, 'P: same'])].spaceId, 'a');
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'], saved);
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'], saved);
+});
+
+test("a closed remembered project main is the project header, not a duplicate child", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: a', machine: null, tabs: [] }, { id: 'b', name: 'External', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  state.shared['workstreams.projects'] = { b: 'P' };
+  renderFixture(view, state);
+  state.spaces = state.spaces.slice(1);
+  const root = renderFixture(view, state);
+  assert.equal(findElement(root, 'project-name-P'), null);
+  assert.ok(findElement(root, `space-${derivedKey('P', 'P')}`));
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.filter(item => item.name === 'P').length, 1);
+  assert.equal(rows.find(item => item.name === 'P: a').parent, 'P');
+  assert.equal(rows.find(item => item.name === 'External').parent, 'P');
+  state.shared['workstreams.tab'] = 'prs';
+  renderFixture(view, state);
+});
+
+test("delete request nudges during a drain trigger another drain without idle renders", async () => {
+  const { state, view } = fixture([]), jobs = [];
+  let release, calls = 0, notifications = 0;
+  state.exec = () => ++calls === 1 ? new Promise(resolve => { release = resolve; }) : Promise.resolve({ code: 1, stdout: '', stderr: '' });
+  const cx = { notify() { notifications++; }, spawn(work) { jobs.push(work(cx)); } };
+  view.startDeleteRequests(cx);
+  view.startDeleteRequests(cx);
+  release({ code: 1, stdout: '', stderr: '' });
+  await jobs[0];
+  await jobs[1];
+  assert.equal(calls, 2);
+  assert.equal(notifications, 0);
+});
+
+test("a handled delete request notifies the sidebar once", async () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: a', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  renderFixture(view, state);
+  const dir = '/home/.config/herdr-app/data/workstreams/requests', request = `${dir}/one.request.json`;
+  const files = new Map([[request, JSON.stringify({ id: 'one', name: 'P: a', machine: null, at: Date.now() })]]);
+  state.exec = async () => ({ code: 0, stdout: `${request}\0`, stderr: '' });
+  state.read = async path => files.get(path) ?? null;
+  state.write = async (path, text) => files.set(path, text);
+  let job, notifications = 0;
+  const cx = { notify() { notifications++; }, spawn(work) { job = work(cx); } };
+  view.startDeleteRequests(cx);
+  await job;
+  assert.equal(notifications, 1);
+  assert.equal(JSON.parse(files.get(`${dir}/one.result.json`)).ok, true);
+});
+
+test("an external rename that changes only the leading emoji retains both full names", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: '🧪 P: a', machine: null, tabs: [] }]);
+  renderFixture(view, state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: a' };
+  renderFixture(view, state);
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.find(item => item.name === '🧪 P: a').space, null);
+  assert.equal(rows.find(item => item.name === 'P: a').space, 'a');
+});
+
+
+test("moving a workstream to Tasks forgets it but keeps its descendants in the project", () => {
+  const { state, view } = fixture([
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }] },
+    { id: 'b', name: 'P: a: b', machine: null, tabs: [{ id: 'b1' }] },
+  ]);
+  renderFixture(view, state);
+  const dialog = { space: state.spaces[1], p: { notes: [] }, pendingMove: { project: null }, alive: () => true, close() {} };
+  WorkstreamDialog.prototype.moveChoice.call(dialog, false, {});
+  renderFixture(view, state);
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.deepEqual(rows.filter(item => item.name === 'P: a').map(item => [item.space, item.project]), [['a', null]]);
+  assert.equal(rows.find(item => item.name === 'P: a: b').project, 'P');
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])], undefined);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: a: b'])]);
+  state.spaces = state.spaces.filter(item => item.id !== 'a');
+  renderFixture(view, state);
+  const remaining = JSON.parse(view.snapshot).workstreams;
+  assert.equal(remaining.some(item => item.name === 'P: a'), false);
+  assert.ok(remaining.some(item => item.name === 'P: a: b' && item.project === 'P'));
+});
+
+
 
 test('space rows show the leading emoji from their displayed segment and keep full names for actions', () => {
   const spaces = [
@@ -689,6 +941,17 @@ test("promotion runs once and never replaces a main that later leaves", async ()
   assert.equal(state.commands.length, 1);
 });
 
+test("auto-promotion still runs once known contains the live workstreams", async () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: first', machine: null, tabs: [] }, { id: 'b', name: 'P: second', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  view.registryReady = false;
+  renderFixture(view, state);
+  view.registryReady = true;
+  const groups = groupSpaces(state.spaces, view.notes, state.shared['workstreams.projects'], state.shared['workstreams.promoted'], state.shared['workstreams.known']);
+  await promote(view, state, groups);
+  assert.deepEqual(state.commands.map(command => command.args.name), ['P']);
+});
+
 test("promotion waits for dialogs and never takes another space's name", async () => {
   const { state, view } = fixture([{ id: 'a', name: 'P: child', machine: null }, { id: 'b', name: 'P', machine: null }]);
   state.shared['workstreams.projects'] = { a: 'P', b: null };
@@ -1273,6 +1536,26 @@ test("a note on a workstream without a space places its PR and ticket", () => {
   assert.equal(findElement(root, 'no-workstream'), null);
 });
 
+test("an offline remembered workstream retains its note, ticket, and placed PR", () => {
+  const { state, view, render } = inboxFixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'ws/a', name: 'P: a', machine: 'ws', tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  view.notes = [{ path: '/a.md', file: 'a', spaces: ['P: a'], links: [], link: 'https://datadoghq.atlassian.net/browse/CLOUDA-1' }];
+  const prs = [searchPull(1)];
+  view.repos['a/b'] = { at: Date.now(), pulls: searchRecord(prs).pulls.map(entry => entry.pr), threads: {} };
+  state.shared['workstreams.prs'] = { 'a/b#1': { space: 'ws/a' } };
+  render();
+  state.spaces = [state.spaces[0]];
+  state.machines[1].layout = 'unavailable';
+  render();
+  const entry = JSON.parse(view.snapshot).workstreams.find(item => item.name === 'P: a');
+  assert.equal(entry.space, null);
+  assert.equal(entry.offline, true);
+  assert.equal(entry.note, '/a.md');
+  assert.equal(entry.tickets[0].key, 'CLOUDA-1');
+  assert.deepEqual(entry.pulls.map(pr => pr.number), [1]);
+});
+
+
 test('spaceless workstreams appear and are selectable in every workstream picker', () => {
   const spaces = [{ id: 'p', name: 'P', machine: null, tabs: [{ id: 'tab', panes: 2 }] }, { id: 'c', name: 'P: a: child', machine: null, tabs: [] }];
   const { state, view } = fixture(spaces);
@@ -1297,7 +1580,7 @@ test('spaceless workstreams appear and are selectable in every workstream picker
     assert.equal(dialog.destination.name, 'P: a');
     assert.equal(dialog.destination.workstream.group, 'P');
   }
-  assert.deepEqual(pick('pr-space').placement, { space: derivedKey('P', 'P: a'), workstream: { name: 'P: a', group: 'P' } });
+  assert.deepEqual(pick('pr-space').placement, { space: derivedKey('P', 'P: a'), workstream: { name: 'P: a', group: 'P', machine: null } });
 });
 
 test('dragging onto a same-named parent in another project moves the subtree without renaming', async () => {

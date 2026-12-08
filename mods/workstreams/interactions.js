@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
-import { editPrefix, editSpaces, groupSpaces, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName, workstreamKey, workstreamName } from "./registry.js";
+import { editPrefix, editSpaces, groupSpaces, knownKey, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName, workstreamKey, workstreamName } from "./registry.js";
 import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
 import { availableWorkstreams, closesWorkstream, terminalSource } from "./movement.js";
 
@@ -19,6 +19,182 @@ export const promotedProjects = () => {
   const stored = shared("workstreams.promoted");
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
+
+export const knownWorkstreams = () => {
+  const stored = shared("workstreams.known");
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+};
+
+export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
+
+// Called once per sidebar snapshot, including derived nodes. Tasks are deliberately ephemeral.
+export function rememberWorkstreams(groups, blocked = new Set(), registryReady = true) {
+  const saved = knownWorkstreams(), suppressed = taskRoots(), seen = new Set(), live = new Map();
+  const ready = new Set(machines().filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
+  const listed = new Set(spaces().map(space => space.machine ?? null));
+  for (const group of groups) if (!group.tasks) for (const item of group.items) {
+    const key = knownKey(item.space.machine, item.space.name);
+    if (!live.has(key)) live.set(key, item.space.id);
+  }
+  let next = saved, nextSuppressed = suppressed;
+  for (const group of groups) {
+    if (group.tasks) continue;
+    const visit = node => {
+      const item = node.item, name = workstreamName(item), machine = item.space?.machine ?? item.machine ?? null;
+      const key = knownKey(machine, name);
+      const suppressedKey = knownKey(machine, projectLabel(name));
+      if (item.space && suppressed[suppressedKey]) {
+        if (nextSuppressed === suppressed) nextSuppressed = { ...suppressed };
+        delete nextSuppressed[suppressedKey];
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
+        const existing = saved[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
+        if (!blocked.has(key) && (!existing || existing.spaceId !== spaceId)) {
+          if (next === saved) next = { ...saved };
+          next[key] = { name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
+        }
+      }
+      for (const child of node.children) visit(child);
+    };
+    for (const node of spaceTree(group)) visit(node);
+  }
+  if (nextSuppressed !== suppressed) setShared("workstreams.taskRoots", nextSuppressed);
+  if (next !== saved) setShared("workstreams.known", next);
+  return next;
+}
+
+// Initial renders may precede the note scan; update only those provisional project assignments.
+export function reconcileTentative(groups) {
+  const saved = knownWorkstreams(), projects = new Map(), next = { ...saved };
+  for (const group of groups) {
+    if (group.tasks) continue;
+    const visit = node => {
+      const item = node.item;
+      projects.set(knownKey(item.space?.machine ?? item.machine ?? null, workstreamName(item)), group.name);
+      for (const child of node.children) visit(child);
+    };
+    for (const node of spaceTree(group)) visit(node);
+  }
+  for (const [key, record] of Object.entries(saved)) if (record.tentative) {
+    const { tentative: _, ...rest } = record;
+    next[key] = { ...rest, project: projects.get(key) ?? record.project };
+  }
+  setShared("workstreams.known", next);
+}
+
+function moveKnown(node, name, project, cascade = true, prefix = workstreamName(node.item), apply = true) {
+  const saved = knownWorkstreams(), next = { ...saved };
+  const changes = [], prefixes = new Set([prefix, workstreamName(node.item)].map(projectLabel));
+  const visit = current => {
+    const original = workstreamName(current.item), machine = current.item.space?.machine ?? current.item.machine ?? null;
+    const oldKey = knownKey(machine, original), record = saved[oldKey];
+    let renamed = original;
+    if (current === node) renamed = name;
+    else {
+      const separators = /:\s+/g;
+      let separator;
+      while ((separator = separators.exec(original))) if (prefixes.has(projectLabel(original.slice(0, separator.index)))) { renamed = name + original.slice(separator.index); break; }
+    }
+    if (record) {
+      delete next[oldKey];
+      const { tentative, ...rest } = record;
+      changes.push({ oldKey, record: { ...rest, ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
+    }
+    if (cascade) for (const child of current.children) visit(child);
+  };
+  visit(node);
+  for (const change of changes) {
+    const key = knownKey(change.record.machine, change.record.name);
+    if (next[key]) throw new Error(`A workstream named ${change.record.name} already exists on this machine`);
+    next[key] = change.record;
+  }
+  if (apply && changes.length) setShared("workstreams.known", next);
+  return changes.map(change => change.oldKey);
+}
+
+function deleteSelection(name, machine, notes = []) {
+  const saved = knownWorkstreams(), key = knownKey(machine, name);
+  if (!saved[key]) throw new Error(`Unknown workstream: ${name}`);
+  const unavailable = new Set(machines().filter(item => item.layout === "unavailable").map(item => item.name ?? null));
+  const groups = groupSpaces(spaces().filter(item => !unavailable.has(item.machine ?? null)), notes, projectOverrides(), promotedProjects(), saved, taskRoots());
+  const targets = [];
+  const find = node => {
+    if (workstreamName(node.item) === name && (node.item.space?.machine ?? node.item.machine ?? null) === machine) targets.push(node);
+    else for (const child of node.children) find(child);
+  };
+  for (const group of groups) if (!group.tasks) for (const node of spaceTree(group)) find(node);
+  if (!targets.length) throw new Error(`Unknown workstream: ${name}`);
+  const members = [];
+  const visit = node => {
+    const memberMachine = node.item.space?.machine ?? node.item.machine ?? null;
+    if (memberMachine !== machine) return;
+    members.push(node.item);
+    for (const child of node.children) visit(child);
+  };
+  for (const target of targets) visit(target);
+  return members;
+}
+const offlineMessage = machine => `${machine ?? "local machine"} is offline; delete it once it's back`;
+
+
+function requireDeletable(machine, members, saved = knownWorkstreams()) {
+  const layout = machines().find(item => (item.name ?? null) === machine)?.layout;
+  const offline = layout === "unavailable" || layout === "loading" || (machine !== null && (layout !== "ready" || !spaces().some(space => (space.machine ?? null) === machine)));
+  if (offline && members.some(item => item.space || saved[knownKey(machine, workstreamName(item))]?.spaceId)) {
+    throw new Error(offlineMessage(machine));
+  }
+}
+
+export function deleteWorkstream(name, machine, notes = []) {
+  const saved = knownWorkstreams(), members = deleteSelection(name, machine, notes);
+  requireDeletable(machine, members, saved);
+  const tabsClosed = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0);
+  for (const item of members) if (item.space) run("space.close", { id: item.space.id, confirmed: true });
+  const next = { ...saved }, ids = [];
+  for (const item of members) {
+    delete next[knownKey(machine, workstreamName(item))];
+    if (item.space) ids.push(item.space.id);
+  }
+  if (ids.length) setShared("workstreams.deleting", [...new Set([...(shared("workstreams.deleting") ?? []), ...ids])]);
+  setShared("workstreams.known", next);
+  return { ok: true, deleted: [...new Set(members.map(workstreamName))], tabsClosed };
+}
+
+
+export async function processDeleteRequests(dir, notes = [], now = Date.now()) {
+  const started = Date.now(), current = () => now + Date.now() - started;
+  let changed = false;
+  const listing = await exec("find", [dir, "-maxdepth", "1", "-type", "f", "-name", "*.request.json", "-print0"], { timeout: 5000 });
+  if (listing.code !== 0) return false;
+  for (const path of listing.stdout.split("\0").filter(Boolean)) {
+    const text = await readTextFile(path);
+    if (text === null) continue;
+    let request;
+    try { request = JSON.parse(text); } catch { continue; }
+    if (!request || typeof request.id !== "string" || !/^[a-zA-Z0-9-]+$/.test(request.id) || path !== `${dir}/${request.id}.request.json`) continue;
+    if (!Number.isFinite(request.at) || current() - request.at >= 10000 || request.at > current() + 5000) continue;
+    const resultPath = `${dir}/${request.id}.result.json`;
+    if (await readTextFile(resultPath) !== null) continue;
+    const cached = shared("workstreams.deleteResults") ?? {};
+    let result = cached[request.id]?.at === request.at ? cached[request.id].result : null;
+    if (!result) {
+      if (await readTextFile(path) !== text || current() - request.at >= 10000) continue;
+      try {
+        if (typeof request.name !== "string" || !request.name || !(request.machine === null || typeof request.machine === "string")) throw new Error("Invalid delete request");
+        result = deleteWorkstream(request.name, request.machine, notes);
+      } catch (error) { result = { ok: false, error: message(error) }; }
+      const recent = Object.fromEntries(Object.entries(cached).filter(([, entry]) => current() - entry.at < 10000));
+      setShared("workstreams.deleteResults", { ...recent, [request.id]: { at: request.at, result } });
+      changed = true;
+    }
+    try { await writeTextFile(resultPath, JSON.stringify(result), null); }
+    catch (error) {
+      if (await readTextFile(resultPath) === null) notify({ title: "Workstream delete result failed", body: message(error), level: "error" });
+    }
+  }
+  return changed;
+}
 
 export function rememberProject(name, id) {
   if (!name) return;
@@ -137,11 +313,11 @@ async function matchedNotes(dirs, names, alive) {
 function requireSpace(space, notes = []) {
   if (space.withoutSpace) {
     const all = spaces();
-    const groups = groupSpaces(all, notes, projectOverrides(), promotedProjects());
+    const groups = groupSpaces(all, notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
     const group = space.group && groups.find(item => projectLabel(item.name) === projectLabel(space.group));
     const candidates = space.group ? (group?.items.map(item => item.space) ?? []) : all;
     const label = projectLabel(space.name);
-    if (candidates.some(item => projectLabel(item.name) === label) || !candidates.some(item => projectLabel(item.name).startsWith(label) && /^:\s+/.test(projectLabel(item.name).slice(label.length)))) throw new Error("The workstream no longer exists or its name changed");
+    if (candidates.some(item => projectLabel(item.name) === label) || (!knownWorkstreams()[knownKey(space.machine, space.name)] && !candidates.some(item => projectLabel(item.name).startsWith(label) && /^:\s+/.test(projectLabel(item.name).slice(label.length))))) throw new Error("The workstream no longer exists or its name changed");
     if (!machines().some(machine => machine.name === (space.machine ?? null) && machine.layout === "ready")) throw new Error("The workstream's machine layout is not ready");
     return;
   }
@@ -202,7 +378,7 @@ export function createProject(name, notes = [], alive = active) {
   if (Object.entries(pending).some(([key, request]) => request?.expires > Date.now() && projectLabel(request.name ?? key) === label))
     throw new Error(`"${name}" is already being created`);
   if (Object.values(projectOverrides()).some(project => typeof project === "string" && projectLabel(project) === label)
-      || groupSpaces(spaces(), notes, projectOverrides(), promotedProjects()).some(group => !group.tasks && projectLabel(group.name) === label)
+      || groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots()).some(group => !group.tasks && projectLabel(group.name) === label)
       || notes.some(note => (note.type === "project-index" && projectLabel(note.file) === label) || (note.prefix && projectLabel(note.prefix) === label)
         || (projectTarget(note.project) && projectLabel(projectTarget(note.project)) === label)))
     throw new Error(`"${name}" is already a project; use New workstream… in it`);
@@ -238,10 +414,10 @@ function renameSpace(space, name, followOwn = true) {
 }
 
 function workstreamNode(space, notes) {
-  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects());
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
   const find = nodes => {
     for (const node of nodes) {
-      if (space.withoutSpace ? !node.item.space && workstreamName(node.item) === space.name : node.item.space?.id === space.id) return node;
+      if (space.withoutSpace ? !node.item.space && workstreamName(node.item) === space.name && (node.item.machine ?? null) === (space.machine ?? null) : node.item.space?.id === space.id) return node;
       const found = find(node.children);
       if (found) return found;
     }
@@ -288,17 +464,19 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   const { group, node } = workstreamNode(space, notes);
   if (space.withoutSpace && !node) throw new Error("The workstream no longer exists or its name changed");
   if (name === space.name && destination && node) {
-    if (group && !space.withoutSpace && mainItem(group)?.space.id === space.id) rememberProject(group.name, space.id);
+    if (group && !space.withoutSpace && mainItem(group)?.space?.id === space.id) rememberProject(group.name, space.id);
     const members = subtreeSpaces(node);
     if (members[0]) rememberProject(destination, members[0].id);
     const overrides = { ...projectOverrides() };
     for (const member of members) overrides[member.id] = destination;
     setShared("workstreams.projects", overrides);
+    moveKnown(node, name, destination);
     return;
   }
-  const main = cascade && !space.withoutSpace && group && mainItem(group)?.space.id === space.id;
+  const main = cascade && !space.withoutSpace && group && mainItem(group)?.space?.id === space.id;
   const prefix = main ? group.prefix || space.name : space.name;
-  const changes = node && cascade ? subtreeRenames(node, name, prefix) : [{ space, name }];
+  if (node) moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix, false);
+  const changes = node && cascade ? subtreeRenames(node, name, prefix) : space.withoutSpace ? [] : [{ space, name }];
   const projectNote = group?.projectNote;
   const prefixNotes = main && !destination && !linkTo && !/:\s/.test(name) && projectNote?.type === "project-index"
     && (projectNote.prefix ? group.prefix && projectLabel(projectNote.prefix) === projectLabel(group.prefix)
@@ -308,7 +486,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   const ids = group && !group.tasks ? group.items.map(item => item.space.id) : [space.id];
   if (Object.values(pending).some(item => item.ids.some(id => ids.includes(id)))) throw new Error("A workstream in this project is already being renamed");
   const request = { started: Date.now(), ids, running: true, expires: Date.now() + 300000, changes: changes.map(change => ({ id: change.space.id, name: change.name })) };
-  const requestKey = space.id ?? workstreamKey({ space: null, name: space.name, group: space.group });
+  const requestKey = space.id ?? workstreamKey({ space: null, name: space.name, group: space.group, machine: space.machine });
   activeRenames.set(requestKey, request.started);
   setShared("workstreams.renaming", { ...pending, [requestKey]: request });
   let completed = false, startedCommands = false;
@@ -370,6 +548,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
         throw error;
       }
     });
+    if (node) request.oldKeys = moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix);
     completed = true;
   } finally {
     const current = shared("workstreams.renaming") ?? {};
@@ -475,7 +654,7 @@ export class WorkstreamDialog {
     else if (p.menu === "move-new") this.prompt("project", cx);
     else if (p.menu === "pr-new") this.prompt("pr-new", cx);
     else if (p.menu === "unlink") this.confirm("unlink-confirm");
-    else if (p.menu === "close-confirm") this.confirm("close-confirm");
+    else if (p.menu === "close-confirm" || p.menu === "delete-confirm") this.confirm(p.menu);
     else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
     else if (p.menu === "terminal-pick") this.pick("terminal", cx);
     else if (p.menu === "terminal-destination") this.requestTerminalMove(p.destination.withoutSpace ? { name: p.destination.name, workstream: p.destination } : { space: p.destination, ...p.position }, cx);
@@ -529,6 +708,7 @@ export class WorkstreamDialog {
       ] : [{ label: "Link to Obsidian note…", action: "link" }]),
       { label: "New tab", action: "new-tab" },
       ...(!this.p.space?.withoutSpace ? [{ label: "Close…", action: "close" }] : []),
+      ...(!this.p.isTask ? [{ label: "Delete workstream…", action: "delete" }] : []),
     ];
   }
 
@@ -658,7 +838,7 @@ export class WorkstreamDialog {
 
   open(menu) {
     this.close();
-    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
       props: { ...this.p, overlay: undefined, menu } });
   }
 
@@ -670,7 +850,7 @@ export class WorkstreamDialog {
     if (action?.startsWith("select:")) { this.close(); run("space.select", { id: action.slice(7) }); return; }
     if (action === "see-prs") {
       // A main row's menu carries its project: show the whole project, not just its main space.
-      setShared("workstreams.prsFilter", { ...(this.project ? { project: this.project.name } : this.space.withoutSpace ? { workstream: workstreamKey({ space: null, name: this.space.name, group: this.space.group }) } : { space: this.space.id }), reveal: true });
+      setShared("workstreams.prsFilter", { ...(this.project ? { project: this.project.name } : this.space.withoutSpace ? { workstream: workstreamKey({ space: null, name: this.space.name, group: this.space.group, machine: this.space.machine }) } : { space: this.space.id }), reveal: true });
       setShared("workstreams.tab", "prs");
       this.close();
       return;
@@ -688,16 +868,18 @@ export class WorkstreamDialog {
       return;
     }
     if (action === "unlink") { this.open("unlink"); return; }
+    if (action === "delete") { this.open("delete-confirm"); return; }
     if (["new", "rename", "link", "link-project", "move"].includes(action)) {
       this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
     } else if (action === "new-tab") {
+      if (this.space.offline) { notify({ title: "Couldn't open tab", body: "The workstream's machine is offline", level: "error" }); return; }
       this.close();
       if (this.space.withoutSpace) { trackNewWorkstream(this.space); run("space.new", { name: this.space.name, machine: this.space.machine ?? "" }); }
       else run("tab.new", { space: this.space.id });
     } else if (action === "close") {
       const { group, node } = workstreamNode(this.space, this.p.notes ?? []);
       if (node?.children.length) { this.open("close-confirm"); return; }
-      if (group && mainItem(group)?.space.id === this.space.id) rememberProject(group.name, this.space.id);
+      if (group && mainItem(group)?.space?.id === this.space.id) rememberProject(group.name, this.space.id);
       this.close(); run("space.close", { id: this.space.id });
     }
     else if (action === "open-project" || action === "open-space") {
@@ -760,11 +942,23 @@ export class WorkstreamDialog {
     const { project, suggestion } = this.pendingMove;
     if (!rename) {
       const { group, node } = workstreamNode(this.space, this.p.notes ?? []);
-      if (group && !this.space.withoutSpace && mainItem(group)?.space.id === this.space.id) rememberProject(group.name, this.space.id);
+      if (!project && this.space.withoutSpace) {
+        notify({ title: "Couldn't move workstream", body: "Open a tab in this workstream before moving it to Tasks.", level: "error" }); return;
+      }
+      if (group && !this.space.withoutSpace && mainItem(group)?.space?.id === this.space.id) rememberProject(group.name, this.space.id);
       const members = node ? subtreeSpaces(node) : this.space.id ? [this.space] : [];
       if (project && members[0]) rememberProject(project.name, members[0].id);
       const overrides = { ...projectOverrides() };
-      for (const member of members) overrides[member.id] = project?.name ?? null;
+      if (project) {
+        for (const member of members) overrides[member.id] = project.name;
+        if (node) moveKnown(node, this.space.name, project.name);
+      } else {
+        overrides[this.space.id] = null;
+        const saved = knownWorkstreams(), key = knownKey(this.space.machine, this.space.name);
+        if (saved[key]) { const next = { ...saved }; delete next[key]; setShared("workstreams.known", next); }
+        const suppressed = taskRoots(), suppressedKey = knownKey(this.space.machine, projectLabel(this.space.name));
+        setShared("workstreams.taskRoots", { ...suppressed, [suppressedKey]: true });
+      }
       setShared("workstreams.projects", overrides);
       this.close();
       return;
@@ -799,8 +993,13 @@ export class WorkstreamDialog {
     if (this.view === "menu") return this.choose(this.menuItems()[this.at]?.action, cx);
     if (this.view === "close-confirm") {
       const { group } = workstreamNode(this.space, this.p.notes ?? []);
-      if (group && mainItem(group)?.space.id === this.space.id) rememberProject(group.name, this.space.id);
+      if (group && mainItem(group)?.space?.id === this.space.id) rememberProject(group.name, this.space.id);
       this.close(); run("space.close", { id: this.space.id, confirmed: true }); return;
+    }
+    if (this.view === "delete-confirm") {
+      try { deleteWorkstream(this.space.name, this.space.machine ?? null, this.p.notes ?? []); this.close(); }
+      catch (error) { this.error = message(error); cx.notify(); }
+      return;
     }
     if (this.view === "confirm") return this.perform(cx, () => this.writePrefix(this.pendingPrefix.path, this.pendingPrefix.old));
     if (this.view === "link-confirm") return this.linkChoice(false, cx);
@@ -820,8 +1019,8 @@ export class WorkstreamDialog {
         this.p = { ...this.p, parent: choice.project ? null : choice.space.name, parentGroup: choice.group };
         return this.prompt("new", cx);
       }
-      if (this.pickKind === "pr-space") return this.placePr({ space: choice.space.withoutSpace ? workstreamKey({ space: null, name: choice.space.name, group: choice.space.group }) : choice.space.id,
-        workstream: { name: choice.space.name, group: choice.group } });
+      if (this.pickKind === "pr-space") return this.placePr({ space: choice.space.withoutSpace ? workstreamKey({ space: null, name: choice.space.name, group: choice.space.group, machine: choice.space.machine }) : choice.space.id,
+        workstream: { name: choice.space.name, group: choice.group, machine: choice.space.machine ?? null } });
       if (this.pickKind === "pr-project") return this.placePr({ project: choice.project.name });
       if (this.pickKind === "move") {
         if (choice.newProject) return this.open("move-new");
@@ -908,7 +1107,7 @@ export class WorkstreamDialog {
       .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .child(div().flex_1().min_w(0).truncate().tooltip(item.relative ?? item.label).child(item.label))
       .when(Boolean(item.detail) && this.pickKind !== "pr-space" && this.pickKind !== "terminal", el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
-    const key = item => item.path ?? (item.space ? item.space.withoutSpace ? workstreamKey({ space: null, name: item.space.name, group: item.space.group }) : `space:${item.space.id}` : item.project ? `project:${item.project.name}` : item.action ? `action:${item.action}` : item.newTerminal ? "new-terminal" : item.newProject ? "new-project" : item.own ? "own" : "tasks");
+    const key = item => item.path ?? (item.space ? item.space.withoutSpace ? workstreamKey({ space: null, name: item.space.name, group: item.space.group, machine: item.space.machine }) : `space:${item.space.id}` : item.project ? `project:${item.project.name}` : item.action ? `action:${item.action}` : item.newTerminal ? "new-terminal" : item.newProject ? "new-project" : item.own ? "own" : "tasks");
     const entries = [], rowIndices = [];
     list.forEach((item, i) => {
       if (this.view === "picker" && (this.pickKind === "pr-space" || this.pickKind === "terminal") && item.group && item.group !== list[i - 1]?.group)
@@ -919,7 +1118,7 @@ export class WorkstreamDialog {
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { if (!this.busy) this.close(); cx.stop_propagation(); return; }
-        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
+        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "delete-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
         if (!list.length) return;
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
@@ -930,7 +1129,7 @@ export class WorkstreamDialog {
       .when(this.view === "prompt" || this.view === "picker", el => el.child(div().pb(10).text_size(15).font_semibold().child(title))
         .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)))
       .when(this.view === "picker" && this.choices === null, el => el.child(div().pt(10).text_color(t.dim).child("Loading notes…")))
-      .when(Boolean(this.error), el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.error) && this.view !== "delete-confirm", el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
       .when((this.view === "menu" || this.view === "picker") && entries.length > 0, el => el.child(div().relative().min_h(0)
         .when(this.view === "menu", box => box.h(Math.min(390, entries.reduce((sum, entry) => sum + entry.height, 0))))
         .when(this.view === "picker", box => box.flex_1().max_h(380))
@@ -959,6 +1158,21 @@ export class WorkstreamDialog {
         .child(div().pt(10).child("Workstreams under it will stay."))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-close", "Cancel", () => this.close()))
           .child(button("workstreams-confirm-close", "Close tabs", (_e, cx) => this.submit(cx)))))
+      .when(this.view === "delete-confirm", el => {
+        let members = [], problem = null;
+        try {
+          const machine = this.space.machine ?? null;
+          members = deleteSelection(this.space.name, machine, this.p.notes ?? []);
+          requireDeletable(machine, members);
+        } catch (error) { problem = message(error); }
+        const error = problem ?? (this.error === offlineMessage(this.space.machine) ? null : this.error);
+        const descendants = Math.max(0, new Set(members.map(workstreamName)).size - 1), tabs = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0);
+        return el.child(div().text_size(15).font_semibold().child(`Delete “${this.space.name}”?`))
+          .when(Boolean(error), box => box.child(div().pt(10).text_color(t.blocked).child(error)))
+          .when(!problem, box => box.child(div().pt(10).child(`This also deletes ${descendants} workstream${descendants === 1 ? "" : "s"} under it and closes ${tabs} tab${tabs === 1 ? "" : "s"}.`)))
+          .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-delete", "Cancel", () => this.close()))
+            .when(!problem, box => box.child(button("workstreams-confirm-delete", "Delete workstream", (_e, cx) => this.submit(cx)))));
+      })
       .when(this.view === "terminal-confirm", el => el.child(div().text_size(15).font_semibold().child(`Move to “${this.pendingDestination.space?.name ?? this.pendingDestination.name}”?`))
         .when(Boolean(this.confirmedClose), box => box.child(div().pt(10).child("This is the last pane in its workstream. Moving it will close that workstream.")))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-terminal", "Cancel", () => { if (!this.busy) this.close(); }))

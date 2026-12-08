@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { main } from "../bin/herdr-workstreams.mjs";
+import { deleteCommand, main } from "../bin/herdr-workstreams.mjs";
 
 const snapshot = {
   workstreams: [
@@ -59,4 +59,79 @@ test("missing terminal, unknown terminal, missing snapshot, and bad arguments fa
   const missing = main(["--file", join(tmpdir(), "no-such-workstreams-state.json"), "ls"], {}, () => {}, () => {});
   assert.equal(missing, 2);
   assert.equal(runCli(["--bogus"]).code, 2);
+});
+
+test("delete CLI sends a request and reports the sidebar result", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-')), dir = join(home, 'data/workstreams/requests');
+  const out = [], err = [];
+  const nudge = (command, args) => {
+    assert.equal(command, 'herdr-app');
+    assert.deepEqual(args, ['do', 'workstreams.delete']);
+    const request = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
+    assert.equal(request.name, 'P: a');
+    assert.equal(request.machine, 'ws');
+    writeFileSync(join(dir, `${request.id}.result.json`), JSON.stringify({ ok: true, deleted: ['P: a'], tabsClosed: 1 }));
+    return { status: 0 };
+  };
+  assert.equal(await deleteCommand(['P: a', '--machine', 'ws'], { HERDR_APP_HOME: home }, value => out.push(value), value => err.push(value), nudge), 0);
+  assert.deepEqual(JSON.parse(out[0]), { ok: true, deleted: ['P: a'], tabsClosed: 1 });
+  assert.deepEqual(readdirSync(dir), []);
+  const failure = (_command, _args) => {
+    const request = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
+    writeFileSync(join(dir, `${request.id}.result.json`), JSON.stringify({ ok: false, error: 'Unknown workstream' }));
+    return { status: 0 };
+  };
+  assert.equal(await deleteCommand(['missing'], { HERDR_APP_HOME: home }, () => {}, value => err.push(value), failure), 1);
+  assert.match(err.at(-1), /Unknown workstream/);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("delete CLI exits non-zero and reports the offline refusal", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-offline-')), dir = join(home, 'data/workstreams/requests'), errors = [];
+  const nudge = () => {
+    const request = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
+    writeFileSync(join(dir, `${request.id}.result.json`), JSON.stringify({ ok: false, error: "ws is offline; delete it once it's back" }));
+    return { status: 0 };
+  };
+  assert.equal(await deleteCommand(['P: a', '--machine', 'ws'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), nudge), 1);
+  assert.deepEqual(errors, ["ws is offline; delete it once it's back"]);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("delete CLI reports nudge failures, including empty stderr, and cleans its files", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-error-')), dir = join(home, 'data/workstreams/requests'), errors = [];
+  assert.equal(await deleteCommand(['P: a'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), () => ({ status: 1, stderr: '' })), 1);
+  assert.equal(errors[0], 'Could not contact Herdr');
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal(await deleteCommand(['P: a'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), () => ({ error: new Error('missing executable') })), 1);
+  assert.equal(errors[1], 'missing executable');
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("delete CLI expires relative to request creation and removes its request", async t => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-timeout-')), dir = join(home, 'data/workstreams/requests'), errors = [];
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const nudge = () => { now += 10000; return { status: 0 }; };
+  assert.equal(await deleteCommand(['P: a'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), nudge), 1);
+  assert.match(errors[0], /Timed out/);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("delete CLI waits for a partially written result", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-partial-')), dir = join(home, 'data/workstreams/requests'), output = [], errors = [];
+  const nudge = () => {
+    const names = readdirSync(dir);
+    assert.equal(names.length, 1);
+    assert.match(names[0], /\.request\.json$/);
+    const request = JSON.parse(readFileSync(join(dir, names[0]), 'utf8'));
+    const path = join(dir, `${request.id}.result.json`);
+    writeFileSync(path, '{"ok":');
+    setTimeout(() => writeFileSync(path, JSON.stringify({ ok: true, deleted: ['P: a'], tabsClosed: 0 })), 5);
+    return { status: 0 };
+  };
+  assert.equal(await deleteCommand(['P: a'], { HERDR_APP_HOME: home }, line => output.push(line), line => errors.push(line), nudge), 0);
+  assert.equal(JSON.parse(output[0]).ok, true);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(readdirSync(dir), []);
 });
