@@ -8,6 +8,7 @@ const modules = {
   herdr: `
     const state = () => globalThis.__workstreamsTest;
     export const layoutOptions = () => ({});
+    export const agents = () => state().agents ?? [];
     export const spaces = () => state().spaces;
     export const machines = () => state().machines;
     export const panes = () => state().panes ?? [];
@@ -28,8 +29,9 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createProject, createWorkstream, deleteWorkstream, linkWorkstream, pendingRenames, processDeleteRequests, reconcilePendingProjects, reconcilePrPlacements, rememberWorkstreams, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { createProject, createWorkstream, deleteWorkstream, linkWorkstream, markAgentsDone, pendingRenames, processDeleteRequests, reconcilePendingProjects, reconcilePrPlacements, rememberWorkstreams, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const { groupSpaces } = await import("../mods/workstreams/registry.js");
+const { ackToken } = await import("../mods/workstreams/glance.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
 
@@ -486,7 +488,7 @@ test("linked and unlinked workstreams offer the correct note actions", () => {
   assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "New tab", "Close…", "Delete workstream…"]);
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
   assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…", "Delete workstream…"]);
-  const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", project: { note: { file: "p" } } });
+  const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", p: {}, project: { note: { file: "p" } } });
   assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…"]);
 });
 
@@ -1320,4 +1322,18 @@ test("note operations validate a spaceless workstream in its note-defined projec
   assert.match(state.files.get('/vault/new.md'), /P: parent/);
   await unlinkWorkstream(missing, ['/vault'], undefined, notes);
   assert.doesNotMatch(state.files.get('/vault/new.md'), /P: parent/);
+});
+
+test('a delayed terminal-menu action cannot mark a newer ask done', () => {
+  const state = fixture();
+  const agent = { address: 't', status: 'blocked', since: 1 }, terminal = { address: 't', labels: { 'workstreams.glance': '❓ Old?' } };
+  state.agents = [agent];
+  state.terminals = [terminal];
+  const request = { address: 't', token: ackToken(agent, terminal) };
+  agent.since++;
+  terminal.labels['workstreams.glance'] = '❓ New?';
+  markAgentsDone([request]);
+  assert.equal(state.shared['workstreams.acks'], undefined);
+  markAgentsDone([{ address: 't', token: ackToken(agent, terminal) }]);
+  assert.equal(state.shared['workstreams.acks'].t.kind, 'done');
 });

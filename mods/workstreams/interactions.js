@@ -1,15 +1,32 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
+import { agents, closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, terminals, theme, writeTextFile } from "herdr";
 import { editPrefix, editSpaces, groupSpaces, knownKey, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName, workstreamKey, workstreamName } from "./registry.js";
 import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
 import { availableWorkstreams, cancelTerminalMove, closesWorkstream, queueTerminalMove, terminalMoveStatus, terminalSource } from "./movement.js";
+import { ackToken, effectiveStatus, markable } from "./glance.js";
 
 const OVERLAY = "workstreams.dialog";
 const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
 const message = error => String(error?.message ?? error);
 const active = () => true;
 const ensureActive = alive => { if (!alive()) throw new Error("Dialog dismissed"); };
+
+export function markAgentsDone(addresses) {
+  const targets = new Map(addresses.map(target => typeof target === "string" ? [target, null] : [target.address, target.token]));
+  const terminalByAddress = new Map(terminals().map(terminal => [terminal.address, terminal]));
+  const saved = shared("workstreams.acks") ?? {};
+  let next = saved;
+  for (const agent of agents()) {
+    if (!targets.has(agent.address)) continue;
+    const terminal = terminalByAddress.get(agent.address);
+    if (targets.get(agent.address) !== null && targets.get(agent.address) !== ackToken(agent, terminal)) continue;
+    if (!markable(effectiveStatus(agent, terminal, saved))) continue;
+    if (next === saved) next = { ...saved };
+    next[agent.address] = { kind: "done", token: ackToken(agent, terminal) };
+  }
+  if (next !== saved) setShared("workstreams.acks", next);
+}
 export const projectOverrides = () => {
   const stored = shared("workstreams.projects");
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
@@ -711,7 +728,10 @@ export class WorkstreamDialog {
   }
 
   menuItems() {
-    if (this.menu === "terminal") return [{ label: "Move to workstream…", action: "terminal-pick" }];
+    if (this.menu === "terminal") return [
+      ...(this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : []),
+      { label: "Move to workstream…", action: "terminal-pick" },
+    ];
     if (this.menu === "add") return [
       { label: "New project…", action: "new-project" },
       { label: "New workstream…", action: "new-workstream" },
@@ -726,6 +746,7 @@ export class WorkstreamDialog {
       { label: "Open on GitHub", action: "open-pr" },
     ];
     if (this.menu === "project") return [
+      ...(this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : []),
       { label: "See PRs", action: "see-prs" },
       ...(this.project.note
         ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
@@ -733,6 +754,7 @@ export class WorkstreamDialog {
     ];
     // Every space row gets the same menu; only a main row adds its project's note actions.
     return [
+      ...(this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : []),
       ...(this.p.goTo ? [{ label: this.p.goTo.label, action: `select:${this.p.goTo.id}` }] : []),
       { label: "See PRs", action: "see-prs" },
       ...(this.p.note || this.p.inheritedNote ? [{ label: "Open note", action: "open-space" }] : []),
@@ -882,6 +904,7 @@ export class WorkstreamDialog {
   }
 
   choose(action, cx) {
+    if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }

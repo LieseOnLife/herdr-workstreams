@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { ackToken } from "../mods/workstreams/glance.js";
 
 // As in sidebar.test.js, these describe the native elements and expose their handlers.
 const modules = {
@@ -30,8 +31,8 @@ const modules = {
   `,
   herdr: `
     const state = () => globalThis.__tabsTest;
-    export const spaces = () => state().spaces, panes = () => state().panes, terminals = () => state().terminals;
-    export const checking = () => false, props = () => state().props, theme = () => ({ chrome: '#123456', foreground: '#111111', muted: '#333333', blocked: '#ff0000', done: '#00ff00', selected: '#eeeeee' });
+    export const agents = () => state().agents, spaces = () => state().spaces, panes = () => state().panes, terminals = () => state().terminals;
+    export const checking = () => false, props = () => state().props, theme = () => ({ chrome: '#123456', foreground: '#111111', muted: '#333333', blocked: '#ff0000', done: '#00ff00', working: 'blue', ansi1: 'urgent-red', ansi6: 'calm', selected: '#eeeeee' });
     export const window = () => state().window, layout = () => state().layout, layoutOptions = () => ({}), settings = () => ({ zoom: state().zoom });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
@@ -42,7 +43,6 @@ registerHooks({ resolve(specifier, context, next) {
   if (modules[specifier]) return { url: `data:text/javascript,${encodeURIComponent(modules[specifier])}`, shortCircuit: true };
   return next(specifier, context);
 } });
-
 const { default: Tabs } = await import("../mods/workstreams-tabs/main.js");
 const { div } = await import("gpui-kit");
 globalThis.window = { paint_path: () => div() };
@@ -50,7 +50,7 @@ globalThis.localStorage = { getItem: () => null, setItem() {} };
 
 function fixture(tabs) {
   const state = globalThis.__tabsTest = {
-    spaces: [{ id: "space", active: true, tabs }], panes: [], terminals: [], props: {},
+    spaces: [{ id: "space", active: true, tabs }], agents: [], panes: [], terminals: [], props: {},
     window: {}, layout: null, shared: { "workspace.panels": [] }, zoom: 1,
     commands: [], overlays: [], closed: [],
   };
@@ -72,6 +72,13 @@ function find(node, id) {
     const result = find(child, id);
     if (result) return result;
   }
+  return null;
+}
+
+function dot(node) {
+  if (!node || typeof node !== 'object') return null;
+  if (node.styles?.size?.[0] === 6) return node.styles.bg?.[0] ?? null;
+  for (const child of node.children ?? []) { const found = dot(child); if (found) return found; }
   return null;
 }
 
@@ -188,4 +195,52 @@ test("closed tabs disappear from overflow counts and an empty space clears them"
   row = view.render(cx);
   assert.equal(find(row, "more-left"), null);
   assert.equal(find(row, "more-right"), null);
+});
+
+test('tab marks follow checked and done acknowledgements, and return for a new turn', () => {
+  const agent = { address: 't', status: 'done', since: 10 }, terminal = { address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } };
+  const { state, view, cx } = fixture([{ id: 'tab', name: 'OMP', status: 'done', active: false }]);
+  state.agents = [agent]; state.terminals = [terminal];
+  state.panes = [{ tab: 'tab', terminal: 't', status: 'done', program: { agent: true, name: 'OMP' } }];
+  const marker = () => dot(find(view.render(cx), 'tab-tab'));
+  assert.equal(marker(), '#ff0000');
+  state.shared['workstreams.acks'] = { t: { kind: 'checked', token: ackToken(agent, terminal) } };
+  assert.equal(marker(), 'calm');
+  state.shared['workstreams.acks'].t.kind = 'done';
+  assert.equal(marker(), null);
+  agent.since++;
+  assert.equal(marker(), '#ff0000');
+  state.shared['workstreams.acks'].t = { kind: 'done', token: ackToken(agent, terminal) };
+  terminal.labels['workstreams.glance'] = '❓ Another question?';
+  assert.equal(marker(), '#ff0000');
+});
+
+test('a checked agent never hides another pane needing attention', () => {
+  const agents = [{ address: 'a', status: 'blocked', since: 1 }, { address: 'b', status: 'blocked', since: 2 }];
+  const terminals = agents.map(agent => ({ address: agent.address, labels: {} }));
+  const { state, view, cx } = fixture([{ id: 'tab', name: 'Tab', status: 'blocked' }]);
+  state.agents = agents; state.terminals = terminals;
+  state.panes = agents.map(agent => ({ tab: 'tab', terminal: agent.address, status: 'blocked' }));
+  state.shared['workstreams.acks'] = { a: { kind: 'checked', token: ackToken(agents[0], terminals[0]) } };
+  const marker = () => dot(find(view.render(cx), 'tab-tab'));
+  assert.equal(marker(), '#ff0000');
+  state.shared['workstreams.acks'].b = { kind: 'done', token: ackToken(agents[1], terminals[1]) };
+  assert.equal(marker(), 'calm');
+});
+
+test('hidden tabs use the same acknowledgement and urgency marks as the tab bar', () => {
+  const agent = { address: 't', status: 'blocked', since: 10 }, terminal = { address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } };
+  const { state, view, cx } = fixture([{ id: 'tab', name: 'Tab', status: 'blocked' }]);
+  state.agents = [agent]; state.terminals = [terminal]; state.panes = [{ tab: 'tab', terminal: 't', status: 'blocked' }];
+  state.props = { hidden: ['tab'], overlay: 'popup' };
+  const menu = new Tabs(); menu.init({}, cx);
+  const marks = () => [dot(find(view.render(cx), 'tab-tab')), dot(find(menu.render(cx), 'hidden-tab-tab'))];
+  assert.deepEqual(marks(), ['#ff0000', '#ff0000']);
+  state.shared['workstreams.acks'] = { t: { kind: 'checked', token: ackToken(agent, terminal) } };
+  assert.deepEqual(marks(), ['calm', 'calm']);
+  state.shared['workstreams.acks'].t.kind = 'done';
+  assert.deepEqual(marks(), [null, null]);
+  agent.status = 'idle';
+  terminal.labels['workstreams.glance'] = '🚨 Needs you now';
+  assert.deepEqual(marks(), ['urgent-red', 'urgent-red']);
 });

@@ -1,5 +1,5 @@
-// Herdr's shipped menu items, with one additional terminal action.
-export function menuItems(p, git, all, allPanes) {
+// Herdr's shipped menu items, with workstreams terminal actions.
+export function menuItems(p, git, all, allPanes, allAgents = [], acks = {}) {
   p = p ?? {};
   const tg = p.target ?? {};
   switch (p.tab) {
@@ -8,6 +8,13 @@ export function menuItems(p, git, all, allPanes) {
       const parent = term?.parent && all.find(t => t.address === term.parent);
       const toProgram = term?.labels?.["herdr.right-click"] === "program";
       const inTab = allPanes.some(pane => pane.pane === tg.pane);
+      const agent = allAgents.find(item => item.address === tg.terminal);
+      const glance = String(term?.labels?.["workstreams.glance"] ?? "").trim();
+      const ack = agent && acks[agent.address];
+      const current = agent && ack?.token === JSON.stringify([agent.since ?? null, glance]);
+      const asking = /^(?:❓|🅿|🚨|❗)|needs you(?::\s*[1-9]| now)/iu.test(glance);
+      const canMarkDone = agent && agent.status !== "working" && !(current && ack.kind === "done")
+        && (agent.status === "blocked" || agent.status === "done" || (agent.status === "idle" && asking));
       return [
         ...(inTab ? [
           ["Rename", "pane.rename", { pane: tg.pane }],
@@ -19,6 +26,7 @@ export function menuItems(p, git, all, allPanes) {
           ? ["Use Herdr right-click menu", "terminal.right_click", { terminal: term.address, to: "menu" }]
           : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }]] : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
+        ...(canMarkDone ? [["Mark done", "workstreams.mark-done", { terminal: tg.terminal, token: JSON.stringify([agent.since ?? null, glance]) }]] : []),
         ...(term?.state === "live" ? [["Move to workstream…", "workstreams.move-terminal", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
