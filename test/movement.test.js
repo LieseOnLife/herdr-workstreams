@@ -20,7 +20,7 @@ registerHooks({ resolve(specifier, context, next) {
   return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
 } });
 
-const { availableWorkstreams, closesWorkstream, drainTerminalMoves, moveTerminal, terminalSource } = await import("../mods/workstreams/movement.js");
+const { availableWorkstreams, cancelTerminalMove, closesWorkstream, drainTerminalMoves, moveTerminal, queueTerminalMove, terminalMoveStatus, terminalSource } = await import("../mods/workstreams/movement.js");
 const { menuItems } = await import("../mods/workstreams-menu/items.js");
 
 const space = (id, machine, tabs) => ({ id, name: id, machine, tabs });
@@ -44,6 +44,136 @@ test("queued moves drain serially and continue after a failed move", async () =>
   assert.deepEqual(started, [{ ...first, taskCx: cx }, { ...second, taskCx: cx }]);
   assert.deepEqual(state.shared["workstreams.terminalMoves"], []);
   assert.match(state.notifications[0].body, /first move failed/);
+});
+
+test("cancelling a queued move drops only that request", async () => {
+  const state = globalThis.__movementTest = { shared: {}, notifications: [] };
+  const request = id => ({ id, terminal: id, destination: { name: id }, goThere: false, confirmedClose: null });
+  queueTerminalMove(request("first"));
+  queueTerminalMove(request("cancelled"));
+  queueTerminalMove(request("last"));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; }), started = [];
+  const worker = drainTerminalMoves({}, async terminal => { started.push(terminal); if (terminal === "first") await gate; });
+  assert.equal(cancelTerminalMove("cancelled"), "cancelled");
+  release();
+  await worker;
+  assert.deepEqual(started, ["first", "last"]);
+  assert.equal(terminalMoveStatus("cancelled"), undefined);
+  assert.equal(terminalMoveStatus("last").phase, "done");
+  assert.deepEqual(state.notifications, []);
+});
+
+test("cancelling while waiting for a destination stops before any move command", async () => {
+  const source = space("source", null, [tab("a", 2)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source], machines: [{ name: null, layout: "ready" }],
+    panes: [{ pane: "p", tab: "a", terminal: "t" }], terminals: [{ address: "t", state: "live" }], focused: null,
+    shared: { "workstreams.pendingProjects": { other: { name: "P: child", project: "P", machine: null, previous: ["source"], expires: Date.now() + 60000 } } },
+    commands: [], notifications: [], run(name, args) { this.commands.push([name, args]); },
+  };
+  queueTerminalMove({ id: "move", terminal: "t", destination: { name: "P: child", workstream: { name: "P: child", group: "P" } }, goThere: false, confirmedClose: null });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const worker = drainTerminalMoves({ sleep: () => gate });
+  assert.equal(terminalMoveStatus("move").phase, "running");
+  assert.equal(cancelTerminalMove("move"), "cancelled");
+  release();
+  await worker;
+  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.notifications, []);
+  assert.equal(terminalMoveStatus("move"), undefined);
+});
+
+test("a move already parking must finish after cancellation is requested", async () => {
+  const source = space("source", null, [tab("a", 2)]), target = space("target", null, [tab("b", 1)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source, target], machines: [{ name: null, layout: "ready" }],
+    panes: [{ pane: "p", tab: "a", terminal: "t" }], terminals: [{ address: "t", state: "live" }], focused: null,
+    shared: {}, commands: [], notifications: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === "terminal.keep") { target.tabs.push(tab("new", 1)); this.panes.push({ pane: "new-pane", tab: "new", terminal: "t" }); }
+    },
+  };
+  queueTerminalMove({ id: "move", terminal: "t", destination: { space: target }, goThere: true, confirmedClose: null });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const worker = drainTerminalMoves({ async sleep() { await gate; state.panes = []; } });
+  assert.equal(terminalMoveStatus("move").phase, "committed");
+  assert.equal(cancelTerminalMove("move"), "finishing");
+  release();
+  await worker;
+  assert.equal(terminalMoveStatus("move").phase, "done");
+  assert.ok(state.commands.some(([name]) => name === "terminal.keep"));
+  assert.equal(state.panes[0].terminal, "t");
+  assert.deepEqual(state.notifications, []);
+});
+
+test("creating a destination is already too far along to cancel", async () => {
+  const source = space("source", null, [tab("a", 2)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source], machines: [{ name: null, layout: "ready" }],
+    panes: [{ pane: "p", tab: "a", terminal: "t" }], terminals: [{ address: "t", state: "live" }], focused: null,
+    shared: {}, commands: [], notifications: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === "terminal.park") this.panes = [];
+      if (name === "terminal.keep") { this.spaces[1].tabs.push(tab("new", 1)); this.panes.push({ pane: "new-pane", tab: "new", terminal: "t" }); }
+    },
+  };
+  queueTerminalMove({ id: "move", terminal: "t", destination: { name: "target" }, goThere: true, confirmedClose: null });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const worker = drainTerminalMoves({ async sleep() { await gate; state.spaces.push(space("target", null, [])); } });
+  assert.equal(cancelTerminalMove("move"), "finishing");
+  release();
+  await worker;
+  assert.equal(terminalMoveStatus("move").phase, "done");
+  assert.ok(state.commands.some(([name]) => name === "terminal.keep"));
+  assert.equal(state.panes[0].terminal, "t");
+});
+
+test("a committed move completes and clears its status after its dialog is dismissed", async () => {
+  const state = globalThis.__movementTest = { shared: {}, notifications: [] };
+  queueTerminalMove({ id: "move", terminal: "t", destination: { name: "target" }, goThere: false, confirmedClose: null });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const worker = drainTerminalMoves({}, async (_terminal, _destination, _goThere, _confirmedClose, _cx, control) => { control.commit(); await gate; });
+  assert.equal(cancelTerminalMove("move", true), "finishing");
+  release();
+  await worker;
+  assert.equal(terminalMoveStatus("move"), undefined);
+  assert.deepEqual(state.notifications, []);
+});
+
+test("adopting a pane-less terminal commits before keeping it", async () => {
+  const target = space("target", null, [tab("b", 1)]);
+  let cancellation;
+  const state = globalThis.__movementTest = {
+    spaces: [target], machines: [{ name: null, layout: "ready" }], panes: [],
+    terminals: [{ address: "t", state: "live" }], focused: null, shared: {}, notifications: [],
+    run(name) {
+      if (name === "terminal.keep") {
+        cancellation = cancelTerminalMove("move");
+        target.tabs.push(tab("new", 1));
+        this.panes.push({ pane: "new-pane", tab: "new", terminal: "t" });
+      }
+    },
+  };
+  queueTerminalMove({ id: "move", terminal: "t", destination: { space: target }, goThere: true, confirmedClose: null });
+  await drainTerminalMoves({ async sleep() {} });
+  assert.equal(cancellation, "finishing");
+  assert.equal(terminalMoveStatus("move").phase, "done");
+  assert.equal(state.panes[0].terminal, "t");
+});
+
+test("a failed move reports its error to the waiting dialog", async () => {
+  const state = globalThis.__movementTest = { shared: {}, notifications: [] };
+  queueTerminalMove({ id: "move", terminal: "t", destination: { name: "target" }, goThere: false, confirmedClose: null });
+  await drainTerminalMoves({}, async () => { throw new Error("destination disappeared"); });
+  assert.deepEqual(terminalMoveStatus("move"), { phase: "failed", error: "destination disappeared" });
+  assert.match(state.notifications[0].body, /destination disappeared/);
 });
 
 test("resolves terminal sources and limits destinations to other workstreams on the same machine", () => {

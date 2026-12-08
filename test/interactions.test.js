@@ -1222,7 +1222,7 @@ test("new tabs preserve a spaceless workstream's assigned project, while queued 
   const state = fixture(), missing = { name: 'P: parent', group: 'Q', machine: null, withoutSpace: true };
   state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
   state.shared['workstreams.projects'] = { c: 'Q' };
-  WorkstreamDialog.prototype.terminalMove.call({ p: { terminal: 't', notes: [] }, pendingDestination: { name: missing.name, workstream: missing }, alive: () => true, close() {} }, true, {});
+  WorkstreamDialog.prototype.terminalMove.call({ p: { overlay: 'overlay', terminal: 't', notes: [] }, pendingDestination: { name: missing.name, workstream: missing }, alive: () => true, close() {} }, true, { notify() {}, spawn() {} });
   assert.equal(state.shared['workstreams.pendingProjects'], undefined);
   assert.equal(state.shared['workstreams.terminalMoves'][0].destination.workstream.group, 'Q');
   WorkstreamDialog.prototype.choose.call({ space: missing, p: {}, close() {} }, 'new-tab', {});

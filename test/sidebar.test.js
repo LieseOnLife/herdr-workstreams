@@ -12,7 +12,7 @@ const modules = {
         if (key in object) return object[key];
         if (key === 'child') return child => { object.children.push(child); return proxy; };
         if (key === 'when') return (condition, apply) => { if (condition) apply(proxy); return proxy; };
-        if (key === 'on_click' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move' || key === 'on_item_click') return handler => { object.handlers[key] = handler; return proxy; };
+        if (key === 'on_click' || key === 'on_key_down' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move' || key === 'on_item_click') return handler => { object.handlers[key] = handler; return proxy; };
         if (key === 'on_mouse_down' || key === 'on_window_mouse_up') return (button, handler) => { object.handlers[key === 'on_mouse_down' ? button : key] = handler; return proxy; };
         return (...args) => { if (key === 'id') object.id = args[0]; else object.styles[key] = args; return proxy; };
       } });
@@ -82,6 +82,11 @@ function findElement(node, id) {
     if (found) return found;
   }
   return null;
+}
+
+function textContent(node) {
+  if (typeof node === 'string') return node;
+  return node && typeof node === 'object' ? [...(node.children ?? [])].map(textContent).join(' ') : '';
 }
 
 function swarmFixture() {
@@ -818,9 +823,87 @@ test('terminal rows open the destination dialog and carry edge positions through
     assert.deepEqual(props.position, position);
     const dialog = new WorkstreamDialog({ ...props, overlay: 'overlay' }, { ...cx, focus_handle: () => ({ focus() {} }) });
     assert.equal(dialog.view, 'terminal-confirm');
-    dialog.terminalMove(false, cx);
+    dialog.terminalMove(false, { ...cx, spawn() {} });
     assert.deepEqual(state.shared['workstreams.terminalMoves'][0].destination, { space: props.destination, ...position });
   }
+});
+
+test('picker and rename confirmations have a working Cancel button', () => {
+  for (const [view, id] of [['picker', 'workstreams-cancel-picker'], ['link-confirm', 'workstreams-cancel-link'], ['move-confirm', 'workstreams-cancel-move']]) {
+    const { state } = terminalDragFixture();
+    const dialog = new WorkstreamDialog({ menu: 'terminal-destination', overlay: 'overlay', terminal: 'a1', destination: state.spaces[1] }, { ...cx, focus_handle: () => ({ focus() {} }) });
+    dialog.view = view;
+    dialog.input = { value: () => '', release() {} };
+    dialog.choices = [];
+    dialog.pendingLink = { suggestion: 'P: name' };
+    dialog.pendingMove = { suggestion: 'P: name' };
+    findElement(dialog.render(), id).handlers.on_click({}, cx);
+    assert.equal(dialog.closed, true, view);
+  }
+});
+
+test('Escape cancels a queued move and prevents it from being dispatched', () => {
+  const { state } = terminalDragFixture();
+  const dialog = new WorkstreamDialog({ menu: 'terminal-destination', overlay: 'overlay', terminal: 'a1', destination: state.spaces[1] }, { ...cx, focus_handle: () => ({ focus() {} }) });
+  dialog.terminalMove(false, { ...cx, spawn() {} });
+  assert.equal(dialog.closed, false);
+  assert.equal(findElement(dialog.render(), 'workstreams-move-terminal').children[0], 'Moving…');
+  let stopped = false;
+  dialog.render().handlers.on_key_down({ key: 'escape' }, { ...cx, stop_propagation() { stopped = true; } });
+  assert.equal(stopped, true);
+  assert.equal(dialog.closed, true);
+  assert.deepEqual(state.shared['workstreams.terminalMoves'], []);
+  assert.equal(state.shared['workstreams.terminalMoveStatus'].overlay, undefined);
+});
+
+test('Cancel closes a running move before it commits and signals the worker', () => {
+  const { state } = terminalDragFixture();
+  const dialog = new WorkstreamDialog({ menu: 'terminal-destination', overlay: 'overlay', terminal: 'a1', destination: state.spaces[1] }, { ...cx, focus_handle: () => ({ focus() {} }) });
+  dialog.terminalMove(false, { ...cx, spawn() {} });
+  state.shared['workstreams.terminalMoves'] = [];
+  state.shared['workstreams.terminalMoveStatus'].overlay = { phase: 'running' };
+  findElement(dialog.render(), 'workstreams-cancel-terminal').handlers.on_click({}, cx);
+  assert.equal(dialog.closed, true);
+  assert.equal(state.shared['workstreams.terminalMoveStatus'].overlay.phase, 'cancelled');
+});
+
+test('a committed move stays open on Cancel and Escape until it finishes', async () => {
+  const { state } = terminalDragFixture();
+  const dialog = new WorkstreamDialog({ menu: 'terminal-destination', overlay: 'overlay', terminal: 'a1', destination: state.spaces[1] }, { ...cx, focus_handle: () => ({ focus() {} }) });
+  let release, watcher;
+  const gate = new Promise(resolve => { release = resolve; });
+  const context = { ...cx, sleep: () => gate, spawn(work) { watcher = work(this); }, stop_propagation() {} };
+  dialog.terminalMove(false, context);
+  state.shared['workstreams.terminalMoves'] = [];
+  state.shared['workstreams.terminalMoveStatus'].overlay = { phase: 'committed' };
+  findElement(dialog.render(), 'workstreams-cancel-terminal').handlers.on_click({}, context);
+  assert.equal(dialog.closed, false);
+  assert.match(textContent(dialog.render()), /Too far along to cancel; finishing/);
+  assert.equal(dialog.tooLate, true);
+  dialog.render().handlers.on_key_down({ key: 'escape' }, context);
+  assert.equal(dialog.closed, false);
+  state.shared['workstreams.terminalMoveStatus'].overlay = { phase: 'done' };
+  release();
+  await watcher;
+  assert.equal(dialog.closed, true);
+  assert.equal(state.shared['workstreams.terminalMoveStatus'].overlay, undefined);
+});
+
+test('a failed terminal move leaves the dialog open with the error and allows retry', async () => {
+  const { state } = terminalDragFixture();
+  const dialog = new WorkstreamDialog({ menu: 'terminal-destination', overlay: 'overlay', terminal: 'a1', destination: state.spaces[1] }, { ...cx, focus_handle: () => ({ focus() {} }) });
+  let release, watcher;
+  const gate = new Promise(resolve => { release = resolve; });
+  const context = { ...cx, sleep: () => gate, spawn(work) { watcher = work(this); } };
+  dialog.terminalMove(false, context);
+  state.shared['workstreams.terminalMoves'] = [];
+  state.shared['workstreams.terminalMoveStatus'].overlay = { phase: 'failed', error: 'destination disappeared' };
+  release();
+  await watcher;
+  assert.equal(dialog.closed, false);
+  assert.equal(dialog.busy, false);
+  assert.match(textContent(dialog.render()), /destination disappeared/);
+  assert.equal(findElement(dialog.render(), 'workstreams-move-terminal').children[0], 'Move');
 });
 
 test('terminal drops on space and project rows still open the right destination', () => {

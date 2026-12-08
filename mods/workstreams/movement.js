@@ -18,31 +18,91 @@ export function availableWorkstreams(items, source) {
   return items.filter(item => item.space.machine === source.machine && item.space.id !== source.space?.id);
 }
 
+const MOVE_QUEUE = "workstreams.terminalMoves", MOVE_STATUS = "workstreams.terminalMoveStatus";
+const moveQueue = () => { const saved = shared(MOVE_QUEUE); return Array.isArray(saved) ? saved : []; };
+export const terminalMoveStatus = id => shared(MOVE_STATUS)?.[id];
+function setMoveStatus(id, status) {
+  const next = { ...(shared(MOVE_STATUS) ?? {}) };
+  if (status) next[id] = status;
+  else delete next[id];
+  setShared(MOVE_STATUS, next);
+}
+
+export function queueTerminalMove(request) {
+  setMoveStatus(request.id, { phase: "queued" });
+  setShared(MOVE_QUEUE, [...moveQueue(), request]);
+}
+
+export function cancelTerminalMove(id, detach = false) {
+  const queue = moveQueue();
+  if (queue.some(request => request.id === id)) {
+    setShared(MOVE_QUEUE, queue.filter(request => request.id !== id));
+    setMoveStatus(id, null);
+    return "cancelled";
+  }
+  const status = terminalMoveStatus(id);
+  if (status?.phase === "committed") {
+    if (detach) setMoveStatus(id, { ...status, detached: true });
+    return "finishing";
+  }
+  if (status?.phase === "running" || status?.phase === "cancelled") setMoveStatus(id, { ...status, phase: "cancelled" });
+  else if (status) setMoveStatus(id, null);
+  return "cancelled";
+}
+
+class MoveCancelled extends Error {}
+
+function moveControl(id) {
+  const check = () => {
+    const status = terminalMoveStatus(id);
+    if (!status || status.phase === "cancelled") throw new MoveCancelled();
+  };
+  return { check, commit() {
+    check();
+    const status = terminalMoveStatus(id);
+    if (status.phase !== "committed") setMoveStatus(id, { ...status, phase: "committed" });
+  } };
+}
+
 // Drain every queued request in order; one failure must not block later moves.
 export async function drainTerminalMoves(cx, execute = moveTerminal) {
   for (;;) {
-    const saved = shared("workstreams.terminalMoves");
-    const queue = Array.isArray(saved) ? saved : [];
+    const queue = moveQueue();
     if (!queue.length) return;
     const request = queue[0];
-    setShared("workstreams.terminalMoves", queue.slice(1));
-    try { await execute(request.terminal, request.destination, request.goThere, request.confirmedClose, cx); }
-    catch (error) { notify({ title: "Terminal move failed", body: String(error?.message ?? error), level: "error" }); }
+    setShared(MOVE_QUEUE, queue.slice(1));
+    if (request.id && !terminalMoveStatus(request.id)) continue;
+    if (request.id) setMoveStatus(request.id, { phase: "running" });
+    let failure = null;
+    try { await execute(request.terminal, request.destination, request.goThere, request.confirmedClose, cx, request.id ? moveControl(request.id) : null); }
+    catch (error) {
+      if (!(error instanceof MoveCancelled)) {
+        failure = String(error?.message ?? error);
+        notify({ title: "Terminal move failed", body: failure, level: "error" });
+      }
+    }
+    if (request.id) {
+      const status = terminalMoveStatus(request.id);
+      if (!status || status.phase === "cancelled" || status.detached) setMoveStatus(request.id, null);
+      else setMoveStatus(request.id, failure ? { phase: "failed", error: failure } : { phase: "done" });
+    }
   }
 }
 
-async function until(cx, predicate, description) {
+async function until(cx, predicate, description, check = null) {
   for (let i = 0; i < 100; i++) {
+    check?.();
     const value = predicate();
     if (value) return value;
     await cx.sleep(100);
   }
+  check?.();
   throw new Error(`${description} timed out`);
 }
 
 // Keep/park are acknowledged asynchronously. Never keep until parking has applied:
 // otherwise Herdr can see the old pane and ignore the keep request.
-export async function moveTerminal(address, destination, goThere, confirmedClose, cx) {
+export async function moveTerminal(address, destination, goThere, confirmedClose, cx, control = null) {
   const liveTerminal = () => terminals().find(item => item.address === address && item.state === "live");
   const requireLive = () => {
     if (!liveTerminal()) throw new Error(`Terminal ${address} exited during the move`);
@@ -83,7 +143,7 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
       .find(item => projectLabel(item.name) === projectLabel(destination.workstream.group));
     target = group?.items.find(item => item.space.machine === source.machine && projectLabel(item.space.name) === projectLabel(destination.name))?.space;
     if (!target && conflict) throw new Error("A workstream with this name is being created in another project");
-    if (!target && creating) target = await until(cx, () => spaces().find(item => item.name === destination.name && item.machine === source.machine && !creating.previous.includes(item.id)), "Creating the workstream");
+    if (!target && creating) target = await until(cx, () => spaces().find(item => item.name === destination.name && item.machine === source.machine && !creating.previous.includes(item.id)), "Creating the workstream", control?.check);
     if (target && target.id === source.space?.id) throw new Error("The destination is the terminal's current workstream");
   }
   if (destination.name && !target) {
@@ -96,6 +156,7 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
       setShared("workstreams.pendingProjects", { ...pending, [key]: { name: destination.name, project: workstream.group, machine: source.machine, previous: [...before], expires: Date.now() + 60000 } });
     }
     try {
+      control?.commit();
       run("space.new", { name: destination.name, machine: source.machine ?? "", focus: false });
       target = await until(cx, () => spaces().find(item => !before.has(item.id) && item.name === destination.name && item.machine === source.machine), "Creating the workstream");
       if (key && shared("workstreams.pendingProjects")?.[key]) setShared("workstreams.projects", { ...(shared("workstreams.projects") ?? {}), [target.id]: workstream.group });
@@ -123,12 +184,14 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
   let parkRequested = false, succeeded = false;
   try {
     if (source.pane) {
+      control?.commit();
       parkRequested = true;
       run("terminal.park", { terminal: address });
       await until(cx, () => { requireLive(); return !panes().some(item => item.terminal === address); }, "Parking the terminal");
     }
     requireLive();
     if (!spaces().some(item => item.id === target.id)) throw new Error("The destination workstream disappeared");
+    control?.commit();
     run("space.select", { id: target.id });
     run("terminal.keep", { terminal: address, place: "tab" });
     const moved = await waitForPane(target.id, "Keeping the terminal");
