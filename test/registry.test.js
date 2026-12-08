@@ -271,6 +271,21 @@ test("missing workstreams share ancestors, follow their first descendant, and di
   assert.deepEqual(only.map(entry => workstreamName(entry.item)), ['P: a', 'P: a: b', 'P: a: b: c']);
 });
 
+test("cross-machine ancestors prefer live spaces, then the laptop, without hiding real duplicates", () => {
+  const known = {
+    '[null,"P: parent"]': { name: 'P: parent', machine: null, project: 'P', spaceId: 'old' },
+    '["ws","P: parent"]': { name: 'P: parent', machine: 'ws', project: 'P', spaceId: 'ws/p' },
+  };
+  const remote = { id: 'ws/p', name: 'P: parent', machine: 'ws' }, child = { id: 'ws2/c', name: 'P: parent: child', machine: 'ws2' };
+  let entries = treeOrder(groupSpaces([child, remote], [], {}, {}, known)[0], new Set());
+  assert.equal(entries.find(entry => workstreamName(entry.item) === child.name).parent.item.space.id, 'ws/p');
+  assert.equal(entries.filter(entry => workstreamName(entry.item) === remote.name).length, 2);
+  const laptop = { id: 'local/p', name: 'P: parent', machine: null };
+  entries = treeOrder(groupSpaces([remote, child, laptop], [], {}, {}, known)[0], new Set());
+  assert.equal(entries.find(entry => workstreamName(entry.item) === child.name).parent.item.space.id, 'local/p');
+  assert.equal(entries.filter(entry => workstreamName(entry.item) === remote.name).length, 2);
+});
+
 test("spaceless workstreams roll up status, inherit notes, and rename descendants", () => {
   const note = parseNote('/a.md', '---\nherdr_spaces: ["P: a"]\n---\n');
   const spaces = [{ id: 'c', name: 'P: a: b: c' }, { id: 'd', name: 'P: a: d' }];

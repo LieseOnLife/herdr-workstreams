@@ -84,7 +84,7 @@ herdr-workstreams delete 'Website: Checkout redesign' --machine ws # on a remote
 ```
 
 It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
-Agents delete workstreams with `herdr-workstreams delete`. It asks the sidebar to close their tabs and forget them; an unknown workstream is an error. If a machine is offline, deletion is refused until it returns, unless the workstream and its descendants have no remembered spaces to close. Herdr must be running with the workstreams mod loaded.
+Agents delete workstreams with `herdr-workstreams delete`. It closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root. An unknown workstream is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded.
 `herdr-workstreams delete` is for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
 
 ## Reorder and nest

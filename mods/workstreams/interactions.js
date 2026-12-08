@@ -37,6 +37,11 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
     if (!live.has(key)) live.set(key, item.space.id);
   }
   let next = saved, nextSuppressed = suppressed;
+  for (const group of groups) for (const { key } of group.mergedKnownKeys ?? []) {
+    if (blocked.has(key) || !saved[key]) continue;
+    if (next === saved) next = { ...saved };
+    delete next[key];
+  }
   for (const group of groups) {
     if (group.tasks) continue;
     const visit = node => {
@@ -50,9 +55,10 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
       if (!seen.has(key)) {
         seen.add(key);
         const existing = saved[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
-        if (!blocked.has(key) && (!existing || existing.spaceId !== spaceId)) {
+        const hadSpace = Boolean(existing?.hadSpace || existing?.spaceId || spaceId);
+        if (!blocked.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace)) {
           if (next === saved) next = { ...saved };
-          next[key] = { name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
+          next[key] = { name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
         }
       }
       for (const child of node.children) visit(child);
@@ -127,33 +133,37 @@ function deleteSelection(name, machine, notes = []) {
   if (!targets.length) throw new Error(`Unknown workstream: ${name}`);
   const members = [];
   const visit = node => {
-    const memberMachine = node.item.space?.machine ?? node.item.machine ?? null;
-    if (memberMachine !== machine) return;
     members.push(node.item);
     for (const child of node.children) visit(child);
   };
   for (const target of targets) visit(target);
-  return members;
+  const identities = new Set(members.map(item => knownKey(item.space?.machine ?? item.machine, workstreamName(item))));
+  const aliases = groups.flatMap(group => (group.mergedKnownKeys ?? []).filter(entry => identities.has(entry.owner)).map(entry => entry.key));
+  return { members, aliases };
 }
-const offlineMessage = machine => `${machine ?? "local machine"} is offline; delete it once it's back`;
+const offlineSuffix = " is offline; delete it once it's back";
+const offlineMessage = machine => `${machine ?? "local machine"}${offlineSuffix}`;
 
 
-function requireDeletable(machine, members, saved = knownWorkstreams()) {
-  const layout = machines().find(item => (item.name ?? null) === machine)?.layout;
-  const offline = layout === "unavailable" || layout === "loading" || (machine !== null && (layout !== "ready" || !spaces().some(space => (space.machine ?? null) === machine)));
-  if (offline && members.some(item => item.space || saved[knownKey(machine, workstreamName(item))]?.spaceId)) {
-    throw new Error(offlineMessage(machine));
+function requireDeletable(members, saved = knownWorkstreams()) {
+  const layouts = new Map(machines().map(item => [item.name ?? null, item.layout]));
+  const listed = new Set(spaces().map(space => space.machine ?? null));
+  for (const item of members) {
+    const machine = item.space?.machine ?? item.machine ?? null, layout = layouts.get(machine);
+    const offline = layout === "unavailable" || layout === "loading" || (machine !== null && (layout !== "ready" || !listed.has(machine)));
+    if (offline && (item.space || saved[knownKey(machine, workstreamName(item))]?.spaceId)) throw new Error(offlineMessage(machine));
   }
 }
 
 export function deleteWorkstream(name, machine, notes = []) {
-  const saved = knownWorkstreams(), members = deleteSelection(name, machine, notes);
-  requireDeletable(machine, members, saved);
+  const saved = knownWorkstreams(), { members, aliases } = deleteSelection(name, machine, notes);
+  requireDeletable(members, saved);
   const tabsClosed = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0);
   for (const item of members) if (item.space) run("space.close", { id: item.space.id, confirmed: true });
   const next = { ...saved }, ids = [];
+  for (const key of aliases) delete next[key];
   for (const item of members) {
-    delete next[knownKey(machine, workstreamName(item))];
+    delete next[knownKey(item.space?.machine ?? item.machine, workstreamName(item))];
     if (item.space) ids.push(item.space.id);
   }
   if (ids.length) setShared("workstreams.deleting", [...new Set([...(shared("workstreams.deleting") ?? []), ...ids])]);
@@ -1165,14 +1175,22 @@ export class WorkstreamDialog {
         let members = [], problem = null;
         try {
           const machine = this.space.machine ?? null;
-          members = deleteSelection(this.space.name, machine, this.p.notes ?? []);
-          requireDeletable(machine, members);
+          ({ members } = deleteSelection(this.space.name, machine, this.p.notes ?? []));
+          requireDeletable(members);
         } catch (error) { problem = message(error); }
-        const error = problem ?? (this.error === offlineMessage(this.space.machine) ? null : this.error);
-        const descendants = Math.max(0, new Set(members.map(workstreamName)).size - 1), tabs = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0);
+        const error = problem ?? (this.error?.endsWith(offlineSuffix) ? null : this.error);
+        const descendants = Math.max(0, new Set(members.map(item => knownKey(item.space?.machine ?? item.machine, workstreamName(item)))).size - 1);
+        const counts = new Map();
+        for (const item of members) {
+          const machine = item.space?.machine ?? item.machine ?? null;
+          counts.set(machine, (counts.get(machine) ?? 0) + (item.space?.tabs?.length ?? 0));
+        }
+        const tabCount = (count, machine) => `${count} tab${count === 1 ? "" : "s"}${counts.size > 1 ? ` on ${machine ?? "laptop"}` : ""}`;
+        const tabs = [...counts].map(([machine, count]) => tabCount(count, machine));
+        const tabSummary = tabs.length > 1 ? `${tabs.slice(0, -1).join(", ")} and ${tabs.at(-1)}` : tabs[0] ?? "0 tabs";
         return el.child(div().text_size(15).font_semibold().child(`Delete “${this.space.name}”?`))
           .when(Boolean(error), box => box.child(div().pt(10).text_color(t.blocked).child(error)))
-          .when(!problem, box => box.child(div().pt(10).child(`This also deletes ${descendants} workstream${descendants === 1 ? "" : "s"} under it and closes ${tabs} tab${tabs === 1 ? "" : "s"}.`)))
+          .when(!problem, box => box.child(div().pt(10).child(`This also deletes ${descendants} workstream${descendants === 1 ? "" : "s"} under it and closes ${tabSummary}.`)))
           .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-delete", "Cancel", () => this.close()))
             .when(!problem, box => box.child(button("workstreams-confirm-delete", "Delete workstream", (_e, cx) => this.submit(cx)))));
       })

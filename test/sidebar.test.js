@@ -84,6 +84,119 @@ function findElement(node, id) {
   return null;
 }
 
+function swarmFixture() {
+  const lead = 'Pooling: AWS Org Transfer', swarm = `${lead}: 🐝Swarm`, project = '🎱 CAVM Account Pooling';
+  const laptop = [{ id: 'lead', name: lead, machine: null, tabs: [] }, { id: 'swarm', name: swarm, machine: null, tabs: [] }];
+  const slices = Array.from({ length: 17 }, (_, index) => ({ id: `ws/pr${index + 1}`, name: `${swarm}: pr${index + 1}`, machine: 'ws', tabs: [] }));
+  const { state, view } = fixture([...laptop, ...slices]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  view.notes = [{ path: '/pooling.md', file: project, type: 'project-index', prefix: 'Pooling', spaces: [], links: [] }];
+  return { state, view, lead, swarm, project, laptop, slices };
+}
+
+function assertSwarmTree(view, lead, swarm, slices, offline) {
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.filter(row => row.name === lead).length, 1);
+  assert.equal(rows.filter(row => row.name === swarm).length, 1);
+  assert.equal(rows.find(row => row.name === lead).machine, null);
+  const parent = rows.find(row => row.name === swarm);
+  assert.equal(parent.machine, null);
+  assert.equal(parent.parent, lead);
+  for (const slice of slices) {
+    const row = rows.find(item => item.name === slice.name);
+    assert.ok(row, slice.name);
+    assert.equal(row.parent, swarm);
+    assert.equal(row.machine, 'ws');
+    assert.equal(row.offline, offline);
+  }
+}
+
+test("live laptop swarm ancestors contain remote slices without duplicate records", () => {
+  const { state, view, lead, swarm, slices } = swarmFixture();
+  renderFixture(view, state);
+  assertSwarmTree(view, lead, swarm, slices, false);
+  const known = state.shared['workstreams.known'];
+  assert.equal(known[JSON.stringify(['ws', lead])], undefined);
+  assert.equal(known[JSON.stringify(['ws', swarm])], undefined);
+  assert.ok(known[JSON.stringify([null, swarm])]);
+});
+
+test("remote slices remain under a closed remembered laptop swarm parent", () => {
+  const { state, view, lead, swarm, laptop, slices } = swarmFixture();
+  renderFixture(view, state);
+  state.spaces = [laptop[0], ...slices];
+  renderFixture(view, state);
+  assertSwarmTree(view, lead, swarm, slices, false);
+  const parent = JSON.parse(view.snapshot).workstreams.find(row => row.name === swarm);
+  assert.equal(parent.space, null);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify(['ws', swarm])], undefined);
+});
+
+test("offline remote slices remain under the live laptop swarm parent", () => {
+  const { state, view, lead, swarm, laptop, slices } = swarmFixture();
+  renderFixture(view, state);
+  state.spaces = laptop;
+  state.machines[1].layout = 'unavailable';
+  renderFixture(view, state);
+  assertSwarmTree(view, lead, swarm, slices, true);
+});
+
+test("phantom remote ancestors merge without deleting any slices", () => {
+  const { state, view, lead, swarm, project, laptop, slices } = swarmFixture();
+  renderFixture(view, state);
+  state.spaces = [laptop[0]];
+  state.machines[1].layout = 'unavailable';
+  const saved = state.shared['workstreams.known'];
+  saved[JSON.stringify(['ws', lead])] = { name: lead, machine: 'ws', project };
+  saved[JSON.stringify(['ws', swarm])] = { name: swarm, machine: 'ws', project };
+  renderFixture(view, state);
+  assertSwarmTree(view, lead, swarm, slices, true);
+  const healed = state.shared['workstreams.known'];
+  assert.equal(healed[JSON.stringify(['ws', lead])], undefined);
+  assert.equal(healed[JSON.stringify(['ws', swarm])], undefined);
+  for (const slice of slices) assert.equal(healed[JSON.stringify(['ws', slice.name])].spaceId, slice.id);
+  assert.deepEqual(state.commands, []);
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'], healed);
+});
+
+test("a phantom lead merges while the only remembered swarm parent remains", () => {
+  const { state, view, lead, swarm, project, laptop, slices } = swarmFixture();
+  state.spaces = [laptop[0], ...slices];
+  renderFixture(view, state);
+  const saved = state.shared['workstreams.known'];
+  saved[JSON.stringify(['ws', lead])] = { name: lead, machine: 'ws', project };
+  renderFixture(view, state);
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.filter(row => row.name === lead).length, 1);
+  assert.equal(rows.filter(row => row.name === swarm).length, 1);
+  assert.equal(rows.find(row => row.name === swarm).machine, 'ws');
+  assert.equal(rows.find(row => row.name === swarm).parent, lead);
+  for (const slice of slices) assert.equal(rows.find(row => row.name === slice.name).parent, swarm);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify(['ws', lead])], undefined);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify(['ws', swarm])]);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a laptop swarm space stays remembered after closing even beside a live namesake", () => {
+  const { state, view, lead, swarm, laptop, slices } = swarmFixture();
+  const remote = { id: 'ws/swarm', name: swarm, machine: 'ws', tabs: [] };
+  state.spaces.push(remote);
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, swarm])].spaceId, 'swarm');
+  state.spaces = [laptop[0], remote, ...slices];
+  renderFixture(view, state);
+  renderFixture(view, state);
+  const known = state.shared['workstreams.known'];
+  assert.equal(known[JSON.stringify([null, swarm])].spaceId, undefined);
+  assert.equal(known[JSON.stringify([null, swarm])].hadSpace, true);
+  assert.ok(known[JSON.stringify(['ws', swarm])]);
+  const rows = JSON.parse(view.snapshot).workstreams;
+  assert.equal(rows.filter(row => row.name === swarm).length, 2);
+  assert.ok(rows.some(row => row.name === swarm && row.machine === null && row.parent === lead));
+  for (const slice of slices) assert.ok(known[JSON.stringify(['ws', slice.name])]);
+});
+
 test("remembered workstreams survive closing, child loss, and an unavailable machine", () => {
   const all = [
     { id: 'p', name: 'P', machine: null, tabs: [{ id: 'p1' }] },
@@ -147,6 +260,37 @@ test("delete menu confirms descendant and tab counts before deleting", () => {
   assert.deepEqual(state.commands.filter(item => item.name === 'space.close').map(item => item.args.id), ['a', 'b']);
   assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => item.name), ['P']);
   assert.equal(state.overlays.at(-1).kind, 'popup');
+});
+
+test("delete confirmation counts tabs and descendants across machines", () => {
+  const { state, view, lead, laptop, slices } = swarmFixture();
+  laptop[0].tabs = [{ id: 'lead-tab' }];
+  for (const slice of slices) slice.tabs = [{ id: `${slice.id}/tab` }];
+  const root = renderFixture(view, state);
+  findElement(root, 'space-lead').handlers.right({}, { stop_propagation() {} });
+  const p = state.overlays.at(-1).props, handle = { focus() {} };
+  const dialog = new WorkstreamDialog({ ...p, menu: 'delete-confirm', overlay: 'overlay' }, { focus_handle: () => handle });
+  assert.equal(dialog.render().children[1].children[0], 'This also deletes 18 workstreams under it and closes 1 tab on laptop and 17 tabs on ws.');
+  dialog.submit({ notify() {} });
+  assert.equal(state.commands.filter(command => command.name === 'space.close').length, 19);
+  assert.ok(!Object.values(state.shared['workstreams.known']).some(record => record.name.startsWith(lead)));
+});
+
+test("delete confirmation refuses an offline remote descendant", () => {
+  const { state, view, lead, laptop } = swarmFixture();
+  renderFixture(view, state);
+  state.spaces = laptop;
+  state.machines[1].layout = 'unavailable';
+  const root = renderFixture(view, state);
+  findElement(root, 'space-lead').handlers.right({}, { stop_propagation() {} });
+  const p = state.overlays.at(-1).props, handle = { focus() {} };
+  const dialog = new WorkstreamDialog({ ...p, menu: 'delete-confirm', overlay: 'overlay' }, { focus_handle: () => handle });
+  const content = dialog.render();
+  assert.equal(content.children[1].children[0], "ws is offline; delete it once it's back");
+  assert.equal(findElement(content, 'workstreams-confirm-delete'), null);
+  dialog.submit({ notify() {} });
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, lead])]);
+  assert.deepEqual(state.commands, []);
 });
 
 test("offline delete dialog refuses an open remembered space and permits deletion after return", () => {

@@ -49,7 +49,7 @@ function fixture() {
   return state;
 }
 
-test("delete closes tabs and forgets only the requested machine's subtree", () => {
+test("delete selects the root by machine and leaves a same-named sibling", () => {
   const state = fixture();
   state.spaces = [
     { id: 'p', name: 'P', machine: null, tabs: [] },
@@ -65,6 +65,46 @@ test("delete closes tabs and forgets only the requested machine's subtree", () =
   ]);
   assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => [item.name, item.machine]), [['P', null], ['P: other', null], ['P: a', 'ws']]);
   assert.throws(() => deleteWorkstream('P: missing', null), /Unknown workstream/);
+});
+
+test("delete closes and forgets a visible subtree across machines", () => {
+  const state = fixture();
+  state.spaces = [
+    { id: 'p', name: 'P', machine: null },
+    { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }] },
+    { id: 'ws/b', name: 'P: a: b', machine: 'ws', tabs: [{ id: 'ws/t1' }, { id: 'ws/t2' }] },
+    { id: 'other', name: 'P: other', machine: null, tabs: [] },
+  ];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a'])] = { name: 'P: a', machine: 'ws', project: 'P' };
+  assert.deepEqual(deleteWorkstream('P: a', null), { ok: true, deleted: ['P: a', 'P: a: b'], tabsClosed: 3 });
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'ws/b']);
+  assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => item.name), ['P', 'P: other']);
+});
+
+test("delete rejects an offline descendant before closing anything", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }] }, { id: 'ws/b', name: 'P: a: b', machine: 'ws', tabs: [{ id: 'ws/t' }] }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces = [state.spaces[0]];
+  state.machines[1].layout = 'unavailable';
+  const saved = state.shared['workstreams.known'];
+  assert.throws(() => deleteWorkstream('P: a', null), /ws is offline; delete it once it's back/);
+  assert.equal(state.shared['workstreams.known'], saved);
+  assert.deepEqual(state.commands, []);
+});
+
+test("an offline descendant without a space does not block deleting its laptop parent", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'unavailable' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a: empty'])] = { name: 'P: a: empty', machine: 'ws', project: 'P' };
+  assert.deepEqual(deleteWorkstream('P: a', null), { ok: true, deleted: ['P: a', 'P: a: empty'], tabsClosed: 0 });
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a']);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a: empty'])], undefined);
 });
 
 test("deleting a duplicate-name workstream closes all of its spaces", () => {
