@@ -106,9 +106,9 @@ test("creation never modifies a project note", async () => {
 
 test("linked and unlinked workstreams offer the correct note actions", () => {
   const linked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: { note: { file: "a" } } });
-  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "Close…"]);
+  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "New tab", "Close…"]);
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
-  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "Close…"]);
+  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…"]);
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", project: { note: { file: "p" } } });
   assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…"]);
 });
@@ -536,17 +536,76 @@ test("reparenting moves descendants and their associations to the target project
   assert.match(state.files.get('/vault/leaf.md'), /Q: a: leaf/);
 });
 
-test("closing a parent is refused while it has children", () => {
+test("closing a parent closes its tabs while its children keep it visible", async () => {
   const state = fixture();
-  const parent = { id: 'p', name: 'P', machine: null };
-  state.spaces = [parent, { id: 'c', name: 'P: child', machine: null }];
-  let closed = false;
-  const dialog = { p: { notes: [], hasChildren: true }, space: parent, close() { closed = true; } };
-  assert.match(WorkstreamDialog.prototype.menuItems.call({ menu: 'space', ...dialog }).at(-1).label, /children first/);
-  WorkstreamDialog.prototype.choose.call(dialog, 'close', {});
-  assert.equal(closed, false);
-  assert.match(state.notifications[0].body, /children first/);
-  assert.deepEqual(state.commands, []);
+  const parent = { id: 'p', name: 'P: parent', machine: null };
+  state.spaces = [{ id: 'root', name: 'P', machine: null }, parent, { id: 'c', name: 'P: parent: child', machine: null }];
+  const dialog = { p: { notes: [], hasChildren: true }, space: parent, alive: () => true,
+    close() { this.closed = true; }, open(view) { this.view = view; } };
+  WorkstreamDialog.prototype.choose.call(dialog, 'close', { notify() {} });
+  assert.equal(dialog.view, 'close-confirm');
+  dialog.view = 'close-confirm';
+  WorkstreamDialog.prototype.submit.call(dialog, {});
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.close', args: { id: 'p', confirmed: true } }]);
+  state.spaces = state.spaces.filter(item => item.id !== 'p');
+  const { groupSpaces, treeOrder } = await import('../mods/workstreams/registry.js');
+  const entry = treeOrder(groupSpaces(state.spaces, [])[0], new Set()).find(item => item.item.name === 'P: parent');
+  assert.equal(entry.item.space, null);
+  assert.equal(entry.children[0].item.space.id, 'c');
+});
+
+test("new tab works on workstreams with and without spaces", () => {
+  const state = fixture(), missing = { name: 'P: parent', machine: null, withoutSpace: true };
+  const menu = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: { space: missing } });
+  assert.ok(menu.some(item => item.action === 'new-tab'));
+  assert.ok(!menu.some(item => item.action === 'close'));
+  WorkstreamDialog.prototype.choose.call({ space: missing, p: {}, close() {} }, 'new-tab', {});
+  WorkstreamDialog.prototype.choose.call({ space, p: {}, close() {} }, 'new-tab', {});
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [
+    { name: 'space.new', args: { name: 'P: parent', machine: '' } }, { name: 'tab.new', args: { space: 's1' } },
+  ]);
+});
+
+test("renaming and moving a workstream without a space updates all descendants and its note", async () => {
+  const state = fixture(), missing = { name: 'P: parent', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: nested: child', machine: null }, { id: 'd', name: 'P: parent: other', machine: null }];
+  state.files = new Map([['/vault/parent.md', original(missing.name)], ['/vault/nested.md', original('P: parent: nested')], ['/vault/child.md', original(state.spaces[0].name)]]);
+  await renameWorkstream(missing, 'Q: parent', ['/vault'], undefined, [], 'Q');
+  assert.deepEqual(state.commands.map(command => command.args.name), ['Q: parent: nested: child', 'Q: parent: other']);
+  assert.deepEqual(state.shared['workstreams.projects'], { c: 'Q', d: 'Q' });
+  assert.match(state.files.get('/vault/parent.md'), /Q: parent/);
+  assert.match(state.files.get('/vault/nested.md'), /Q: parent: nested/);
+  assert.match(state.files.get('/vault/child.md'), /Q: parent: nested: child/);
+});
+
+test("linking and unlinking a workstream without a space uses its full name", async () => {
+  const state = fixture(), missing = { name: 'P: parent', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+  state.files = new Map([['/vault/old.md', original(missing.name)], ['/vault/new.md', original('other')]]);
+  await linkWorkstream(missing, '/vault/new.md', ['/vault']);
+  assert.doesNotMatch(state.files.get('/vault/old.md'), /P: parent/);
+  assert.match(state.files.get('/vault/new.md'), /P: parent/);
+  await unlinkWorkstream(missing, ['/vault']);
+  assert.doesNotMatch(state.files.get('/vault/new.md'), /P: parent/);
+});
+
+test("keeping a spaceless workstream's name moves every descendant", () => {
+  const state = fixture(), missing = { name: 'P: parent', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }, { id: 'd', name: 'P: parent: other', machine: null }];
+  const dialog = { space: missing, p: { notes: [] }, alive: () => true, pendingMove: { project: { name: 'Q' } }, close() {} };
+  WorkstreamDialog.prototype.moveChoice.call(dialog, false, {});
+  assert.deepEqual(state.shared['workstreams.projects'], { c: 'Q', d: 'Q' });
+});
+
+test("a PR agent opens in its workstream even when it has no space", async () => {
+  const state = fixture(), missing = { name: 'P: parent', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+  state.exec = async () => ({ code: 0, stdout: 'worktree /repo\0branch refs/heads/main\0\0', stderr: '' });
+  const pr = { number: 7, headRefName: 'branch', url: 'https://github.com/org/repo/pull/7' };
+  await startPrAgent(pr, 'org/repo', missing, [{ repo: 'org/repo', root: '/repo', machine: null }], null);
+  assert.equal(state.commands[0].name, 'space.new');
+  assert.equal(state.commands[0].args.name, missing.name);
+  assert.equal(state.commands[0].args.tab, 'pr-7');
 });
 
 test("inherited notes can be opened but not unlinked as the child's own note", () => {
@@ -796,4 +855,85 @@ test("confirmed rename moves the workstream without an early override", async ()
   assert.deepEqual(state.commands.map(command => command.args.name), ['P: old']);
   assert.deepEqual(state.shared['workstreams.projects'], { s1: 'P' });
   assert.deepEqual(state.shared['workstreams.promoted'], { P: 's1' });
+});
+
+test("closing a project main opens a centered confirmation and preserves its children as a project", async () => {
+  const state = fixture(), parent = { id: 'p', name: 'P', machine: null };
+  state.spaces = [parent, { id: 'c', name: 'P: child', machine: null }];
+  const dialog = { p: { notes: [], space: parent }, space: parent, close() {}, open(menu) { WorkstreamDialog.prototype.open.call(this, menu); } };
+  WorkstreamDialog.prototype.choose.call(dialog, 'close', {});
+  const overlay = state.overlays.at(-1);
+  assert.equal(overlay.kind, 'dialog');
+  assert.equal(overlay.height, 180);
+  assert.equal(overlay.props.menu, 'close-confirm');
+  const confirm = new WorkstreamDialog({ ...overlay.props, overlay: 'overlay' }, { focus_handle: () => ({ focus() {} }) });
+  confirm.submit({});
+  assert.equal(state.shared['workstreams.promoted'].P, 'p');
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.close', args: { id: 'p', confirmed: true } }]);
+  state.spaces = state.spaces.slice(1);
+  const { groupSpaces } = await import('../mods/workstreams/registry.js');
+  const groups = groupSpaces(state.spaces, [], {}, state.shared['workstreams.promoted']);
+  assert.equal(groups[0].name, 'P');
+  assert.equal(groups[0].tasks, false);
+  assert.equal(state.spaces[0].name, 'P: child');
+});
+
+test("a spaceless rename rejects an unavailable machine and a real normalized name appearing during a note edit", async () => {
+  const state = fixture(), missing = { name: 'P: parent', group: 'P', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+  state.files = new Map([['/vault/parent.md', original(missing.name)]]);
+  state.machines[0].layout = 'unavailable';
+  await assert.rejects(renameWorkstream(missing, 'P: renamed', ['/vault']), /not ready/);
+  state.machines[0].layout = 'ready';
+  const write = state.write;
+  state.write = async function(path, text, expected) {
+    await write.call(this, path, text, expected);
+    if (!this.spaces.some(item => item.id === 'new')) this.spaces.push({ id: 'new', name: '🧪 P: parent', machine: null });
+  };
+  await assert.rejects(renameWorkstream(missing, 'P: renamed', ['/vault']), /no longer exists/);
+  assert.equal(state.files.get('/vault/parent.md'), original(missing.name));
+  assert.deepEqual(state.commands, []);
+});
+
+test("same-named spaceless workstream actions target only their project", async () => {
+  const state = fixture(), missing = { name: 'P: a', group: 'Q', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'x', name: 'P: a: x', machine: null }, { id: 'q', name: 'Q', machine: null }, { id: 'y', name: 'P: a: y', machine: null }];
+  state.shared['workstreams.projects'] = { y: 'Q' };
+  await renameWorkstream(missing, 'Q: renamed', [], undefined, []);
+  assert.deepEqual(state.commands.map(command => command.args), [{ id: 'y', name: 'Q: renamed: y' }]);
+});
+
+test("moving a vanished spaceless workstream never assigns an undefined space", () => {
+  const state = fixture(), missing = { name: 'P: gone', group: 'P', machine: null, withoutSpace: true };
+  const dialog = { space: missing, p: { notes: [] }, alive: () => true, pendingMove: { project: { name: 'Q' } }, close() {} };
+  WorkstreamDialog.prototype.moveChoice.call(dialog, false, {});
+  assert.deepEqual(state.shared['workstreams.projects'], {});
+});
+
+test("creating a spaceless workstream preserves its explicitly assigned project", async () => {
+  for (const route of ['new-tab', 'terminal']) {
+    const state = fixture(), missing = { name: 'P: parent', group: 'Q', machine: null, withoutSpace: true };
+    state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+    state.shared['workstreams.projects'] = { c: 'Q' };
+    if (route === 'new-tab') WorkstreamDialog.prototype.choose.call({ space: missing, p: {}, close() {} }, 'new-tab', {});
+    else WorkstreamDialog.prototype.terminalMove.call({ p: { terminal: 't' }, pendingDestination: { name: missing.name, workstream: missing }, alive: () => true, close() {} }, true, {});
+    state.spaces.push({ id: 'new', name: missing.name, machine: null });
+    reconcilePendingProjects(state.spaces);
+    assert.equal(state.shared['workstreams.projects'].new, 'Q');
+    const { groupSpaces, treeOrder } = await import('../mods/workstreams/registry.js');
+    const group = groupSpaces(state.spaces, [], state.shared['workstreams.projects']).find(item => item.name === 'Q');
+    assert.equal(treeOrder(group, new Set()).find(entry => entry.item.space?.id === 'new').children[0].item.space.id, 'c');
+  }
+});
+
+test("note operations validate a spaceless workstream in its note-defined project", async () => {
+  const state = fixture(), missing = { name: 'P: parent', group: 'Project', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'other', name: 'P: parent', machine: null }, { id: 'child', name: 'P: parent: child', machine: null }];
+  state.shared['workstreams.projects'] = { other: 'Other' };
+  state.files = new Map([['/vault/new.md', original('other')]]);
+  const notes = [{ type: 'project-index', file: 'Project', prefix: 'P', spaces: [], links: [] }];
+  await linkWorkstream(missing, '/vault/new.md', ['/vault'], undefined, notes);
+  assert.match(state.files.get('/vault/new.md'), /P: parent/);
+  await unlinkWorkstream(missing, ['/vault'], undefined, notes);
+  assert.doesNotMatch(state.files.get('/vault/new.md'), /P: parent/);
 });

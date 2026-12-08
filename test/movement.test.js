@@ -90,6 +90,25 @@ test("moving waits for park, preserves the original focus, and names the new tab
   assert.deepEqual(state.commands[3][1], { pane: "new-pane", name: "work" });
 });
 
+test('moving a terminal to a workstream without a space creates the named space and keeps the terminal there', async () => {
+  const source = space('source', null, [tab('a', 2)]);
+  const state = globalThis.__movementTest = {
+    spaces: [source], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't', name: 'work' }], terminals: [{ address: 't', state: 'live' }], focused: null, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === 'space.new') this.spaces.push({ id: 'new', name: args.name, machine: null, tabs: [tab('created', 1)] });
+      if (name === 'terminal.park') this.panes = [];
+      if (name === 'terminal.keep') { this.spaces[1].tabs.push(tab('moved', 1)); this.panes.push({ pane: 'moved-pane', tab: 'moved', terminal: 't' }); }
+    },
+  };
+  await moveTerminal('t', { name: 'P: parent' }, true, null, { async sleep() {} });
+  assert.deepEqual(state.commands[0], ['space.new', { name: 'P: parent', machine: '', focus: false }]);
+  assert.ok(state.commands.some(([name, args]) => name === 'space.select' && args.id === 'new'));
+  assert.ok(state.commands.some(([name, args]) => name === 'terminal.keep' && args.terminal === 't'));
+  assert.equal(state.panes[0].tab, 'moved');
+});
+
 test('a confirmed edge move puts the new tab around the current target tab', async () => {
   for (const [place, expected] of [['before', 1], ['after', 2]]) {
     const source = space('source', null, [tab('a', 2)]), target = space('target', null, [tab('b', 1), tab('c', 1)]);

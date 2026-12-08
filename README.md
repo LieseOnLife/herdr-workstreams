@@ -9,11 +9,13 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 ## What's in the sidebar
 
 - **Projects** are the big pink headers. A project can be a space of its own (Website) or just a header over its workstreams.
-- **Workstreams** are Herdr spaces that nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
+- **Workstreams** nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent shows as a small line, with its status on the space row. Subagents stay hidden; plain shells show without a status.
 - **Ticket chips** sit under a workstream's agents: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
+
+A workstream stays while it has a tab or another workstream under it. If it has no tabs, click it to fold or unfold it, or right-click and choose **New tab** to open one there.
 
 **The PRs tab**, next to **Projects** at the top, is where pull requests live: each project, then each workstream, then one row per PR with its icon, stack position (`8.2`, or the PR number), title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). A workstream's PRs are its stack, found from its branches and its linked note. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96; click a count to see its PRs. Weekends don't count toward their age. Click a row to open the PR on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 
