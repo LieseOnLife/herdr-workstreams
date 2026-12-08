@@ -92,7 +92,7 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
     const key = workstream?.group && workstream.group !== "Tasks" ? `\u0000terminal:${JSON.stringify([destination.name, source.machine, workstream.group])}` : null;
     if (key) {
       const pending = shared("workstreams.pendingProjects") ?? {};
-      if (pending[key]) throw new Error("This workstream is already being created");
+      if (pending[key]?.expires > Date.now()) throw new Error("This workstream is already being created");
       setShared("workstreams.pendingProjects", { ...pending, [key]: { name: destination.name, project: workstream.group, machine: source.machine, previous: [...before], expires: Date.now() + 60000 } });
     }
     try {

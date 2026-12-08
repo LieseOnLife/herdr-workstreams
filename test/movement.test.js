@@ -179,6 +179,27 @@ test('creating a queued destination assigns its new space to the selected projec
   assert.deepEqual(state.shared['workstreams.pendingProjects'], {});
 });
 
+test('an expired reservation for the same workstream does not block creating it', async () => {
+  const source = space('source', null, [tab('a', 2)]), child = { ...space('child', null, [tab('b', 1)]), name: 'P: parent: child' };
+  const key = `\u0000terminal:${JSON.stringify(['P: parent', null, 'Q'])}`;
+  const state = globalThis.__movementTest = {
+    spaces: [source, child], machines: [{ name: null, layout: 'ready' }],
+    panes: [{ pane: 'p', tab: 'a', terminal: 't' }], terminals: [{ address: 't', state: 'live' }], focused: null,
+    shared: { 'workstreams.projects': { child: 'Q' }, 'workstreams.pendingProjects': { [key]: { name: 'P: parent', project: 'Q', machine: null, previous: [], expires: Date.now() - 1 } } }, commands: [],
+    run(name, args) {
+      this.commands.push([name, args]);
+      if (name === 'space.new') this.spaces.push({ ...space('new', null, [tab('created', 1)]), name: args.name });
+      if (name === 'terminal.park') this.panes = [];
+      if (name === 'terminal.keep') { this.spaces[2].tabs.push(tab('moved', 1)); this.panes.push({ pane: 'mwed', tab: 'moved', terminal: 't' }); }
+    },
+  };
+  const destination = { name: 'P: parent', workstream: { name: 'P: parent', group: 'Q', withoutSpace: true } };
+  await moveTerminal('t', destination, false, null, { async sleep() {} });
+  assert.equal(state.commands.filter(([name]) => name === 'space.new').length, 1);
+  assert.equal(state.shared['workstreams.projects'].new, 'Q');
+  assert.deepEqual(state.shared['workstreams.pendingProjects'], {});
+});
+
 test('a confirmed edge move puts the new tab around the current target tab', async () => {
   for (const [place, expected] of [['before', 1], ['after', 2]]) {
     const source = space('source', null, [tab('a', 2)]), target = space('target', null, [tab('b', 1), tab('c', 1)]);
