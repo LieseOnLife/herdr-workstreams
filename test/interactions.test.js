@@ -83,6 +83,21 @@ test("delete closes and forgets a visible subtree across machines", () => {
   assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => item.name), ['P', 'P: other']);
 });
 
+test("deleting a laptop parent leaves a real remote namesake and its child", () => {
+  const state = fixture();
+  state.spaces = [
+    { id: 'p', name: 'P', machine: null },
+    { id: 'a', name: 'P: a', machine: null },
+    { id: 'ws/a', name: 'P: a', machine: 'ws' },
+    { id: 'ws/b', name: 'P: a: b', machine: 'ws' },
+  ];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  assert.deepEqual(deleteWorkstream('P: a', null), { ok: true, deleted: ['P: a'], tabsClosed: 0 });
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a']);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a: b'])]);
+});
+
 test("delete rejects an offline descendant before closing anything", () => {
   const state = fixture();
   state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }] }, { id: 'ws/b', name: 'P: a: b', machine: 'ws', tabs: [{ id: 'ws/t' }] }];
@@ -318,6 +333,60 @@ test("renaming a remembered tree moves the records including spaceless descendan
   await renameWorkstream({ name: 'P: a', machine: null, group: 'P', withoutSpace: true }, 'P: x', ['/vault']);
   assert.deepEqual(Object.values(state.shared['workstreams.known']).map(item => item.name).sort(), ['P', 'P: x', 'P: x: b']);
   assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'c', name: 'P: x: b' } }]);
+});
+
+test("cascade rename refuses offline remembered spaces before changing notes or records", async () => {
+  for (const layout of ['unavailable', 'loading', 'ready']) {
+    const state = fixture();
+    const parent = { id: 'a', name: 'P: a', machine: null };
+    const child = { id: 'ws/b', name: 'P: a: b', machine: 'ws' };
+    state.spaces = [parent, child];
+    state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+    state.files = new Map([['/vault/a.md', original(parent.name)], ['/vault/b.md', original(child.name)]]);
+    rememberWorkstreams(groupSpaces(state.spaces, []));
+    state.spaces = [parent];
+    state.machines[1].layout = layout;
+    const saved = state.shared['workstreams.known'];
+    await assert.rejects(renameWorkstream(parent, 'P: renamed', ['/vault']), /ws is offline; rename it once it's back/);
+    assert.equal(state.shared['workstreams.known'], saved);
+    assert.equal(state.files.get('/vault/a.md'), original(parent.name));
+    assert.equal(state.files.get('/vault/b.md'), original(child.name));
+    assert.deepEqual(state.writes, []);
+    assert.deepEqual(state.commands, []);
+  }
+});
+
+test("cascade rename rolls notes back if a descendant goes offline during the transaction", async () => {
+  const state = fixture();
+  const parent = { id: 'a', name: 'P: a', machine: null };
+  const child = { id: 'ws/b', name: 'P: a: b', machine: 'ws' };
+  state.spaces = [parent, child];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  state.files = new Map([['/vault/a.md', original(parent.name)]]);
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  const saved = state.shared['workstreams.known'], write = state.write;
+  state.write = async function(path, text, expected) {
+    await write.call(this, path, text, expected);
+    this.machines[1].layout = 'unavailable';
+    this.spaces = [parent];
+  };
+  await assert.rejects(renameWorkstream(parent, 'P: renamed', ['/vault']), /ws is offline; rename it once it's back/);
+  assert.equal(state.shared['workstreams.known'], saved);
+  assert.equal(state.files.get('/vault/a.md'), original(parent.name));
+  assert.deepEqual(state.commands, []);
+});
+
+test("offline spaceless descendants do not block a cascade rename", async () => {
+  const state = fixture();
+  const parent = { id: 'a', name: 'P: a', machine: null };
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, parent];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'unavailable' }];
+  state.files.clear();
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.shared['workstreams.known'][JSON.stringify(['ws', 'P: a: empty'])] = { name: 'P: a: empty', machine: 'ws', project: 'P' };
+  await renameWorkstream(parent, 'P: renamed', []);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: renamed: empty'])]);
+  assert.deepEqual(state.commands.map(command => command.args), [{ id: 'a', name: 'P: renamed' }]);
 });
 
 test("a rename cannot overwrite another remembered workstream", async () => {

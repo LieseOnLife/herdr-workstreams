@@ -207,6 +207,7 @@ export function suggestedPrefixName(name, prefix) {
 
 // Groups are snapshots: their trees can be shared by all consumers of that snapshot.
 const groupTrees = new WeakMap();
+const preference = (machine, live, real) => (live ? 4 : real ? 2 : 0) + (machine == null ? 1 : 0);
 
 export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known = {}, suppressed = {}) {
   const prefixes = new Map(), matches = new Map(), projects = new Map();
@@ -288,9 +289,9 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
   for (const group of result) if (!group.tasks) {
     group.taskRoots = taskRoots;
     const preferred = new Map(), live = new Set();
-    const consider = (name, machine, isLive) => {
+    const consider = (name, machine, isLive, isReal = false) => {
       machine ??= null;
-      const score = (isLive ? 2 : 0) + (machine === null ? 1 : 0), existing = preferred.get(name);
+      const score = preference(machine, isLive, isReal), existing = preferred.get(name);
       if (!existing || score > existing.score) preferred.set(name, { machine, score });
     };
     for (const item of group.items) {
@@ -298,7 +299,7 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
       live.add(knownKey(machine, name));
       consider(name, machine, true);
     }
-    for (const saved of group.known ?? []) consider(saved.name, saved.machine, false);
+    for (const saved of group.known ?? []) consider(saved.name, saved.machine, false, saved.spaceId || saved.hadSpace);
     group.known = (group.known ?? []).filter(saved => {
       const key = knownKey(saved.machine, saved.name), owner = preferred.get(saved.name);
       if (!saved.spaceId && !saved.hadSpace && !live.has(key) && owner.machine !== (saved.machine ?? null)) {
@@ -388,9 +389,9 @@ export function spaceTree(group, record = null) {
   if (group.tasks) return group.items.map(item => { const node = { item, children: [] }; record?.(node); return node; });
   const main = mainItem(group), nodes = new Map(), preferred = new Map(), exact = new Set(), ordered = [];
   const nodeKey = (machine, name) => knownKey(machine, projectLabel(name));
-  const prefer = node => {
+  const prefer = (node, saved = null) => {
     const item = node.item, name = projectLabel(workstreamName(item)), machine = item.space?.machine ?? item.machine ?? null;
-    const score = (item.space ? 2 : 0) + (machine === null ? 1 : 0), existing = preferred.get(name);
+    const score = preference(machine, item.space, saved?.spaceId || saved?.hadSpace), existing = preferred.get(name);
     if (!existing || score > existing.score) preferred.set(name, { node, score });
   };
   for (const item of group.items) {
@@ -409,7 +410,7 @@ export function spaceTree(group, record = null) {
     const node = { item, children: [], position: ordered.length };
     if (!nodes.has(key)) nodes.set(key, node);
     ordered.push(node);
-    prefer(node);
+    prefer(node, saved);
   }
   for (let index = 0; index < ordered.length; index++) {
     const source = ordered[index].item, name = workstreamName(source), machine = source.space?.machine ?? source.machine ?? null, separators = /:\s+/g;
@@ -429,7 +430,8 @@ export function spaceTree(group, record = null) {
   for (const node of ordered) {
     if (node === root) { record?.(node); continue; }
     const name = workstreamName(node.item), split = name.match(/^(.*):\s+(.+)$/);
-    const parent = split ? preferred.get(projectLabel(split[1]))?.node : null;
+    const machine = node.item.space?.machine ?? node.item.machine ?? null;
+    const parent = split ? nodes.get(nodeKey(machine, split[1])) ?? preferred.get(projectLabel(split[1]))?.node : null;
     if (split && !parent && [group.prefix, group.name].some(project => project && projectLabel(project) === projectLabel(split[1]))) node.item = { ...node.item, label: split[2] };
     if (parent && parent !== node) {
       node.item = { ...node.item, label: split[2] };
