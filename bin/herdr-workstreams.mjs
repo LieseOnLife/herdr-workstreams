@@ -3,13 +3,19 @@
 // other workstreams in that project and what their agents are doing, and the PRs, tickets and
 // OpenSpec progress the sidebar shows. Reads the snapshot the sidebar writes as it renders.
 import { readFileSync, realpathSync } from "node:fs";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const USAGE = `Usage: herdr-workstreams [here|ls] [--json] [--terminal <id>] [--file <path>]
+       herdr-workstreams delete <name> [--machine <machine>]
 
   here   (default) this terminal's workstream ($HC_TERMINAL_ID), its project, and its siblings
   ls     every workstream the sidebar shows, by project
+  delete delete a workstream and its descendants, closing their tabs
+  --machine      machine for delete (default: local)
   --json         print JSON instead of text
   --terminal     look up another terminal (an agent or shell address, e.g. t7)
   --file         read another snapshot (default: $HERDR_APP_HOME/workstreams-state.json)`;
@@ -71,7 +77,43 @@ export function formatList(snapshot) {
   return lines.join("\n");
 }
 
+export async function deleteCommand(argv, env, out = console.log, err = console.error, nudge = spawnSync) {
+  if (!argv[0] || argv[0].startsWith("--") || (argv.length !== 1 && !(argv.length === 3 && argv[1] === "--machine" && argv[2] && !argv[2].startsWith("--")))) {
+    err(USAGE); return 2;
+  }
+  const id = randomUUID(), dir = `${env.HERDR_APP_HOME || `${homedir()}/.config/herdr-app`}/data/workstreams/requests`;
+  const requestPath = `${dir}/${id}.request.json`, tempPath = `${dir}/${id}.tmp`, resultPath = `${dir}/${id}.result.json`;
+  try {
+    await mkdir(dir, { recursive: true });
+    const at = Date.now(), deadline = at + 10000;
+    await writeFile(tempPath, JSON.stringify({ id, name: argv[0], machine: argv[2] ?? null, at }), { flag: "wx", mode: 0o600 });
+    await rename(tempPath, requestPath);
+    const result = nudge("herdr-app", ["do", "workstreams.delete"], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 5000 });
+    if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr?.trim() || "Could not contact Herdr");
+    while (Date.now() < deadline) {
+      let text;
+      try { text = await readFile(resultPath, "utf8"); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (text !== undefined) {
+        let response;
+        try { response = JSON.parse(text); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+        if (response) {
+          if (!response.ok) { err(response.error); return 1; }
+          out(JSON.stringify(response)); return 0;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error("Timed out waiting for the workstreams sidebar");
+  } catch (error) { err(error.message); return 1; }
+  finally {
+    await Promise.all([tempPath, requestPath, resultPath].map(path => unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; })));
+  }
+}
+
+
 export function main(argv, env, out = console.log, err = console.error) {
+  if (argv[0] === "delete") return deleteCommand(argv.slice(1), env, out, err);
   let command = "here", json = false, terminal = env.HC_TERMINAL_ID ?? "", file = defaultStateFile(env);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -97,4 +139,4 @@ export function main(argv, env, out = console.log, err = console.error) {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url))
-  process.exitCode = main(process.argv.slice(2), process.env);
+  process.exitCode = await main(process.argv.slice(2), process.env);

@@ -1,11 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
-import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, treeStatus, workstreamKey, workstreamName } from "./registry.js";
+import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, knownKey, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, treeStatus, workstreamKey, workstreamName } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { pendingRenames, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, registryPaths, rememberProject, renameWorkstream, showWorkstreamOverlay, WorkstreamDialog } from "./interactions.js";
+import { knownWorkstreams, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
@@ -122,9 +122,9 @@ const DEFAULT_GH_ACCOUNTS = { ddoghq: "saje-liese_ddog", DataDog: "saje-liese_dd
 const keyFor = (machine, cwd) => JSON.stringify([machine ?? null, cwd]);
 const repoKey = repo => repo.toLowerCase();
 const canFetchMissing = data => Boolean(data && !data.listFailed && !(data.listFailed === undefined && data.error));
-const workstreamTarget = item => item.space ?? { name: item.name, group: item.group, machine: item.machine, withoutSpace: true };
+const workstreamTarget = item => item.space ?? { name: item.name, group: item.group, machine: item.machine, ...(item.offline ? { offline: true } : {}), withoutSpace: true };
 const rowId = item => item.space?.id ?? workstreamKey(item);
-const targetKey = space => space.withoutSpace ? workstreamKey({ space: null, name: space.name, group: space.group }) : `space:${space.id}`;
+const targetKey = space => space.withoutSpace ? workstreamKey({ space: null, name: space.name, group: space.group, machine: space.machine }) : `space:${space.id}`;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -173,6 +173,9 @@ export default class Workstreams extends View {
     this.promoting = new Map();
     this.width = null;
     this.registryRevision = shared("workstreams.registryRevision");
+    this.deleteBusy = false;
+    this.deletePending = false;
+    this.deleteAt = 0;
     this.badge = null;
     this.wasVisible = Boolean(window()?.visible);
     this.ghAccounts = new Map(Object.entries(DEFAULT_GH_ACCOUNTS).map(([owner, user]) => [owner.toLowerCase(), user]));
@@ -197,6 +200,7 @@ export default class Workstreams extends View {
     cx.spawn(async cx => {
       for (;;) {
         const command = await nextCommand();
+        if (command === "delete") { this.startDeleteRequests(cx); continue; }
         if (command === "execute-terminal-move") { this.startTerminalMoves(cx); continue; }
         if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
         else if (command === "next" || command === "prev") this.stepSpace(command === "next" ? 1 : -1);
@@ -208,6 +212,7 @@ export default class Workstreams extends View {
       if (visible && !this.wasVisible) cx.notify();
       this.wasVisible = visible;
       this.pump(cx);
+      if (Date.now() - this.deleteAt >= 2000) this.startDeleteRequests(cx);
       this.flushSnapshot(cx);
       for (const request of this.promoting.values()) if (request.expires <= Date.now()) { cx.notify(); break; }
       if (visible && this.registryDue && Date.now() >= this.registryDue) this.scanRegistry(cx);
@@ -303,7 +308,7 @@ export default class Workstreams extends View {
     let next = promoted;
     for (const group of groups) {
       const main = mainItem(group), key = projectLabel(group.name);
-      if (main && !Object.prototype.hasOwnProperty.call(next, key)) next = { ...next, [key]: main.space.id };
+      if (main?.space && !Object.prototype.hasOwnProperty.call(next, key)) next = { ...next, [key]: main.space.id };
     }
     if (next !== promoted) setShared("workstreams.promoted", next);
     const candidates = promotions(groups);
@@ -717,6 +722,20 @@ export default class Workstreams extends View {
     this.urgentSeen = current;
   }
 
+  startDeleteRequests(cx) {
+    if (this.deleteBusy) { this.deletePending = true; return; }
+    this.deleteAt = Date.now();
+    this.deleteBusy = true;
+    cx.spawn(async cx => {
+      try { if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, this.notes)) cx.notify(); }
+      catch (error) { notify({ title: "Workstream delete failed", body: String(error?.message ?? error), level: "error" }); }
+      finally {
+        this.deleteBusy = false;
+        if (this.deletePending) { this.deletePending = false; this.startDeleteRequests(cx); }
+      }
+    });
+  }
+
   // What the sidebar shows, as JSON for agents (bin/workstreams.mjs). Written only when it changes,
   // at most every SNAPSHOT_INTERVAL.
   flushSnapshot(cx) {
@@ -772,13 +791,13 @@ export default class Workstreams extends View {
   }
 
   status(t, state) {
-    return div().flex_none().text_size(11).text_color(stateColor(t, state)).child(state ? `● ${statusWord(state)}` : "");
+    return div().flex_none().text_size(11).text_color(state === "offline" ? t.muted : stateColor(t, state)).child(state === "offline" ? "offline" : state ? `● ${statusWord(state)}` : "");
   }
   openDialog(menu, details = {}) {
     this.cancelDrag();
     const popup = ["add", "project", "space", "pull", "terminal"].includes(menu);
     const menuRows = popup ? WorkstreamDialog.prototype.menuItems.call({ menu, p: details, project: details.project }).length : 0;
-    const groups = groupSpaces(spaces(), this.notes, projectOverrides(), promotedProjects());
+    const groups = groupSpaces(spaces(), this.notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
     for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
       projects.push({ name: note.file, note });
@@ -790,7 +809,7 @@ export default class Workstreams extends View {
     const workstreams = groups.flatMap(group => {
       const main = mainItem(group);
       return treeOrder(group, new Set()).map(({ item }) => item === main
-        ? { space: item.space, group: group.name, main: true, label: group.name }
+        ? { space: workstreamTarget(item), group: group.name, main: true, label: group.name }
         : { space: workstreamTarget(item), group: group.name });
     });
     const currentProject = groups.find(group => (!details.space?.withoutSpace || !details.space.group || projectLabel(group.name) === projectLabel(details.space.group))
@@ -807,7 +826,7 @@ export default class Workstreams extends View {
       return;
     }
     const all = spaces(), current = all.find(space => space.id === focused()?.space) ?? all.find(space => space.active);
-    const group = groupSpaces(all, this.notes, projectOverrides(), promotedProjects()).find(group => group.items.some(item => item.space.id === current?.id));
+    const group = groupSpaces(all, this.notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots()).find(group => group.items.some(item => item.space.id === current?.id));
     if (command === "new") this.openDialog("new");
     else if (current) {
       const item = group?.items.find(item => item.space.id === current.id);
@@ -848,7 +867,7 @@ export default class Workstreams extends View {
   // Each task is its own row, so a task moves alone.
   topBlock(group, space = null) {
     if (group.tasks) return space ? { machine: space.machine ?? null, anchor: space.id, ids: [space.id] } : null;
-    const anchor = (mainItem(group) ?? group.items[0])?.space;
+    const anchor = mainItem(group)?.space ?? group.items[0]?.space;
     if (!anchor) return null;
     const machine = anchor.machine ?? null;
     const ids = [];
@@ -1014,6 +1033,7 @@ export default class Workstreams extends View {
       this.openDialog("terminal-destination", { terminal: drag.terminal, destination: destination.space, position });
     } else if (target.space) {
       if (target.space.withoutSpace) {
+        if (target.space.offline) return;
         this.openDialog("terminal-destination", { terminal: drag.terminal, destination: { ...target.space, machine: source.machine } });
       } else {
         const destination = all.find(space => space.id === target.space.id);
@@ -1075,14 +1095,14 @@ export default class Workstreams extends View {
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        this.spaceMenu(entry, project);
+        this.spaceMenu(entry, project, null, group.tasks);
       });
   }
 
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
-  spaceMenu(entry, project, goTo = null) {
+  spaceMenu(entry, project, goTo = null, isTask = false) {
     const space = workstreamTarget(entry.item);
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, ...(goTo ? { goTo } : {}) });
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
@@ -1310,7 +1330,7 @@ export default class Workstreams extends View {
       .on_mouse_down("left", () => { this.suppressClick = false; })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        if (entry) this.spaceMenu(entry, group.tasks ? null : project, { label: group.tasks ? "Go to task" : "Go to project", id: space.id });
+        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks);
         else this.openDialog("project", { project });
       })
       .on_click(() => this.terminalClick(() => this.togglePrsFold(key)))
@@ -1354,7 +1374,15 @@ export default class Workstreams extends View {
     if (this.dialog) return this.dialog.render(cx);
     const revision = shared("workstreams.registryRevision");
     if (!checking() && revision !== this.registryRevision) { this.registryRevision = revision; this.scanRegistry(cx); }
-    const t = theme(), ss = spaces(), all = terminals(), ps = panes();
+    const t = theme(), layouts = machines(), allSpaces = spaces(), all = terminals(), ps = panes();
+    const unavailable = new Set(layouts.filter(machine => machine.layout === "unavailable").map(machine => machine.name ?? null));
+    const deleting = new Set(shared("workstreams.deleting") ?? []), present = new Set(allSpaces.map(space => space.id));
+    const closing = shared("workstreams.deleting") ?? [];
+    if (!checking() && closing.length) {
+      const remaining = closing.filter(id => present.has(id));
+      if (remaining.length !== closing.length) setShared("workstreams.deleting", remaining);
+    }
+    const ss = allSpaces.filter(space => !deleting.has(space.id) && !unavailable.has(space.machine ?? null));
     const tabMachines = new Map(ss.flatMap(space => (space.tabs ?? []).map(tab => [tab.id, space.machine])));
     const tabSpaces = new Map(ss.flatMap(space => (space.tabs ?? []).map(tab => [tab.id, space])));
     const paneBranches = new Map();
@@ -1396,13 +1424,34 @@ export default class Workstreams extends View {
     const folded = foldKeys(shared("workstreams.collapsed")), expanded = foldKeys(shared("workstreams.expanded"));
     if (!checking()) reconcilePendingProjects(ss);
     const overrides = projectOverrides();
-    const layouts = machines();
+    const availableMachines = new Set(ss.map(space => space.machine ?? null));
+    const layoutByMachine = new Map(layouts.map(machine => [machine.name ?? null, machine.layout]));
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) {
       const ids = new Set(ss.map(space => space.id));
-      const entries = Object.entries(overrides).filter(([id]) => ids.has(id));
+      const entries = Object.entries(overrides).filter(([id]) => {
+        if (ids.has(id)) return true;
+        const slash = id.indexOf("/"), machine = slash < 0 ? null : id.slice(0, slash);
+        return !availableMachines.has(machine);
+      });
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
-    const groups = groupSpaces(ss, this.notes, overrides, promotedProjects());
+    const known = knownWorkstreams(), provisional = Object.entries(known).filter(([, record]) => record.tentative);
+    if (!checking() && this.registryReady && provisional.length) {
+      const listed = new Set(ss.map(space => knownKey(space.machine, space.name)));
+      const missing = provisional.filter(([key]) => !listed.has(key)).map(([key, record]) => ({ id: `provisional:${key}`, name: record.name, machine: record.machine, tabs: [] }));
+      reconcileTentative(groupSpaces([...ss, ...missing], this.notes, overrides, promotedProjects(), {}, taskRoots()));
+    }
+    const groups = groupSpaces(ss, this.notes, overrides, promotedProjects(), knownWorkstreams(), taskRoots());
+    const blockedNames = new Set(Object.values(pendingRenames(allSpaces)).flatMap(request => request.oldKeys ?? []));
+    if (!checking()) rememberWorkstreams(groups, blockedNames, this.registryReady);
+    for (const group of groups) {
+      const visit = node => {
+        const item = node.item, machine = item.space?.machine ?? item.machine ?? null;
+        item.offline = layoutByMachine.get(machine) === "unavailable" || (machine !== null && (layoutByMachine.get(machine) !== "ready" || !availableMachines.has(machine)));
+        for (const child of node.children) visit(child);
+      };
+      for (const node of spaceTree(group)) visit(node);
+    }
     if (!checking() && layouts.length && layouts.every(machine => machine.layout === "ready")) this.promote(groups, ss, cx);
     if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
@@ -1413,8 +1462,8 @@ export default class Workstreams extends View {
       if (Object.values(pullOverrides).some(placement => placement?.space)) for (const group of groups) {
         const visit = node => {
           const item = node.item;
-          const identity = workstreamKey({ space: null, name: workstreamName(item), group: group.name });
-          const target = { id: item.space?.id ?? identity, name: workstreamName(item), group: group.name };
+          const identity = workstreamKey({ space: null, name: workstreamName(item), group: group.name, machine: item.space?.machine ?? item.machine ?? null });
+          const target = { id: item.space?.id ?? identity, name: workstreamName(item), group: group.name, machine: item.space?.machine ?? item.machine ?? null };
           bySpace.set(target.id, target);
           byWorkstream.set(identity, byWorkstream.has(identity) ? null : target);
           for (const child of node.children) visit(child);
@@ -1425,12 +1474,12 @@ export default class Workstreams extends View {
       for (const [key, placement] of Object.entries(pullOverrides)) {
         if (!placement?.space) continue;
         const remembered = placement.workstream;
-        const identity = remembered && workstreamKey({ space: null, name: remembered.name, group: remembered.group });
+        const identity = remembered && workstreamKey({ space: null, name: remembered.name, group: remembered.group, machine: remembered.machine });
         const target = bySpace.get(placement.space) ?? (identity && byWorkstream.get(identity));
         if (!target) continue;
-        if (placement.space !== target.id || remembered?.name !== target.name || remembered?.group !== target.group) {
+        if (placement.space !== target.id || remembered?.name !== target.name || remembered?.group !== target.group || (remembered?.machine ?? null) !== target.machine) {
           if (reconciled === pullOverrides) reconciled = { ...pullOverrides };
-          reconciled[key] = { ...placement, space: target.id, workstream: { name: target.name, group: target.group } };
+          reconciled[key] = { ...placement, space: target.id, workstream: { name: target.name, group: target.group, machine: target.machine } };
         }
       }
       const entries = prunePullOverrides(reconciled, new Set(bySpace.keys()), ready, key => {
@@ -1517,7 +1566,7 @@ export default class Workstreams extends View {
       // Projects draws none; it still places them, for the badge and No workstream.
       const section = [], nested = [], counts = { open: 0, you: 0 };
       const head = group.tasks ? entries.find(entry => entry.depth === 0) : main && entries.find(entry => entry.item === main);
-      const groupKey = head ? `space:${head.item.space.id}` : projectLabel(group.name);
+      const groupKey = head ? workstreamKey(head.item) : projectLabel(group.name);
       // See PRs: a project filter keeps the whole group; a space filter keeps that space and what's nested under it.
       const groupShown = !filter || (Boolean(filter.project) && !group.tasks && projectLabel(group.name) === projectLabel(filter.project));
       let listed = false, filterDepth = null;
@@ -1563,7 +1612,7 @@ export default class Workstreams extends View {
         snapshot.workstreams.push({
           space: item.space?.id ?? null, name: workstreamName(item), label: depth === 0 ? (group.tasks ? workstreamName(item) : group.name) : item.label,
           project: project?.name ?? null, parent: entry.parent ? workstreamName(entry.parent.item) : null, machine: item.space?.machine ?? item.machine ?? null,
-          status: treeStatus(entry, bySpace), note: item.note?.path ?? null,
+          offline: Boolean(item.offline), status: treeStatus(entry, bySpace), note: item.note?.path ?? null,
           agents: members.map(agent => {
             const terminal = terminalByAddress.get(agent.address);
             return { address: agent.address, label: this.agentLabel(agent, terminal), status: agent.status, glance: publishedGlance(terminal) ?? this.glances?.[agent.address]?.line ?? "" };
@@ -1585,7 +1634,7 @@ export default class Workstreams extends View {
           continue;
         }
         if (hidden) continue;
-        const state = treeStatus(entry, bySpace, closed && entry.children.length > 0);
+        const state = item.offline ? "offline" : treeStatus(entry, bySpace, closed && entry.children.length > 0);
         if (rail) {
           const space = workstreamTarget(item), key = depth === 0 && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
           const label = depth === 0 ? (group.tasks ? space.name : group.name) : item.label;
@@ -1596,7 +1645,7 @@ export default class Workstreams extends View {
             .on_click(() => this.terminalClick(() => space.withoutSpace ? this.setFold(key, !closed) : run("space.select", { id: space.id })))
             .child(this.chevron(key, closed, entry.children.length > 0))
             .child(div().text_color(t.muted).child(emoji ?? (space.withoutSpace ? [...label][0] ?? "" : String(space.index))))
-            .when(Boolean(state), el => el.child(div().text_color(stateColor(t, state)).text_size(10).child("●")));
+            .when(Boolean(state), el => el.child(div().text_color(state === "offline" ? t.muted : stateColor(t, state)).text_size(state === "offline" ? 8 : 10).child(state === "offline" ? "offline" : "●")));
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
             { key: workstreamKey(item), space, entry, group: group.tasks ? space.name : group.name, project, top: depth === 0 ? this.topBlock(group, space) : null })));
           if (closed && entry.children.length) continue;
