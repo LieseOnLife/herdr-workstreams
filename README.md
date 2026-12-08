@@ -119,7 +119,9 @@ To use them, clone Herdr's `main` layout (0.1.19 or later) and make four edits:
 
 A sidebar around 268–300 px wide works well.
 
-`workstreams-tabs` and `workstreams-pane` are clones of Herdr's `sheet-tabs` and `sheet-pane` (0.1.19). Both give an agent that needs you, by the sidebar's rule, the same mark Herdr gives an agent with an open question: the pink tab dot and the **Needs you** pill; an urgent one gets a red **Needs you now** pill. The tab bar also drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it. Clones don't get Herdr's updates, so re-clone them when `sheet-tabs` or `sheet-pane` changes.
+`workstreams-tabs` is a clone of Herdr's `sheet-tabs` (0.1.21), and `workstreams-pane` is a clone of `sheet-pane` (0.1.19). Both give an agent that needs you, by the sidebar's rule, the same mark Herdr gives an agent with an open question: the pink tab dot and the **Needs you** pill; an urgent one gets a red **Needs you now** pill. The tab bar also drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it. Clones don't get Herdr's updates, so re-clone them when `sheet-tabs` or `sheet-pane` changes.
+
+When tabs overflow, the counts at either end list the hidden tabs; click one to jump to it.
 
 ## Move windows
 
