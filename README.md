@@ -51,6 +51,10 @@ Each agent shows one status. A workstream with no tabs always shows the most urg
 
 The Dock badge counts the agents that need you (now or otherwise), but not checked asks, plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
 
+## Filter by status
+
+In Projects, click the status chips under the tabs to show matching workstreams; select several to combine them, or **All** to clear the filter. **Needs you** includes urgent asks. Counts are agents, not workstreams. Ancestors stay visible but dim when they don't match; folded rows can match their rollup. Click **N more** to show the other agents and shells in one workstream. Offline workstreams don't match. The selection is remembered, including in the rail, and doesn't affect the PRs tab or `herdr-workstreams ls`.
+
 ## Knowing when an agent needs you
 
 Herdr only marks an agent as waiting while a question form is open. Agents that ask in the text of a reply look done. So the sidebar also shows **needs you** when an agent's glance:

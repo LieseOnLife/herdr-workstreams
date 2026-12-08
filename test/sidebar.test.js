@@ -31,7 +31,7 @@ const modules = {
     export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => state().focus ?? null, home = () => '/home', layout = () => state().layout ?? null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => state().panes ?? [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
     export const settings = () => state().settings ?? { zoom: 1 };
-    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => Object.hasOwn(state(), 'window') ? state().window : ({ active: true });
+    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground', muted: 'muted', dim: 'dim' }), window = () => Object.hasOwn(state(), 'window') ? state().window : ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
     export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async path => state().read ? state().read(path) : null, writeTextFile = async (...args) => state().write ? state().write(...args) : null;
@@ -2706,4 +2706,171 @@ test('checked and marked-done urgent asks do not toast again on sidebar restart'
     renderFixture(view, state);
     assert.equal(state.notifications.length, 1);
   }
+});
+
+function statusFilterFixture() {
+  const spaces = [
+    { id: 'parent', name: 'P: folder', machine: null, tabs: [{ id: 'tp' }] },
+    { id: 'child', name: 'P: folder: child', machine: null, tabs: [{ id: 'tc' }] },
+    { id: 'sibling', name: 'P: sibling', machine: null, tabs: [{ id: 'ts' }] },
+    { id: 'q', name: 'Q', machine: null, tabs: [{ id: 'tq' }] },
+    { id: 'other', name: 'Q: other', machine: null, tabs: [{ id: 'to' }] },
+    { id: 'task', name: 'Task', machine: null, tabs: [{ id: 'tt' }] },
+    { id: 'ws/remote', name: 'P: remote', machine: 'ws', tabs: [{ id: 'tr' }] },
+  ];
+  const { state, view } = fixture(spaces);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  state.agents = [
+    { address: 'working', space: 'parent', tab: 'tp', pane: 'pp', status: 'working' },
+    { address: 'blocked', space: 'child', tab: 'tc', pane: 'pc', status: 'blocked' },
+    { address: 'idle', space: 'child', tab: 'tc', pane: 'pi', status: 'idle' },
+    { address: 'done', space: 'sibling', tab: 'ts', pane: 'pd', status: 'done' },
+    { address: 'checked', space: 'q', tab: 'tq', pane: 'pq', status: 'blocked', since: 1 },
+    { address: 'other-idle', space: 'other', tab: 'to', pane: 'po', status: 'idle' },
+    { address: 'urgent', space: 'task', tab: 'tt', pane: 'pt', status: 'done' },
+    { address: 'ws/offline', space: 'ws/remote', tab: 'tr', pane: 'pr', status: 'blocked' },
+  ];
+  state.terminals = state.agents.map(agent => ({ address: agent.address, labels: agent.address === 'urgent' ? { 'workstreams.glance': '🚨 urgent: help' } : {} }));
+  state.terminals.push({ address: 'shell', labels: {} });
+  state.panes = [{ terminal: 'shell', tab: 'tc', pane: 'ps', name: 'shell' }];
+  state.shared['workstreams.acks'] = { checked: { kind: 'checked', token: ackToken(state.agents[4], state.terminals[4]) } };
+  renderFixture(view, state);
+  state.spaces = spaces.filter(space => space.id !== 'ws/remote');
+  state.machines[1].layout = 'unavailable';
+  return { state, view, render: width => renderFixture(view, state, width) };
+}
+
+test('status chips count online orchestrators, toggle together, and survive a restart', () => {
+  const { state, view, render } = statusFilterFixture();
+  let root = render();
+  for (const [key, text] of Object.entries({ all: 'All 7', blocked: 'Needs you 2', checked: 'Checked 1', done: 'Done 1', working: 'Working 1', idle: 'Idle 2' })) {
+    const chip = findElement(root, `status-filter-${key}`);
+    assert.equal(textContent(chip), text);
+    assert.equal(chip.id, `status-filter-${key}`);
+  }
+  findElement(root, 'status-filter-blocked').handlers.on_click({}, cx);
+  root = render();
+  assert.deepEqual(state.shared['workstreams.statusFilter'], ['blocked']);
+  assert.deepEqual(findElement(root, 'status-filter-blocked').styles.bg, ['selected']);
+  assert.ok(findElement(root, 'space-child'));
+  assert.ok(findElement(root, 'space-task'));
+  assert.equal(findElement(root, 'space-sibling'), null);
+  assert.equal(findElement(root, 'space-q'), null);
+  assert.deepEqual(findElement(root, 'space-parent').styles.opacity, [0.5]);
+  assert.deepEqual(findElement(root, 'project-name-P').styles.opacity, [0.5]);
+  assert.equal(findElement(root, 'agent-idle'), null);
+  assert.equal(findElement(root, 'terminal-shell'), null);
+  assert.equal(textContent(findElement(root, 'status-more-child')), '1 more');
+  const offline = JSON.parse(view.snapshot).workstreams.find(item => item.name === 'P: remote');
+  assert.equal(offline.offline, true);
+  assert.equal(findElement(root, `space-${workstreamKey({ space: null, group: 'P', name: 'P: remote', machine: 'ws' })}`), null);
+  findElement(root, 'status-filter-done').handlers.on_click({}, cx);
+  root = render();
+  assert.ok(findElement(root, 'space-sibling'));
+  assert.deepEqual(JSON.parse(view.snapshot).statusFilter, ['blocked', 'done']);
+  assert.equal(JSON.parse(view.snapshot).workstreams.length, 7, 'snapshot keeps unfiltered workstreams');
+  const saved = JSON.parse(JSON.stringify(state.shared));
+  const restarted = fixture(state.spaces);
+  restarted.state.shared = saved;
+  restarted.state.agents = state.agents;
+  restarted.state.terminals = state.terminals;
+  restarted.state.panes = state.panes;
+  restarted.state.machines = state.machines;
+  root = renderFixture(restarted.view, restarted.state);
+  assert.deepEqual(JSON.parse(restarted.view.snapshot).statusFilter, ['blocked', 'done']);
+  assert.ok(findElement(root, 'space-child'));
+  assert.ok(findElement(root, 'space-sibling'));
+  findElement(root, 'status-filter-all').handlers.on_click({}, cx);
+  root = renderFixture(restarted.view, restarted.state);
+  assert.deepEqual(restarted.state.shared['workstreams.statusFilter'], []);
+  assert.deepEqual(findElement(root, 'status-filter-all').styles.bg, ['selected']);
+  assert.ok(findElement(root, 'space-q'));
+});
+
+test('more reveals only that workstream and changing filters resets the reveal', () => {
+  const { state, render } = statusFilterFixture();
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  let root = render();
+  assert.ok(findElement(root, 'agent-blocked'));
+  findElement(root, 'status-more-child').handlers.on_click({}, cx);
+  root = render();
+  assert.ok(findElement(root, 'agent-idle'));
+  assert.ok(findElement(root, 'terminal-shell'));
+  assert.equal(findElement(root, 'status-more-child'), null);
+  assert.deepEqual(state.shared['workstreams.statusFilter'], ['blocked']);
+  assert.equal(findElement(root, 'space-q'), null);
+  findElement(root, 'status-filter-done').handlers.on_click({}, cx);
+  root = render();
+  assert.equal(findElement(root, 'agent-idle'), null);
+  assert.ok(findElement(root, 'status-more-child'));
+});
+
+test('a folded folder matches its rollup; the rail applies the filter without chips', () => {
+  const { state, render } = statusFilterFixture();
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  state.shared['workstreams.collapsed'] = ['space:parent'];
+  let root = render();
+  assert.ok(findElement(root, 'space-parent'));
+  assert.equal(findElement(root, 'space-parent').styles.opacity, undefined);
+  assert.equal(findElement(root, 'space-child'), null);
+  root = render(100);
+  assert.equal(findElement(root, 'status-filters'), null);
+  assert.ok(findElement(root, 'space-parent'));
+  assert.equal(findElement(root, 'space-q'), null);
+  assert.equal(findElement(root, 'space-child'), null);
+});
+
+test('a zero-count filter remains clickable and offers Show all when nothing matches', () => {
+  const { state, render } = statusFilterFixture();
+  state.agents = [];
+  let root = render();
+  const chip = findElement(root, 'status-filter-checked');
+  assert.equal(textContent(chip), 'Checked 0');
+  assert.deepEqual(chip.styles.text_color, ['dim']);
+  chip.handlers.on_click({}, cx);
+  root = render();
+  assert.match(textContent(findElement(root, 'status-empty')), /No workstreams match/);
+  findElement(root, 'status-show-all').handlers.on_click({}, cx);
+  assert.deepEqual(state.shared['workstreams.statusFilter'], []);
+  assert.ok(findElement(render(), 'space-parent'));
+});
+
+test('the status filter does not alter the PRs tab', () => {
+  const { state, render } = filterFixture();
+  let root = render();
+  const ids = listIds(root), text = textContent(findElement(root, 'workstream-list'));
+  state.shared['workstreams.statusFilter'] = ['checked'];
+  root = render();
+  assert.equal(findElement(root, 'status-filters'), null);
+  assert.deepEqual(listIds(root), ids);
+  assert.equal(textContent(findElement(root, 'workstream-list')), text);
+});
+
+test('a spaceless ancestor is dimmed when open and matches its rollup when folded', () => {
+  const { state, view } = fixture([
+    { id: 'leaf', name: 'P: folder: leaf', machine: null, tabs: [{ id: 'tab' }] },
+    { id: 'sibling', name: 'P: sibling', machine: null, tabs: [] },
+  ]);
+  state.agents = [{ address: 't', space: 'leaf', tab: 'tab', pane: 'pane', status: 'blocked' }];
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  const key = derivedKey('P', 'P: folder');
+  let root = renderFixture(view, state);
+  assert.deepEqual(findElement(root, `space-${key}`).styles.opacity, [0.5]);
+  assert.ok(findElement(root, 'space-leaf'));
+  state.shared['workstreams.collapsed'] = [key];
+  root = renderFixture(view, state);
+  assert.equal(findElement(root, `space-${key}`).styles.opacity, undefined);
+  assert.equal(findElement(root, 'space-leaf'), null);
+});
+
+test('the rail can reveal the other agents of a filtered workstream', () => {
+  const { state, render } = statusFilterFixture();
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  let root = render(100);
+  assert.ok(findElement(root, 'agent-blocked'));
+  assert.equal(findElement(root, 'agent-idle'), null);
+  findElement(root, 'status-more-child').handlers.on_click({}, cx);
+  root = render(100);
+  assert.ok(findElement(root, 'agent-idle'));
+  assert.ok(findElement(root, 'terminal-shell'));
 });

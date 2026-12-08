@@ -35,6 +35,9 @@ const statusWord = state => state === "urgent" ? "needs you now" : state === "bl
 // Urgent has no theme color of its own: it borrows the theme's red.
 const stateColor = (t, state) => state === "urgent" ? t.ansi1 ?? t.blocked ?? t.dim : state === "checked" ? t.ansi6 ?? t.muted ?? t.dim : t[state] ?? t.dim;
 const stronger = (a, b) => (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
+const STATUS_FILTERS = [["blocked", "Needs you"], ["checked", "Checked"], ["done", "Done"], ["working", "Working"], ["idle", "Idle"]];
+const filterStatus = status => status === "urgent" ? "blocked" : status;
+const statusSelection = value => Array.isArray(value) ? STATUS_FILTERS.map(([key]) => key).filter(key => value.includes(key)) : [];
 const expandHome = path => path === "~" ? home() : path.startsWith("~/") ? home() + path.slice(1) : path;
 // Tokens stay in the subprocess environment, not in arguments or files.
 const FETCH_LOGIN = String.raw`
@@ -1121,7 +1124,7 @@ export default class Workstreams extends View {
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
   // Clicking a folded row's title opens it; leaving it changes nothing.
-  spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0) {
+  spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0, dimmed = false) {
     const { item, depth, closed } = entry, space = workstreamTarget(item);
     const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
@@ -1129,6 +1132,7 @@ export default class Workstreams extends View {
     const row = h_flex().id(`space-${rowId(item)}`).h(top ? 45 : 30).pl(top ? 8 : 8 + 12 * depth).pr(8).gap(6).flex_none().items_center().rounded(8).cursor_pointer()
       .when(top, el => el.pt(4).text_size(20).line_height("26px").font_black().text_color(t.accent))
       .when(!top, el => el.text_size(15).font_bold().text_color(t.ansi5 ?? t.accent))
+      .when(dimmed, el => el.opacity(0.5))
       .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
       .tooltip(`${space.name}${item.moved ? " · moved" : ""}`)
       .on_click(() => this.terminalClick(() => {
@@ -1566,6 +1570,37 @@ export default class Workstreams extends View {
       }
       groupStatuses.set(group, groupStatus);
     }
+    const selection = statusSelection(shared("workstreams.statusFilter")), selectedStatuses = new Set(selection);
+    const selectionKey = selection.join(",");
+    if (this.statusSelectionKey !== selectionKey) { this.statusSelectionKey = selectionKey; this.statusRevealed = new Set(); }
+    const statusActive = selection.length > 0;
+    const counts = { all: 0, blocked: 0, checked: 0, done: 0, working: 0, idle: 0 };
+    const filteredAgents = new Map();
+    for (const space of ss) {
+      const matching = [];
+      for (const agent of bySpace.get(space.id) ?? []) {
+        const status = filterStatus(agent.status);
+        if (Object.hasOwn(counts, status) && status !== "all") { counts[status]++; counts.all++; }
+        if (selectedStatuses.has(status)) matching.push(agent);
+      }
+      filteredAgents.set(space.id, matching);
+    }
+    // A bottom-up pass retains matching rows and their ancestors without scanning subtrees per row.
+    const statusMatches = new Map(), statusBranches = new Set(), statusGroups = new Set();
+    if (statusActive) for (const group of orderedGroups) {
+      const entries = orders.get(group);
+      for (let index = entries.length - 1; index >= 0; index--) {
+        const entry = entries[index], item = entry.item, rollup = rollups.get(item);
+        const match = !item.offline && (selectedStatuses.has(filterStatus(rollup?.own))
+          || (entry.closed && selectedStatuses.has(filterStatus(rollup?.subtree))));
+        statusMatches.set(item, match);
+        if (match || statusBranches.has(item)) {
+          statusBranches.add(item);
+          statusGroups.add(group);
+          if (entry.parent) statusBranches.add(entry.parent.item);
+        }
+      }
+    }
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     // The rail has no room for tabs, so it always shows Projects.
     const prsTab = !rail && shared("workstreams.tab") === "prs";
@@ -1604,7 +1639,7 @@ export default class Workstreams extends View {
       rows.push(div().id("drop-line").h(2).flex_none().rounded(1).bg(t.accent).when(rail, el => el.mx(8)));
       pending = null;
     };
-    const snapshot = { workstreams: [], projects: [] };
+    const snapshot = { statusFilter: selection, workstreams: [], projects: [] };
     // The PRs tab folds on its own key, so folding in one tab leaves the other alone.
     const prsFolded = foldKeys(shared("workstreams.prsCollapsed"));
     // See PRs narrows the PRs tab to one project, or to one space and what's nested under it.
@@ -1638,10 +1673,15 @@ export default class Workstreams extends View {
       if (project && !main) {
         // Projects draws no PRs but still owns the badge and nudges, so every row refreshes.
         const closed = folded.has(projectLabel(group.name)), fresh = visible;
-        if (!prsTab && (!rail || entries.length)) rows.push(this.projectRow(group, closed, t, rail, groupStatuses.get(group)));
-        if (after === `group:${group.name}`) pending = 0;
+        const showGroup = !statusActive || statusGroups.has(group);
+        if (!prsTab && showGroup && (!rail || entries.length)) {
+          const header = this.projectRow(group, closed, t, rail, groupStatuses.get(group));
+          if (statusActive && !(closed && selectedStatuses.has(filterStatus(groupStatuses.get(group))))) header.opacity(0.5);
+          rows.push(header);
+        }
+        if (after === `group:${group.name}` && showGroup) pending = 0;
         const pulls = [], tickets = [];
-        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !prsTab && !rail && !closed, !prsTab && !rail && !closed, 0, tickets));
+        rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !prsTab && !rail && !closed && showGroup, !prsTab && !rail && !closed && showGroup, 0, tickets));
         const found = this.pullRows(group.projectNote ? { note: group.projectNote } : null, [], t, fresh, needsYou, prsTab && groupShown, allLocations, orchestrators, all, project, pullOverrides, 0, pulls);
         section.push(...found);
         listed = found.length > 0;
@@ -1672,7 +1712,8 @@ export default class Workstreams extends View {
         collectPlaced(pulls);
         collectPlaced(projectPulls);
         if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
-        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed, !prsTab && !rail && !hidden, depth, tickets);
+        const rowShown = !statusActive || statusBranches.has(item);
+        const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed && rowShown, !prsTab && !rail && !hidden && rowShown, depth, tickets);
         const members = bySpace.get(item.space?.id) ?? [], shells = shellsBySpace.get(item.space?.id) ?? [];
         const rowStatus = project && depth === 0 ? groupStatuses.get(group)
           : !item.space || !item.space.tabs?.length || (closed && entry.children.length) ? rollups.get(item)?.subtree ?? null : rollups.get(item)?.own ?? null;
@@ -1700,13 +1741,25 @@ export default class Workstreams extends View {
           else nested.push({ entry, found, own: tally(pulls) });
           continue;
         }
-        if (hidden) continue;
+        if (hidden || !rowShown) continue;
+        const rowKey = workstreamKey(item), revealed = statusActive && this.statusRevealed.has(rowKey);
+        const shownMembers = statusActive && !revealed ? filteredAgents.get(item.space?.id) ?? [] : members;
+        const shownShells = statusActive && !revealed ? [] : shells;
+        const more = statusActive && !revealed ? members.length - shownMembers.length : 0;
+        const moreRow = () => div().id(`status-more-${rowId(item)}`).pl(rail ? 0 : 28 + 12 * depth).pr(rail ? 0 : 8).py(3).flex_none().text_size(rail ? 9 : 11).text_color(t.dim)
+          .cursor_pointer().hover(s => s.text_color(t.foreground)).tooltip("Show all agents and shells in this workstream")
+          .on_click((_event, cx) => {
+            this.statusRevealed.add(rowKey);
+            if (closed) this.setFold(depth === 0 && !group.tasks ? projectLabel(group.name) : rowKey, false, entry.children.length === 0);
+            cx?.notify();
+          }).child(`${more} more`);
         const state = item.offline ? "offline" : rowStatus;
         if (rail) {
           const space = workstreamTarget(item), key = depth === 0 && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
           const label = depth === 0 ? (group.tasks ? space.name : group.name) : item.label;
           const emoji = EMOJI.exec(label)?.[0];
           const row = h_flex().id(`space-${rowId(item)}`).w(48).h(28).gap(2).items_center().justify_center().rounded(6).cursor_pointer()
+            .when(statusActive && !statusMatches.get(item), el => el.opacity(0.5))
             .when(space.active, el => el.bg(t.selected)).when(!space.active, el => el.hover(s => s.bg(t.hover)))
             .tooltip(`${space.name}${state ? ` · ${statusWord(state)}` : ""}${item.moved ? " · moved" : ""}`)
             .on_click(() => this.terminalClick(() => space.withoutSpace ? this.setFold(key, !closed) : run("space.select", { id: space.id })))
@@ -1715,8 +1768,8 @@ export default class Workstreams extends View {
             .when(Boolean(state), el => el.child(div().text_color(state === "offline" ? t.muted : stateColor(t, state)).text_size(state === "offline" ? 8 : 10).child(state === "offline" ? "offline" : "●")));
           rows.push(h_flex().justify_center().flex_none().child(this.dropTarget(this.spaceControls(row, entry, group, depth === 0 && project ? project : null, label),
             { key: workstreamKey(item), space, entry, group: group.tasks ? space.name : group.name, project, top: depth === 0 ? this.topBlock(group, space) : null })));
-          if (closed && entry.children.length) continue;
-          for (const agent of members) {
+          if (closed && entry.children.length && !statusActive) continue;
+          for (const agent of shownMembers) {
             displayed.push(agent.address);
             const terminal = terminalByAddress.get(agent.address);
             const label = this.agentLabel(agent, terminal);
@@ -1727,17 +1780,18 @@ export default class Workstreams extends View {
               .child(div().max_w(18).truncate().text_size(10).text_color(t.muted).child(label))
               .child(div().text_size(10).text_color(stateColor(t, agent.status)).child("●")), agent.address, label)));
           }
-          for (const pane of shells) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
+          for (const pane of shownShells) rows.push(h_flex().justify_center().child(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, true)));
+          if (more) rows.push(h_flex().justify_center().flex_none().child(moreRow()));
           continue;
         }
         const solo = members.length === 1 ? members[0] : null;
         const foldable = entry.children.length > 0 || members.length > 1 || shells.length > 0 || ticketRows.length > 0;
-        rows.push(this.spaceRow(entry, group, project, state, t, foldable));
+        rows.push(this.spaceRow(entry, group, project, state, t, foldable, statusActive && !statusMatches.get(item)));
         const terminalRow = (row, address) => {
           rows.push(row);
           if (after === `terminal:${address}`) rows.push(div().id("drop-line").h(2).flex_none().rounded(1).bg(t.accent));
         };
-        if (closed && foldable) {
+        if (closed && foldable && (!statusActive || revealed)) {
           if (solo) {
             displayed.push(solo.address);
             if (visible) this.requestGlance(solo, terminalByAddress.get(solo.address), item.space.machine);
@@ -1757,6 +1811,8 @@ export default class Workstreams extends View {
           tabPanes.get(terminalEntry.tab).push(terminalEntry.pane);
         }
         for (const terminalEntry of terminalsInOrder) {
+          if (terminalEntry.agent && statusActive && !revealed && !selectedStatuses.has(filterStatus(terminalEntry.agent.status))) continue;
+          if (terminalEntry.shell && statusActive && !revealed) continue;
           const visiblePanes = tabPanes.get(terminalEntry.tab);
           if (terminalEntry.agent) {
             const agent = terminalEntry.agent;
@@ -1769,6 +1825,7 @@ export default class Workstreams extends View {
             terminalRow(this.shellRow(pane, terminalByAddress.get(pane.terminal), item.space, t, false, depth, visiblePanes), pane.terminal);
           }
         }
+        if (more) rows.push(moreRow());
         rows.push(...ticketRows);
       }
       flush();
@@ -1817,6 +1874,10 @@ export default class Workstreams extends View {
     if (inboxShown && !inboxClosed && searchError) rows.push(div().id("unfiled-error").pl(28).pr(8).pb(4).text_size(11).text_color(t.dim).truncate()
       .tooltip(searchError).child("GitHub PRs unavailable"));
     if (prsTab && !rows.length) rows.push(div().id("prs-empty").px(8).py(6).text_size(12).text_color(t.dim).child("No pull requests"));
+    if (!prsTab && statusActive && !statusGroups.size) rows.push(h_flex().id("status-empty").px(8).py(6).gap(6).flex_none().text_size(12).text_color(t.dim)
+      .child("No workstreams match")
+      .child(div().id("status-show-all").cursor_pointer().text_color(t.accent).hover(s => s.text_color(t.foreground))
+        .on_click((_event, cx) => { setShared("workstreams.statusFilter", []); cx?.notify(); }).child("Show all")));
     this.sidebarOrder = order;
     if (!checking()) this.snapshot = `${JSON.stringify(snapshot, null, 2)}\n`;
     const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
@@ -1836,6 +1897,17 @@ export default class Workstreams extends View {
           cx?.notify();
         }).child(text);
     };
+    const statusChip = (key, label, count) => {
+      const active = key === "all" ? !statusActive : selectedStatuses.has(key);
+      return div().id(`status-filter-${key}`).h(22).px(2).flex_none().flex().items_center().rounded(5).text_size(9.5)
+        .text_color(count ? (active ? t.foreground : t.muted) : t.dim).when(active, el => el.bg(t.selected))
+        .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_event, cx) => {
+          const current = statusSelection(shared("workstreams.statusFilter"));
+          setShared("workstreams.statusFilter", key === "all" ? [] : current.includes(key) ? current.filter(value => value !== key) : [...current, key]);
+          cx?.notify();
+        }).child(`${label} ${count}`);
+    };
     // Event positions and bounds are window px; layout lengths are divided by zoom.
     const zoom = Number(settings()?.zoom) || 1;
     return v_flex().id("root").relative().track_focus(this.dragHandle).size_full().min_h(0).bg(t.chrome).text_size(13)
@@ -1850,6 +1922,8 @@ export default class Workstreams extends View {
         .when(rail, el => el.justify_center())
         .child(button("github", rail ? "G" : "GitHub", "Open the GitHub popup (⌘G)", () => run("mod.open", { name: "github" })))
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
+      .when(!rail && !prsTab, el => el.child(h_flex().id("status-filters").h(24).mx(8).mb(3).gap(1).flex_none().items_center().overflow_x_scroll()
+        .child(statusChip("all", "All", counts.all)).children(STATUS_FILTERS.map(([key, label]) => statusChip(key, label, counts[key])))))
       .when(Boolean(filter), el => el.child(h_flex().id("prs-filter").h(28).mx(8).mb(4).px(8).gap(6).flex_none().items_center().rounded(6)
         .bg(t.raised).text_size(12).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(`PRs for ${filter?.space ? ss.find(space => space.id === filter.space)?.name : filter?.workstream ? orderedGroups.flatMap(group => orders.get(group)).find(entry => workstreamKey(entry.item) === filter.workstream)?.item.name : filter?.project}`))
