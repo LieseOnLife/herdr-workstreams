@@ -25,12 +25,13 @@ To see one workstream's PRs, right-click it (or its project) in Projects and cho
 
 **No workstream** at the bottom of the PRs tab is an inbox for your open PRs that aren't on a workstream or project yet. Right-click a row to file it; PRs not updated in more than 14 days sit in that repo's archive instead.
 
-Each agent shows one status. A space row shows the most urgent status of its own agents, and a folded row with workstreams under it shows the most urgent of all of them. Most urgent first:
+Each agent shows one status. A workstream with no tabs always shows the most urgent status under it; a folded row also includes its descendants. Project headers roll up their workstreams. Most urgent first:
 
 | Status | Means |
 |---|---|
 | ● needs you now | urgent: its glance starts with `🚨` or `❗`, or says `needs you now` |
 | ● needs you | waiting on you: an open question, or asks in its last reply |
+| ● checked | you've looked at the ask, but haven't answered it |
 | ● done | finished while you weren't looking |
 | ● working | busy |
 | ● idle | finished, and you've seen it |
@@ -48,7 +49,7 @@ Each agent shows one status. A space row shows the most urgent status of its own
 | ⛓ | waiting on the PR below |
 | · | open, with no review decision or no details fetched |
 
-The Dock badge counts the agents that need you (now or otherwise) plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
+The Dock badge counts the agents that need you (now or otherwise), but not checked asks, plus the PRs waiting on you. Narrower than 160 px, the sidebar becomes a rail of space numbers and status dots.
 
 ## Knowing when an agent needs you
 
@@ -57,7 +58,7 @@ Herdr only marks an agent as waiting while a question form is open. Agents that 
 - starts with `❓`: its last reply ended on a question or listed asks for you, e.g. `❓ Should guest checkout keep the old flow?` or `❓ 2 asks: …`
 - starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
-It stays pink after you look, until you answer. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
+Focusing an agent's pane marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to all agents under it. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
 
 A glance that starts with `🚨` or `❗`, or says `needs you now` (e.g. `🚨 urgent: prod creds expire in 10 min`), is **needs you now**: red, above needs you in every rollup, and it posts its own toast once per line, which opens the agent when clicked.
 

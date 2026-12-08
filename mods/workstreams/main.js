@@ -1,11 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
-import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, knownKey, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, treeStatus, workstreamKey, workstreamName } from "./registry.js";
-import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
+import { EMOJI, STATUS_RANK, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, knownKey, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, workstreamKey, workstreamName } from "./registry.js";
+import { ackToken, agentStatus, effectiveStatus, markable, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { knownWorkstreams, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, WorkstreamDialog } from "./interactions.js";
+import { knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
@@ -33,7 +33,8 @@ const spaceColor = id => shared("space.colors")?.[id]
 // Herdr's "blocked" means the agent is waiting on the person; say so.
 const statusWord = state => state === "urgent" ? "needs you now" : state === "blocked" ? "needs you" : state;
 // Urgent has no theme color of its own: it borrows the theme's red.
-const stateColor = (t, state) => state === "urgent" ? t.ansi1 ?? t.blocked ?? t.dim : t[state] ?? t.dim;
+const stateColor = (t, state) => state === "urgent" ? t.ansi1 ?? t.blocked ?? t.dim : state === "checked" ? t.ansi6 ?? t.muted ?? t.dim : t[state] ?? t.dim;
+const stronger = (a, b) => (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
 const expandHome = path => path === "~" ? home() : path.startsWith("~/") ? home() + path.slice(1) : path;
 // Tokens stay in the subprocess environment, not in arguments or files.
 const FETCH_LOGIN = String.raw`
@@ -202,6 +203,7 @@ export default class Workstreams extends View {
         const command = await nextCommand();
         if (command === "delete") { this.startDeleteRequests(cx); continue; }
         if (command === "execute-terminal-move") { this.startTerminalMoves(cx); continue; }
+        if (command === "mark-done") { const targets = shared("workstreams.markDone"); setShared("workstreams.markDone", []); if (Array.isArray(targets)) markAgentsDone(targets); continue; }
         if (["new", "rename", "link", "move-terminal"].includes(command)) this.command(command);
         else if (command === "next" || command === "prev") this.stepSpace(command === "next" ? 1 : -1);
       }
@@ -841,6 +843,16 @@ export default class Workstreams extends View {
   }
 
 
+  doneTargets(nodes) {
+    const result = [];
+    const visit = node => {
+      for (const agent of this.agentsBySpace?.get(node.item.space?.id) ?? []) if (markable(agent.status)) result.push(agent.address);
+      for (const child of node.children) visit(child);
+    };
+    for (const node of nodes) visit(node);
+    return result;
+  }
+
   terminalControls(element, address, label) {
     return element.when(this.drag?.moving && this.drag.terminal === address, el => el.opacity(0.5))
       .on_mouse_down("left", (event) => {
@@ -849,7 +861,8 @@ export default class Workstreams extends View {
         this.drag = { terminal: address, label, start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_event, cx) => {
         cx.stop_propagation();
-        this.openDialog("terminal", { terminal: address });
+        const agent = this.agentsByAddress?.get(address);
+        this.openDialog("terminal", { terminal: address, doneTargets: agent && markable(agent.status) ? [address] : [] });
       });
   }
 
@@ -1062,7 +1075,7 @@ export default class Workstreams extends View {
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none());
   }
 
-  projectRow(group, folded, t, rail = false) {
+  projectRow(group, folded, t, rail = false, state = null) {
     const key = projectLabel(group.name), dragKey = `group:${group.name}`, top = this.topBlock(group);
     const row = h_flex().id(`project-name-${group.name}`).flex_none().items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
       .when(rail, el => el.w(48).h(28).gap(2).justify_center().text_size(11))
@@ -1076,10 +1089,11 @@ export default class Workstreams extends View {
         this.drag = { key: dragKey, top, group: group.name, label: group.name, depth: 0,
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       })
-      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote } }); })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openDialog("project", { project: { name: group.name, note: group.projectNote }, doneTargets: this.doneTargets(spaceTree(group)) }); })
       .on_click(() => this.terminalClick(() => this.setFold(key, !folded)))
       .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(15).flex_none())
-      .child(div().min_w(0).truncate().when(!rail, el => el.flex_1()).child(rail ? [...key][0] ?? "" : group.name));
+      .child(div().min_w(0).truncate().when(!rail, el => el.flex_1()).child(rail ? [...key][0] ?? "" : group.name))
+      .when(Boolean(state), el => el.child(rail ? div().text_size(10).text_color(stateColor(t, state)).child("●") : this.status(t, state)));
     const target = this.dropTarget(row, { key: dragKey, group: group.name, top, project: { name: group.name, note: group.projectNote } });
     return rail ? h_flex().justify_center().flex_none().child(target) : target;
   }
@@ -1095,14 +1109,14 @@ export default class Workstreams extends View {
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        this.spaceMenu(entry, project, null, group.tasks);
+        this.spaceMenu(entry, project, null, group.tasks, project ? spaceTree(group) : [entry]);
       });
   }
 
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
-  spaceMenu(entry, project, goTo = null, isTask = false) {
+  spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry]) {
     const space = workstreamTarget(entry.item);
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, ...(goTo ? { goTo } : {}) });
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
@@ -1330,8 +1344,8 @@ export default class Workstreams extends View {
       .on_mouse_down("left", () => { this.suppressClick = false; })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks);
-        else this.openDialog("project", { project });
+        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks, group.tasks ? [entry] : spaceTree(group));
+        else this.openDialog("project", { project, doneTargets: this.doneTargets(spaceTree(group)) });
       })
       .on_click(() => this.terminalClick(() => this.togglePrsFold(key)))
       .child(svg(`mods/workspace-chrome/chevron-${closed ? "right" : "down"}.svg`).size(15).flex_none())
@@ -1401,8 +1415,38 @@ export default class Workstreams extends View {
     this.paneBranches = paneBranches;
     const terminalByAddress = new Map(all.map(terminal => [terminal.address, terminal]));
     const paneOrder = new Map(ps.map((pane, index) => [pane.pane, index]));
-    const orchestrators = agents().filter(agent => !terminalByAddress.get(agent.address)?.parent).map(agent => {
+    const rawAgents = agents(), agentByAddress = new Map(rawAgents.map(agent => [agent.address, agent]));
+    const savedAcks = shared("workstreams.acks") ?? {};
+    let acks = savedAcks;
+    const forgetAck = address => { if (acks === savedAcks) acks = { ...savedAcks }; delete acks[address]; };
+    const machineLayouts = new Map(layouts.map(machine => [machine.name ?? null, machine.layout]));
+    const listedMachines = new Set(allSpaces.map(space => space.machine ?? null));
+    for (const [address, ack] of Object.entries(savedAcks)) {
+      const agent = agentByAddress.get(address), terminal = terminalByAddress.get(address);
+      if (agent && (agent.status === "working" || (terminal && ack.token !== ackToken(agent, terminal)))) forgetAck(address);
+      else if (!agent && !terminal) {
+        const machine = address.includes("/") ? address.slice(0, address.indexOf("/")) : null;
+        if (machineLayouts.get(machine) === "ready" && (machine === null || listedMachines.has(machine))) forgetAck(address);
+      }
+    }
+    const focus = window()?.active === false ? null : focused();
+    const focusedTerminal = focus?.pane ? focus.terminal : null;
+    if (!checking() && focusedTerminal && focusedTerminal !== this.lastFocusedTerminal) {
+      const agent = agentByAddress.get(focusedTerminal), terminal = terminalByAddress.get(focusedTerminal);
+      const status = agent && effectiveStatus(agent, terminal, acks);
+      if (status === "urgent" || status === "blocked") {
+        if (acks === savedAcks) acks = { ...savedAcks };
+        acks[focusedTerminal] = { kind: "checked", token: ackToken(agent, terminal) };
+      }
+    }
+    this.lastFocusedTerminal = focusedTerminal;
+    if (!checking() && acks !== savedAcks) setShared("workstreams.acks", acks);
+    const rawOrchestrators = rawAgents.filter(agent => !terminalByAddress.get(agent.address)?.parent).map(agent => {
       const status = agentStatus(agent, terminalByAddress.get(agent.address));
+      return status === agent.status ? agent : { ...agent, status };
+    });
+    const orchestrators = rawAgents.filter(agent => !terminalByAddress.get(agent.address)?.parent).map(agent => {
+      const status = effectiveStatus(agent, terminalByAddress.get(agent.address), acks);
       return status === agent.status ? agent : { ...agent, status };
     });
     const bySpace = new Map();
@@ -1410,6 +1454,8 @@ export default class Workstreams extends View {
       if (!bySpace.has(agent.space)) bySpace.set(agent.space, []);
       bySpace.get(agent.space).push(agent);
     }
+    this.agentsBySpace = bySpace;
+    this.agentsByAddress = new Map(orchestrators.map(agent => [agent.address, agent]));
     const agentAddresses = new Set(orchestrators.map(agent => agent.address));
     const shellsBySpace = new Map();
     for (const pane of ps) {
@@ -1419,7 +1465,7 @@ export default class Workstreams extends View {
       shellsBySpace.get(space.id).push(pane);
     }
     const blocked = orchestrators.filter(agent => agent.status === "blocked" || agent.status === "urgent").length;
-    if (!checking()) this.announceUrgent(orchestrators, terminalByAddress);
+    if (!checking()) this.announceUrgent(rawOrchestrators, terminalByAddress);
     const needsYou = new Set();
     const folded = foldKeys(shared("workstreams.collapsed")), expanded = foldKeys(shared("workstreams.expanded"));
     if (!checking()) reconcilePendingProjects(ss);
@@ -1501,6 +1547,25 @@ export default class Workstreams extends View {
     }
     const orderedGroups = sortGroups(groups.flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]), ss);
     const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
+    // One bottom-up pass: folder and folded-row rollups never scan descendants per row.
+    const rollups = new Map(), groupStatuses = new Map();
+    for (const group of orderedGroups) {
+      const entries = orders.get(group);
+      let groupStatus = null;
+      for (let index = entries.length - 1; index >= 0; index--) {
+        const entry = entries[index], item = entry.item;
+        let own = null;
+        for (const agent of bySpace.get(item.space?.id) ?? []) own = stronger(own, agent.status);
+        const subtree = stronger(own, rollups.get(item)?.subtree ?? null);
+        rollups.set(item, { own, subtree });
+        groupStatus = stronger(groupStatus, own);
+        if (entry.parent) {
+          const parent = entry.parent.item, previous = rollups.get(parent)?.subtree ?? null;
+          rollups.set(parent, { subtree: stronger(previous, subtree) });
+        }
+      }
+      groupStatuses.set(group, groupStatus);
+    }
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     // The rail has no room for tabs, so it always shows Projects.
     const prsTab = !rail && shared("workstreams.tab") === "prs";
@@ -1530,7 +1595,7 @@ export default class Workstreams extends View {
       if (!locationsBySpace.has(space.id)) locationsBySpace.set(space.id, []);
       locationsBySpace.get(space.id).push(location);
     }
-    if (!checking() && this.nudgeAgents !== false) this.nudgeOwners(allLocations, orchestrators, all, cx);
+    if (!checking() && this.nudgeAgents !== false) this.nudgeOwners(allLocations, rawOrchestrators, all, cx);
     // An "after" drop lands below the target's whole block: draw its line where that block ends.
     const after = !prsTab && this.drag?.moving && this.hoveredDrop?.place === "after" && this.validDrop(this.hoveredDrop) ? this.hoveredDrop.key : null;
     let pending = null;
@@ -1573,7 +1638,7 @@ export default class Workstreams extends View {
       if (project && !main) {
         // Projects draws no PRs but still owns the badge and nudges, so every row refreshes.
         const closed = folded.has(projectLabel(group.name)), fresh = visible;
-        if (!prsTab && (!rail || entries.length)) rows.push(this.projectRow(group, closed, t, rail));
+        if (!prsTab && (!rail || entries.length)) rows.push(this.projectRow(group, closed, t, rail, groupStatuses.get(group)));
         if (after === `group:${group.name}`) pending = 0;
         const pulls = [], tickets = [];
         rows.push(...this.ticketRows([group.projectNote], `project-${group.name}`, t, visible && !prsTab && !rail && !closed, !prsTab && !rail && !closed, 0, tickets));
@@ -1609,10 +1674,12 @@ export default class Workstreams extends View {
         if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
         const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed, !prsTab && !rail && !hidden, depth, tickets);
         const members = bySpace.get(item.space?.id) ?? [], shells = shellsBySpace.get(item.space?.id) ?? [];
+        const rowStatus = project && depth === 0 ? groupStatuses.get(group)
+          : !item.space || !item.space.tabs?.length || (closed && entry.children.length) ? rollups.get(item)?.subtree ?? null : rollups.get(item)?.own ?? null;
         snapshot.workstreams.push({
           space: item.space?.id ?? null, name: workstreamName(item), label: depth === 0 ? (group.tasks ? workstreamName(item) : group.name) : item.label,
           project: project?.name ?? null, parent: entry.parent ? workstreamName(entry.parent.item) : null, machine: item.space?.machine ?? item.machine ?? null,
-          offline: Boolean(item.offline), status: treeStatus(entry, bySpace), note: item.note?.path ?? null,
+          offline: Boolean(item.offline), status: rowStatus, note: item.note?.path ?? null,
           agents: members.map(agent => {
             const terminal = terminalByAddress.get(agent.address);
             return { address: agent.address, label: this.agentLabel(agent, terminal), status: agent.status, glance: publishedGlance(terminal) ?? this.glances?.[agent.address]?.line ?? "" };
@@ -1634,7 +1701,7 @@ export default class Workstreams extends View {
           continue;
         }
         if (hidden) continue;
-        const state = item.offline ? "offline" : treeStatus(entry, bySpace, closed && entry.children.length > 0);
+        const state = item.offline ? "offline" : rowStatus;
         if (rail) {
           const space = workstreamTarget(item), key = depth === 0 && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
           const label = depth === 0 ? (group.tasks ? space.name : group.name) : item.label;

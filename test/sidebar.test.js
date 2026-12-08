@@ -28,7 +28,7 @@ const modules = {
   herdr: `
     const state = () => globalThis.__sidebarTest;
     export const layoutOptions = () => state().layoutOptions ?? {};
-    export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => null, home = () => '/home', layout = () => state().layout ?? null;
+    export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => state().focus ?? null, home = () => '/home', layout = () => state().layout ?? null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => state().panes ?? [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
     export const settings = () => state().settings ?? { zoom: 1 };
     export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground' }), window = () => state().window ?? ({ active: true });
@@ -48,6 +48,7 @@ registerHooks({ resolve(specifier, context, next) {
 const { default: Workstreams } = await import("../mods/workstreams/main.js");
 const { groupSpaces, treeOrder, workstreamKey } = await import("../mods/workstreams/registry.js");
 const { deleteWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { ackToken } = await import("../mods/workstreams/glance.js");
 const { div } = await import("gpui-kit");
 const theme = { selected: "selected", hover: "hover", accent: "accent", foreground: "foreground", dim: "dim", raised: "raised" };
 const derivedKey = (group, name) => workstreamKey({ space: null, group, name });
@@ -2482,4 +2483,179 @@ test('a filter for a removed space is ignored', t => {
   const root = render();
   assert.equal(findElement(root, 'prs-filter'), null);
   for (const id of ['pull-row-p-a/b-1', 'pull-row-c-a/b-2', 'pull-row-d-a/b-3', 'pull-row-s-a/b-4', 'pull-row-t-a/b-5', 'no-workstream']) assert.ok(findElement(root, id));
+});
+
+test('focusing an ask checks it, excludes it from the badge, and a new turn restores needs you', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  state.agents = [{ address: 't', space: 'a', pane: 'pane', tab: 'tab', status: 'done', since: 10, title: 'agent' }];
+  state.terminals = [{ address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } }];
+  renderFixture(view, state);
+  assert.equal(state.badge, '1');
+  state.focus = { terminal: 't', pane: 'pane' };
+  let root = renderFixture(view, state);
+  assert.equal(state.badge, '');
+  assert.match(textContent(findElement(root, 'space-a')), /● checked/);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].agents[0].status, 'checked');
+  assert.equal(state.shared['workstreams.acks'].t.kind, 'checked');
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].status, 'checked');
+  state.agents[0].since = 11;
+  root = renderFixture(view, state);
+  assert.equal(state.badge, '1');
+  assert.match(textContent(findElement(root, 'space-a')), /● needs you/);
+  assert.equal(state.shared['workstreams.acks'].t, undefined);
+  state.focus = null;
+  renderFixture(view, state);
+  state.focus = { terminal: 't', pane: 'pane' };
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].status, 'checked');
+  state.terminals[0].labels['workstreams.glance'] = '❓ A different question?';
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].status, 'blocked');
+});
+
+test('Mark done on an agent clears its current ask and not its next turn', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.agents = [{ address: 't', space: 'a', pane: 'pane', tab: 'tab', status: 'blocked', since: 10, title: 'agent' }];
+  state.terminals = [{ address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } }];
+  state.shared['workstreams.expanded'] = ['space:a'];
+  const root = renderFixture(view, state), row = findElement(root, 'agent-t');
+  assert.ok(row.id);
+  row.handlers.right({}, { stop_propagation() {} });
+  const props = state.overlays.at(-1).props;
+  assert.deepEqual(props.doneTargets, ['t']);
+  const dialog = { p: props, close() { this.closed = true; } };
+  assert.ok(WorkstreamDialog.prototype.menuItems.call({ menu: 'terminal', p: props }).some(item => item.action === 'mark-done'));
+  WorkstreamDialog.prototype.choose.call(dialog, 'mark-done', {});
+  assert.equal(dialog.closed, true);
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].agents[0].status, 'idle');
+  assert.equal(state.badge, '');
+  state.agents[0].since = 11;
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].agents[0].status, 'blocked');
+  assert.equal(state.badge, '1');
+});
+
+test('Mark done on a workstream covers nested agents but not siblings or working agents', () => {
+  const spaces = ['P', 'P: parent', 'P: parent: child', 'P: parent: child: grandchild', 'P: other'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [{ id: `tab${i}` }] }));
+  const { state, view } = fixture(spaces);
+  state.agents = [
+    { address: 'parent', space: '1', status: 'done', since: 1 },
+    { address: 'child', space: '2', status: 'blocked', since: 2 },
+    { address: 'working', space: '3', status: 'working', since: 3 },
+    { address: 'other', space: '4', status: 'blocked', since: 4 },
+  ];
+  state.terminals = state.agents.map(agent => ({ address: agent.address, labels: {} }));
+  const root = renderFixture(view, state), parent = findElement(root, 'space-1');
+  parent.handlers.right({}, { stop_propagation() {} });
+  const props = state.overlays.at(-1).props;
+  assert.deepEqual(props.doneTargets, ['parent', 'child']);
+  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'mark-done', {});
+  renderFixture(view, state);
+  const agents = JSON.parse(view.snapshot).workstreams.flatMap(item => item.agents);
+  assert.deepEqual(Object.fromEntries(agents.map(agent => [agent.address, agent.status])), { parent: 'idle', child: 'idle', working: 'working', other: 'blocked' });
+  state.agents[1].since++;
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams.flatMap(item => item.agents).find(agent => agent.address === 'child').status, 'blocked');
+});
+
+test('unfolded nested folders and project headers roll up in urgency order', () => {
+  const spaces = [
+    { id: 'folder', name: 'P: folder', machine: null, tabs: [] },
+    { id: 'a', name: 'P: folder: inner: a', machine: null, tabs: [{ id: 'ta' }] },
+    { id: 'b', name: 'P: folder: inner: b', machine: null, tabs: [{ id: 'tb' }] },
+    { id: 'c', name: 'P: folder: c', machine: null, tabs: [{ id: 'tc' }] },
+  ];
+  const { state, view } = fixture(spaces);
+  state.agents = [
+    { address: 'a', space: 'a', status: 'done', since: 1 },
+    { address: 'b', space: 'b', status: 'done', since: 2 },
+    { address: 'c', space: 'c', status: 'working', since: 3 },
+  ];
+  state.terminals = [{ address: 'a', labels: { 'workstreams.glance': '❓ First?' } }, { address: 'b', labels: {} }, { address: 'c', labels: {} }];
+  state.shared['workstreams.acks'] = { a: { kind: 'checked', token: ackToken(state.agents[0], state.terminals[0]) } };
+  let root = renderFixture(view, state);
+  const inner = `space-${derivedKey('P', 'P: folder: inner')}`;
+  assert.match(textContent(findElement(root, 'space-folder')), /● checked/);
+  assert.match(textContent(findElement(root, inner)), /● checked/);
+  assert.match(textContent(findElement(root, 'project-name-P')), /● checked/);
+  state.terminals[1].labels['workstreams.glance'] = '❓ Second?';
+  root = renderFixture(view, state);
+  assert.match(textContent(findElement(root, 'space-folder')), /● needs you/);
+  assert.match(textContent(findElement(root, inner)), /● needs you/);
+  state.terminals[1].labels['workstreams.glance'] = '';
+  state.shared['workstreams.acks'] = {};
+  state.terminals[0].labels['workstreams.glance'] = '';
+  root = renderFixture(view, state);
+  assert.match(textContent(findElement(root, inner)), /● done/);
+});
+
+test('acknowledgements for vanished terminals are pruned without losing offline ones', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'unavailable' }];
+  state.shared['workstreams.acks'] = { gone: { kind: 'done', token: 'x' }, 'ws/t': { kind: 'checked', token: 'y' } };
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.acks'].gone, undefined);
+  assert.ok(state.shared['workstreams.acks']['ws/t']);
+});
+
+test('Mark done on a project header covers every workstream and hides itself afterwards', () => {
+  const spaces = ['P: one', 'P: folder: two', 'Q: other'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [{ id: `tab${i}` }] }));
+  const { state, view } = fixture(spaces);
+  state.agents = [
+    { address: 'one', space: '0', status: 'done', since: 1 },
+    { address: 'two', space: '1', status: 'blocked', since: 2 },
+    { address: 'other', space: '2', status: 'done', since: 3 },
+  ];
+  state.terminals = state.agents.map(agent => ({ address: agent.address, labels: {} }));
+  let root = renderFixture(view, state), header = findElement(root, 'project-name-P');
+  assert.ok(header.id);
+  header.handlers.right({}, { stop_propagation() {} });
+  let props = state.overlays.at(-1).props;
+  assert.deepEqual(props.doneTargets, ['one', 'two']);
+  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'mark-done', {});
+  root = renderFixture(view, state);
+  assert.match(textContent(findElement(root, 'project-name-P')), /● idle/);
+  findElement(root, 'project-name-P').handlers.right({}, { stop_propagation() {} });
+  props = state.overlays.at(-1).props;
+  assert.deepEqual(props.doneTargets, []);
+  assert.equal(WorkstreamDialog.prototype.menuItems.call({ menu: 'project', p: props, project: props.project }).some(item => item.action === 'mark-done'), false);
+  assert.equal(JSON.parse(view.snapshot).workstreams.find(item => item.name === 'Q: other').agents[0].status, 'done');
+});
+
+test('a project main with tabs shows the rollup even while unfolded', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [{ id: 'p-tab' }] }, { id: 'c', name: 'P: child', machine: null, tabs: [{ id: 'c-tab' }] }]);
+  state.agents = [{ address: 'p', space: 'p', status: 'working' }, { address: 'c', space: 'c', status: 'blocked' }];
+  const root = renderFixture(view, state);
+  assert.match(textContent(findElement(root, 'space-p')), /● needs you/);
+  assert.equal(JSON.parse(view.snapshot).workstreams.find(item => item.space === 'p').status, 'blocked');
+});
+
+test('persisted checked survives a sidebar restart and unfocused windows do not acknowledge', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.agents = [{ address: 't', space: 'a', pane: 'pane', tab: 'tab', status: 'blocked', since: 10 }];
+  state.terminals = [{ address: 't', labels: { 'workstreams.glance': '❓ Proceed?' } }];
+  state.focus = { terminal: 't', pane: 'pane' };
+  state.window = { active: false };
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.acks'], undefined);
+  state.window.active = true;
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.acks'].t.kind, 'checked');
+  view.lastFocusedTerminal = undefined;
+  renderFixture(view, state);
+  assert.equal(JSON.parse(view.snapshot).workstreams[0].status, 'checked');
+});
+
+test('the PRs project header offers Mark done for its workstreams', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: one', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.agents = [{ address: 't', space: 'a', status: 'blocked', since: 1 }];
+  state.terminals = [{ address: 't', labels: {} }];
+  renderFixture(view, state);
+  const group = groupSpaces(state.spaces, [{ file: 'P', type: 'project-index', spaces: [], links: [] }])[0], project = { name: group.name, note: null };
+  const row = view.prsGroupRow(group, 'P', null, project, false, { open: 0, you: 0 }, theme);
+  row.handlers.right({}, { stop_propagation() {} });
+  assert.deepEqual(state.overlays.at(-1).props.doneTargets, ['t']);
 });

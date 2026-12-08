@@ -1,7 +1,7 @@
 // Based on Herdr's shipped menu. The terminal menu replaces, rather than extends, it.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, setShared } from "herdr";
+import { agents, run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, shared, setShared } from "herdr";
 import { menuItems } from "./items.js";
 
 function place(s) {
@@ -16,7 +16,7 @@ async function checkout(folder, on) {
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
 }
 
-function items(p, git) { return menuItems(p, git, terminals(), panes()); }
+function items(p, git) { return menuItems(p, git, terminals(), panes(), agents(), shared("workstreams.acks") ?? {}); }
 
 function menuIcon(command, args) {
   const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
@@ -52,6 +52,10 @@ export default class Menu extends View {
     else if (it[1] === "workstreams.move-terminal") {
       setShared("workstreams.moveTerminal", it[2].terminal);
       run("workstreams.move-terminal");
+    } else if (it[1] === "workstreams.mark-done") {
+      const pending = shared("workstreams.markDone");
+      setShared("workstreams.markDone", [...(Array.isArray(pending) ? pending : []), { address: it[2].terminal, token: it[2].token }]);
+      run("workstreams.mark-done");
     } else run(it[1], it[2]);
   }
 

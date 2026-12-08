@@ -51,6 +51,18 @@ test("ls groups every workstream by project, tasks last", () => {
   assert.match(out, /  Dentist forms · no agents/);
 });
 
+test("checked workstreams and agents are preserved in JSON and text", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "workstreams-checked-")), "state.json");
+  const checked = { ...snapshot.workstreams[0], status: "checked", agents: [{ ...snapshot.workstreams[0].agents[0], status: "checked" }] };
+  writeFileSync(path, JSON.stringify({ ...snapshot, workstreams: [checked] }));
+  let out = "";
+  assert.equal(main(["--json", "--terminal", "t1", "--file", path], {}, line => { out = line; }), 0);
+  assert.equal(JSON.parse(out).workstream.status, "checked");
+  assert.equal(JSON.parse(out).workstream.agents[0].status, "checked");
+  assert.equal(main(["--terminal", "t1", "--file", path], {}, line => { out = line; }), 0);
+  assert.match(out, /OMP \(t1\) · checked/);
+});
+
 test("missing terminal, unknown terminal, missing snapshot, and bad arguments fail plainly", () => {
   assert.equal(runCli([]).code, 2);
   const unknown = runCli(["--terminal", "t9"]);

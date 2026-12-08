@@ -403,13 +403,20 @@ test("fold keys normalize project labels and drop non-strings", () => {
 });
 
 test("folded status rolls up all descendants with blocked most urgent", () => {
-  const group = groupSpaces([{ id: 'p', name: 'P' }, { id: 'a', name: 'P: a' }, { id: 'b', name: 'P: a: b' }], [])[0];
+  const group = groupSpaces([{ id: 'p', name: 'P', tabs: [{}] }, { id: 'a', name: 'P: a', tabs: [{}] }, { id: 'b', name: 'P: a: b', tabs: [{}] }], [])[0];
   const root = spaceTree(group)[0];
   const statuses = new Map([['p', [{ status: 'idle' }]], ['a', [{ status: 'done' }]], ['b', [{ status: 'blocked' }]]]);
   assert.equal(treeStatus(root, statuses), 'idle');
   assert.equal(treeStatus(root, statuses, true), 'blocked');
   statuses.delete('b');
   assert.equal(treeStatus(root, statuses, true), 'done');
+});
+
+test("a workstream with a space but no tabs rolls up its descendants", () => {
+  const group = groupSpaces([{ id: 'p', name: 'P', tabs: [] }, { id: 'a', name: 'P: a', tabs: [{}] }], [])[0];
+  const root = spaceTree(group)[0];
+  assert.equal(treeStatus(root, new Map([['a', [{ status: 'checked' }, { status: 'done' }]]])), 'checked');
+  assert.equal(treeStatus(root, new Map([['a', [{ status: 'checked' }, { status: 'blocked' }]]])), 'blocked');
 });
 
 test("children inherit the closest parent note without replacing their own", () => {

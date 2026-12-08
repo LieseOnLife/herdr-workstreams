@@ -474,10 +474,10 @@ export function treeOrder(group, folded, expanded = new Set()) {
   return order;
 }
 
-const STATUS_RANK = { idle: 1, working: 2, done: 3, blocked: 4, urgent: 5 };
+export const STATUS_RANK = { idle: 1, working: 2, done: 3, checked: 4, blocked: 5, urgent: 6 };
 export function treeStatus(node, bySpace, descendants = false) {
   let best = null;
-  const all = descendants || !node.item.space;
+  const all = descendants || !node.item.space?.tabs?.length;
   const visit = current => {
     for (const agent of bySpace.get(current.item.space?.id) ?? []) {
       if ((STATUS_RANK[agent.status] ?? 0) > (STATUS_RANK[best] ?? 0)) best = agent.status;

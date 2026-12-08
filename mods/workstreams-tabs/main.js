@@ -1,12 +1,27 @@
 import { View, div, svg, image } from "gpui-kit";
 import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
-import { spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { agents, spaces, panes, terminals, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 
 
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
+
+// Mirrors the sidebar's status and acknowledgement rules; Herdr mods cannot import each other.
+const STATUS_RANK = { idle: 1, working: 2, done: 3, checked: 4, blocked: 5, urgent: 6 };
+function agentState(agent, terminal, acks) {
+  let status = agent.status;
+  const glance = String(terminal?.labels?.["workstreams.glance"] ?? "").trim();
+  if (status === "done" || status === "idle" || status === "blocked") {
+    if (/^(?:🚨|❗)|needs you now/iu.test(glance)) status = "urgent";
+    else if (status !== "blocked" && /^(?:❓|🅿)|needs you:\s*[1-9]/iu.test(glance)) status = "blocked";
+  }
+  const ack = acks[agent.address];
+  if (!ack || ack.token !== JSON.stringify([agent.since ?? null, glance]) || status === "working") return status;
+  if (ack.kind === "done" && (STATUS_RANK[status] ?? 0) > 0) return "idle";
+  return ack.kind === "checked" && (status === "urgent" || status === "blocked") ? "checked" : status;
+}
 
 // "π ⢰ 🐄 HERDR: Fix X" -> "π ⢰ 🐄 Fix X": an all-caps tag before the first words repeats the space.
 // Keep in sync with stripTitleTag in mods/workstreams/registry.js.
@@ -161,11 +176,16 @@ export default class Tabs extends View {
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
-    const allPanes = panes();
-    // Same needs-you and urgent rules as agentStatus in mods/workstreams/glance.js; mods cannot import each other.
-    const asks = new Set();
-    for (const terminal of terminals()) {
-      if (/^(?:❓|🅿|🚨|❗)|needs you(?::\s*[1-9]| now)/iu.test(String(terminal.labels?.["workstreams.glance"] ?? "").trim())) asks.add(terminal.address);
+    const allPanes = panes(), terminalByAddress = new Map(terminals().map(terminal => [terminal.address, terminal]));
+    const agentByAddress = new Map(agents().map(agent => [agent.address, agent])), acks = shared("workstreams.acks") ?? {};
+    const panesByTab = new Map(), statusesByTab = new Map();
+    for (const pane of allPanes) {
+      if (!panesByTab.has(pane.tab)) panesByTab.set(pane.tab, []);
+      panesByTab.get(pane.tab).push(pane);
+      const agent = agentByAddress.get(pane.terminal) ?? (pane.status ? { address: pane.terminal, status: pane.status } : null);
+      if (!agent) continue;
+      const status = agentState(agent, terminalByAddress.get(pane.terminal), acks), previous = statusesByTab.get(pane.tab);
+      if ((STATUS_RANK[status] ?? 0) > (STATUS_RANK[previous] ?? 0)) statusesByTab.set(pane.tab, status);
     }
     const root = layout(), sidebar = findNode(root, SIDEBAR.id), w = window();
     rememberWidth(root, sidebar);
@@ -207,14 +227,15 @@ export default class Tabs extends View {
       .accessibility_label(label).tooltip(label).on_mouse_down("left", stop).on_click(action).child(icon);
     // A full-screen program that paints its own background (black, say) fills the sheet under the
     // active tab: the tab takes that color too, so it still reads as part of the sheet.
-    const onSheet = allPanes.filter(p => p.tab === selected);
+    const onSheet = panesByTab.get(selected) ?? [];
     const sheetColor = (onSheet.find(p => p.zoomed) ?? (onSheet.length === 1 ? onSheet[0] : null))?.program_background ?? null;
     const sheetInk = sheetColor && inkOn(sheetColor);
     const closeInk = sheetColor && mix(sheetColor, sheetInk, 0.78);
     const foot = side => svg(`mods/workstreams-tabs/foot-${side}.svg`).size(9).absolute().bottom(0).text_color(sheetColor ?? t.background);
     const item = (c, i) => {
-      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent) ?? allPanes.find(p => p.tab === c.id);
-      const status = c.status !== "blocked" && allPanes.some(p => p.tab === c.id && (p.status === "done" || p.status === "idle") && asks.has(p.terminal)) ? "blocked" : c.status;
+      const tabPanes = panesByTab.get(c.id) ?? [];
+      const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
+      const status = statusesByTab.get(c.id) ?? c.status;
       const program = lead?.program;
       const name = label(c, lead);
       const programSheet = c.active && sheetColor;
@@ -237,7 +258,7 @@ export default class Tabs extends View {
         .child(div().min_w(0).max_w(170).truncate().child(name))
         .when(!squeeze && Boolean(c.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(12).flex_none().text_color(t.accent)))
         .when(!squeeze && status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(!squeeze && (status === "blocked" || status === "done"), el => el.child(div().size(6).rounded(3).bg(t[status])))
+        .when(!squeeze && (status === "blocked" || status === "urgent" || status === "checked" || status === "done"), el => el.child(div().size(6).rounded(3).bg(status === "checked" ? t.ansi6 ?? t.muted ?? t.dim : status === "urgent" ? t.blocked : t[status])))
         .when(c.active && !squeeze, el => el.child(div().id(`close-${c.id}`).flex_none().text_color(closeInk ?? t.dim).hover(s => s.text_color(ink))
           .accessibility_label("Close tab").tooltip("Close tab")
           .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));

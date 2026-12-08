@@ -16,6 +16,17 @@ export function agentStatus(agent, terminal) {
   return agent.status !== "blocked" && NEEDS_YOU.test(line) ? "blocked" : agent.status;
 }
 
+// `since` survives Herdr's done-to-idle-on-focus transition but changes on a new state.
+// Include the complete published glance so a new ask in the same state is new too.
+export const ackToken = (agent, terminal) => JSON.stringify([agent.since ?? null, String(terminal?.labels?.["workstreams.glance"] ?? "").trim()]);
+export const markable = status => status === "urgent" || status === "blocked" || status === "checked" || status === "done";
+export function effectiveStatus(agent, terminal, acks) {
+  const status = agentStatus(agent, terminal), ack = acks?.[agent.address];
+  if (!ack || ack.token !== ackToken(agent, terminal) || status === "working") return status;
+  if (ack.kind === "done" && (markable(status) || status === "idle")) return "idle";
+  return ack.kind === "checked" && (status === "urgent" || status === "blocked") ? "checked" : status;
+}
+
 export function sessionPath(terminal) {
   const path = terminal?.labels?.["omp.session"];
   return typeof path === "string" && path.startsWith("/") && path.endsWith(".jsonl") ? path : null;
