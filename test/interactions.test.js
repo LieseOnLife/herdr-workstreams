@@ -910,20 +910,27 @@ test("moving a vanished spaceless workstream never assigns an undefined space", 
   assert.deepEqual(state.shared['workstreams.projects'], {});
 });
 
-test("creating a spaceless workstream preserves its explicitly assigned project", async () => {
-  for (const route of ['new-tab', 'terminal']) {
-    const state = fixture(), missing = { name: 'P: parent', group: 'Q', machine: null, withoutSpace: true };
-    state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
-    state.shared['workstreams.projects'] = { c: 'Q' };
-    if (route === 'new-tab') WorkstreamDialog.prototype.choose.call({ space: missing, p: {}, close() {} }, 'new-tab', {});
-    else WorkstreamDialog.prototype.terminalMove.call({ p: { terminal: 't' }, pendingDestination: { name: missing.name, workstream: missing }, alive: () => true, close() {} }, true, {});
-    state.spaces.push({ id: 'new', name: missing.name, machine: null });
-    reconcilePendingProjects(state.spaces);
-    assert.equal(state.shared['workstreams.projects'].new, 'Q');
-    const { groupSpaces, treeOrder } = await import('../mods/workstreams/registry.js');
-    const group = groupSpaces(state.spaces, [], state.shared['workstreams.projects']).find(item => item.name === 'Q');
-    assert.equal(treeOrder(group, new Set()).find(entry => entry.item.space?.id === 'new').children[0].item.space.id, 'c');
-  }
+test("new tabs preserve a spaceless workstream's assigned project, while queued moves do not reserve its name", async () => {
+  const state = fixture(), missing = { name: 'P: parent', group: 'Q', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+  state.shared['workstreams.projects'] = { c: 'Q' };
+  WorkstreamDialog.prototype.terminalMove.call({ p: { terminal: 't', notes: [] }, pendingDestination: { name: missing.name, workstream: missing }, alive: () => true, close() {} }, true, {});
+  assert.equal(state.shared['workstreams.pendingProjects'], undefined);
+  assert.equal(state.shared['workstreams.terminalMoves'][0].destination.workstream.group, 'Q');
+  WorkstreamDialog.prototype.choose.call({ space: missing, p: {}, close() {} }, 'new-tab', {});
+  state.spaces.push({ id: 'new', name: missing.name, machine: null });
+  reconcilePendingProjects(state.spaces);
+  assert.equal(state.shared['workstreams.projects'].new, 'Q');
+  const { groupSpaces, treeOrder } = await import('../mods/workstreams/registry.js');
+  const group = groupSpaces(state.spaces, [], state.shared['workstreams.projects']).find(item => item.name === 'Q');
+  assert.equal(treeOrder(group, new Set()).find(entry => entry.item.space?.id === 'new').children[0].item.space.id, 'c');
+});
+
+test("a disappeared project's workstream cannot act on same-named descendants elsewhere", async () => {
+  const state = fixture(), missing = { name: 'P: parent', group: 'Q', machine: null, withoutSpace: true };
+  state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
+  await assert.rejects(linkWorkstream(missing, '/vault/a.md', ['/vault']), /no longer exists/);
+  assert.deepEqual(state.writes, []);
 });
 
 test("note operations validate a spaceless workstream in its note-defined project", async () => {

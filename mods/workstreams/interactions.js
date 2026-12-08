@@ -139,7 +139,7 @@ function requireSpace(space, notes = []) {
     const all = spaces();
     const groups = groupSpaces(all, notes, projectOverrides(), promotedProjects());
     const group = space.group && groups.find(item => projectLabel(item.name) === projectLabel(space.group));
-    const candidates = group ? group.items.map(item => item.space) : all;
+    const candidates = space.group ? (group?.items.map(item => item.space) ?? []) : all;
     const label = projectLabel(space.name);
     if (candidates.some(item => projectLabel(item.name) === label) || !candidates.some(item => projectLabel(item.name).startsWith(label) && /^:\s+/.test(projectLabel(item.name).slice(label.length)))) throw new Error("The workstream no longer exists or its name changed");
     if (!machines().some(machine => machine.name === (space.machine ?? null) && machine.layout === "ready")) throw new Error("The workstream's machine layout is not ready");
@@ -199,7 +199,7 @@ export function createProject(name, notes = [], alive = active) {
   if (spaces().some(space => projectLabel(space.name) === label)) throw new Error(`A space named "${name}" already exists`);
   const saved = shared("workstreams.pendingProjects");
   const pending = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
-  if (Object.entries(pending).some(([key, request]) => request?.expires > Date.now() && projectLabel(key) === label))
+  if (Object.entries(pending).some(([key, request]) => request?.expires > Date.now() && projectLabel(request.name ?? key) === label))
     throw new Error(`"${name}" is already being created`);
   if (Object.values(projectOverrides()).some(project => typeof project === "string" && projectLabel(project) === label)
       || groupSpaces(spaces(), notes, projectOverrides(), promotedProjects()).some(group => !group.tasks && projectLabel(group.name) === label)
@@ -217,12 +217,13 @@ export function reconcilePendingProjects(all, now = Date.now()) {
   if (!saved || typeof saved !== "object" || Array.isArray(saved) || !Object.keys(saved).length) return;
   const pending = { ...saved };
   let overrides = null, changed = false;
-  for (const [name, request] of Object.entries(saved)) {
+  for (const [key, request] of Object.entries(saved)) {
+    const name = request?.name ?? key;
     const live = request?.expires > now && Array.isArray(request.previous);
     const matches = live ? all.filter(space => (space.machine ?? null) === (request.machine ?? null) && space.name === name && !request.previous.includes(space.id)) : [];
     if (live && matches.length !== 1) continue;
     if (matches.length === 1) (overrides ??= { ...projectOverrides() })[matches[0].id] = request.project ?? name;
-    delete pending[name]; changed = true;
+    delete pending[key]; changed = true;
   }
   if (overrides) setShared("workstreams.projects", overrides);
   if (changed) setShared("workstreams.pendingProjects", pending);
@@ -282,10 +283,19 @@ function spacelessRenames(node, name, prefix) {
 }
 
 export async function renameWorkstream(space, name, dirs, alive = active, notes = [], destination = null, cascade = true, linkTo = null) {
-  if (name === space.name) return;
+  if (name === space.name && !destination) return;
   requireSpace(space, notes);
   const { group, node } = workstreamNode(space, notes);
   if (space.withoutSpace && !node) throw new Error("The workstream no longer exists or its name changed");
+  if (name === space.name && destination && node) {
+    if (group && !space.withoutSpace && mainItem(group)?.space.id === space.id) rememberProject(group.name, space.id);
+    const members = subtreeSpaces(node);
+    if (members[0]) rememberProject(destination, members[0].id);
+    const overrides = { ...projectOverrides() };
+    for (const member of members) overrides[member.id] = destination;
+    setShared("workstreams.projects", overrides);
+    return;
+  }
   const main = cascade && !space.withoutSpace && group && mainItem(group)?.space.id === space.id;
   const prefix = main ? group.prefix || space.name : space.name;
   const changes = node && cascade ? subtreeRenames(node, name, prefix) : [{ space, name }];
@@ -778,8 +788,8 @@ export class WorkstreamDialog {
     this.busy = true;
     const saved = shared("workstreams.terminalMoves");
     const queue = Array.isArray(saved) ? saved : [];
-    if (this.pendingDestination.workstream) trackNewWorkstream(this.pendingDestination.workstream);
-    setShared("workstreams.terminalMoves", [...queue, { terminal: this.p.terminal, destination: this.pendingDestination, goThere, confirmedClose: this.confirmedClose }]);
+    const destination = this.pendingDestination.workstream ? { ...this.pendingDestination, notes: this.p.notes ?? [] } : this.pendingDestination;
+    setShared("workstreams.terminalMoves", [...queue, { terminal: this.p.terminal, destination, goThere, confirmedClose: this.confirmedClose }]);
     run("workstreams.execute-terminal-move");
     this.close();
   }
@@ -898,7 +908,7 @@ export class WorkstreamDialog {
       .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .child(div().flex_1().min_w(0).truncate().tooltip(item.relative ?? item.label).child(item.label))
       .when(Boolean(item.detail) && this.pickKind !== "pr-space" && this.pickKind !== "terminal", el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
-    const key = item => item.path ?? (item.space ? `space:${item.space.id}` : item.project ? `project:${item.project.name}` : item.action ? `action:${item.action}` : item.newTerminal ? "new-terminal" : item.newProject ? "new-project" : item.own ? "own" : "tasks");
+    const key = item => item.path ?? (item.space ? item.space.withoutSpace ? workstreamKey({ space: null, name: item.space.name, group: item.space.group }) : `space:${item.space.id}` : item.project ? `project:${item.project.name}` : item.action ? `action:${item.action}` : item.newTerminal ? "new-terminal" : item.newProject ? "new-project" : item.own ? "own" : "tasks");
     const entries = [], rowIndices = [];
     list.forEach((item, i) => {
       if (this.view === "picker" && (this.pickKind === "pr-space" || this.pickKind === "terminal") && item.group && item.group !== list[i - 1]?.group)

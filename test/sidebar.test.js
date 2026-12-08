@@ -12,7 +12,7 @@ const modules = {
         if (key in object) return object[key];
         if (key === 'child') return child => { object.children.push(child); return proxy; };
         if (key === 'when') return (condition, apply) => { if (condition) apply(proxy); return proxy; };
-        if (key === 'on_click' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move') return handler => { object.handlers[key] = handler; return proxy; };
+        if (key === 'on_click' || key === 'on_hover' || key === 'on_mouse_move' || key === 'on_window_mouse_move' || key === 'on_item_click') return handler => { object.handlers[key] = handler; return proxy; };
         if (key === 'on_mouse_down' || key === 'on_window_mouse_up') return (button, handler) => { object.handlers[key === 'on_mouse_down' ? button : key] = handler; return proxy; };
         return (...args) => { if (key === 'id') object.id = args[0]; else object.styles[key] = args; return proxy; };
       } });
@@ -22,7 +22,8 @@ const modules = {
   `,
   "gpui-base": `
     import { div } from 'gpui-kit';
-    export const v_flex = div, h_flex = div, InputState = {}, Input = {}, Scrollbar = {}, v_virtual_list = () => {}, VirtualListScrollHandle = { new: () => ({ release() {} }) };
+    export const v_flex = div, h_flex = div, InputState = {}, Input = { new: div }, Scrollbar = { vertical: div }, VirtualListScrollHandle = { new: () => ({ release() {} }) };
+    export const v_virtual_list = (id, count, _heights, key) => { const el = div().id(id); el.keys = Array.from({ length: count }, (_, i) => key(i)); return el; };
   `,
   herdr: `
     const state = () => globalThis.__sidebarTest;
@@ -241,22 +242,22 @@ test('entering a row does not undo the edge zone the pointer is in', () => {
   assert.deepEqual(state.commands, [{ name: 'space.move', args: { id: '3', index: 2 } }]);
 });
 
-test('a sibling that cannot take the space as a child reorders from its middle', () => {
+test('flat tasks with matching name prefixes can nest when neither is a tree descendant', async () => {
   const spaces = [{ id: 'x', name: 'X', machine: null }, { id: 'xy', name: 'X: y', machine: null }];
-  for (const [y, place, moves] of [[13, 'before', []], [17, 'after', [{ name: 'space.move', args: { id: 'x', index: 2 } }]]]) {
-    const { state, view } = fixture(spaces);
-    state.shared['workstreams.projects'] = { xy: null };
-    const group = groupSpaces(spaces, [], { xy: null }).find(item => item.tasks), entries = treeOrder(group, new Set());
-    const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
-    row('x').handlers.left(press);
-    view.dragMove(move(116, 230, 26, 30), cx);
-    row('xy').handlers.on_hover(true, cx);
-    assert.equal(view.hoveredDrop, null);
-    row('xy').handlers.on_mouse_move(over(y), cx);
-    assert.equal(view.hoveredDrop.place, place);
-    view.drop(cx);
-    assert.deepEqual(state.commands, moves);
-  }
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.projects'] = { xy: null };
+  view.dirs = [];
+  const group = groupSpaces(spaces, [], { xy: null }).find(item => item.tasks), entries = treeOrder(group, new Set());
+  const row = id => view.spaceRow(entries.find(entry => entry.item.space.id === id), group, null, null, theme);
+  row('x').handlers.left(press);
+  view.dragMove(move(116, 230, 26, 30), cx);
+  row('xy').handlers.on_hover(true, cx);
+  assert.equal(view.hoveredDrop.place, 'into');
+  let pending;
+  view.drop({ notify() {}, spawn(work) { pending = work(); } });
+  await pending;
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'x', name: 'X: y: X' } }]);
+  assert.equal(state.shared['workstreams.projects'].x, 'X: y');
 });
 
 test('sibling edge drops move to the first and last positions without renaming', () => {
@@ -1297,6 +1298,73 @@ test('spaceless workstreams appear and are selectable in every workstream picker
     assert.equal(dialog.destination.workstream.group, 'P');
   }
   assert.deepEqual(pick('pr-space').placement, { space: derivedKey('P', 'P: a'), workstream: { name: 'P: a', group: 'P' } });
+});
+
+test('dragging onto a same-named parent in another project moves the subtree without renaming', async () => {
+  const spaces = ['P', 'P: a: x', 'Q', 'P: a: y'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [] }));
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.projects'] = { '3': 'Q' };
+  view.dirs = [];
+  let root = renderFixture(view, state);
+  findElement(root, 'space-1').handlers.left(press);
+  root.handlers.on_window_mouse_move(dragTo, cx);
+  findElement(renderFixture(view, state), `space-${derivedKey('Q', 'P: a')}`).handlers.on_mouse_move(over(15), cx);
+  state.machines = [{ name: null, layout: 'ready' }];
+  let pending;
+  view.drop({ notify() {}, spawn(work) { pending = work(); } });
+  await pending;
+  assert.equal(state.shared['workstreams.projects']['1'], 'Q');
+  assert.equal(state.commands.filter(command => command.name === 'space.rename').length, 0);
+});
+
+test('a matching prefix in another project is not a descendant of the dragged subtree', async () => {
+  const spaces = ['P', 'P: a: x', 'Q', 'P: a: branch: y'].map((name, i) => ({ id: String(i), name, machine: null, tabs: [] }));
+  const { state, view } = fixture(spaces);
+  state.shared['workstreams.projects'] = { '3': 'Q' };
+  view.dirs = [];
+  let root = renderFixture(view, state);
+  findElement(root, `space-${derivedKey('P', 'P: a')}`).handlers.left(press);
+  root.handlers.on_window_mouse_move(dragTo, cx);
+  findElement(renderFixture(view, state), `space-${derivedKey('Q', 'P: a: branch')}`).handlers.on_mouse_move(over(15), cx);
+  state.machines = [{ name: null, layout: 'ready' }];
+  let pending;
+  view.drop({ notify() {}, spawn(work) { pending = work(); } });
+  await pending;
+  assert.deepEqual(state.commands.filter(command => command.name === 'space.rename').map(command => command.args.name), ['P: a: branch: a: x']);
+  assert.equal(state.shared['workstreams.projects']['1'], 'Q');
+});
+
+test('clicking a later spaceless row selects that row in every picker', () => {
+  fixture([]);
+  const spaces = [{ name: 'P: one', group: 'P', withoutSpace: true }, { name: 'P: two', group: 'P', withoutSpace: true }, { name: 'P: two', group: 'Q', withoutSpace: true }];
+  for (const pickKind of ['terminal', 'parent', 'pr-space']) {
+    const choices = spaces.map(space => ({ label: space.name, group: space.group, space }));
+    const dialog = { view: 'picker', pickKind, choices, at: 0, input: { value: () => '' }, handle: {}, scroll: {},
+      filtered: WorkstreamDialog.prototype.filtered, submit() { this.selected = this.choices[this.at].space; } };
+    const root = WorkstreamDialog.prototype.render.call(dialog);
+    const list = findElement(root, 'workstreams-choices');
+    const key = derivedKey('Q', 'P: two');
+    assert.ok(list.keys.includes(key));
+    list.handlers.on_item_click(key, {});
+    assert.equal(dialog.selected, spaces[2]);
+  }
+});
+
+test('PR placements survive note registry loading before they are reconciled', () => {
+  for (const initial of ['derived', 'closed-space']) {
+    const { state, view, render } = inboxFixture([{ id: 'c', name: 'P: parent: child', machine: null, tabs: [] }]);
+    state.machines = [{ name: null, layout: 'ready' }];
+    view.registryReady = false;
+    const key = derivedKey('Project', 'P: parent');
+    const placement = { space: initial === 'derived' ? key : 'closed-id', workstream: { name: 'P: parent', group: 'Project' } };
+    state.shared['workstreams.prs'] = { 'a/b#1': placement };
+    render();
+    assert.deepEqual(state.shared['workstreams.prs']['a/b#1'], placement);
+    view.notes = [{ type: 'project-index', file: 'Project', prefix: 'P', spaces: [], links: [] }];
+    view.registryReady = true;
+    render();
+    assert.equal(state.shared['workstreams.prs']['a/b#1'].space, key);
+  }
 });
 
 test('same-named workstreams in different projects have independent rows, filters and PR placements', () => {

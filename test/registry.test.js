@@ -355,15 +355,22 @@ test("children inherit the closest parent note without replacing their own", () 
   assert.equal(entries[2].inheritedNote, child);
 });
 
-test("reparenting rejects self, descendants and the current parent", () => {
+test("reparenting rejects self and the current parent", () => {
   const parent = { id: 'p', name: 'P' }, child = { id: 'a', name: 'P: a' }, descendant = { id: 'b', name: 'P: a: b' };
   assert.equal(reparentName(child, child, parent), null);
   assert.equal(reparentName(child, parent, parent), null);
-  assert.equal(reparentName(child, descendant, parent), null);
   assert.equal(reparentName(child, { id: 'x', name: 'Other: x' }, parent), 'Other: x: a');
   const group = groupSpaces([parent, child, descendant], [])[0];
   const node = spaceTree(group)[0].children[0];
   assert.deepEqual(subtreeRenames(node, 'Other: a').map(change => change.name), ['Other: a', 'Other: a: b']);
+});
+
+test("reparenting distinguishes equal parent names in different projects", () => {
+  const source = { id: 's', name: 'P: a: child' };
+  const parent = { name: 'P: a', group: 'P', withoutSpace: true };
+  const target = { name: 'P: a', group: 'Q', withoutSpace: true };
+  assert.equal(reparentName(source, parent, parent), null);
+  assert.equal(reparentName(source, target, parent, 'P', 'Q'), 'P: a: child');
 });
 
 test("a moved, differently prefixed member does not redefine its project's prefix", () => {

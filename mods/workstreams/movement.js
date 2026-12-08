@@ -1,4 +1,5 @@
 import { focused, machines, notify, panes, run, setShared, shared, spaces, terminals } from "herdr";
+import { groupSpaces, projectLabel } from "./registry.js";
 
 // A pane-less terminal can be adopted, but only a pane can close its source space.
 export function terminalSource(address, allPanes, allSpaces) {
@@ -64,10 +65,46 @@ export async function moveTerminal(address, destination, goThere, confirmedClose
     if (previous.pane && panes().some(item => item.pane === previous.pane)) run("pane.focus", { pane: previous.pane });
     else if (!previous.pane && previous.terminal && terminals().some(item => item.address === previous.terminal && item.state === "live")) run("pane.focus", { terminal: previous.terminal });
   };
-  if (destination.name) {
+  if (destination.workstream) {
+    const all = spaces(), saved = shared("workstreams.projects") ?? {}, overrides = { ...saved };
+    let creating = null, conflict = false;
+    // A just-created space may not yet have had its pending project applied by the sidebar.
+    for (const [key, request] of Object.entries(shared("workstreams.pendingProjects") ?? {})) {
+      if (!request || request.expires <= Date.now() || !Array.isArray(request.previous)) continue;
+      const name = request.name ?? key, project = request.project ?? name;
+      const matches = all.filter(space => space.name === name && (space.machine ?? null) === (request.machine ?? null) && !request.previous.includes(space.id));
+      if (matches.length === 1) overrides[matches[0].id] = project;
+      if (name === destination.name && (request.machine ?? null) === source.machine) {
+        if (projectLabel(project) === projectLabel(destination.workstream.group)) creating = request;
+        else conflict = true;
+      }
+    }
+    const group = groupSpaces(all, destination.notes ?? [], overrides, shared("workstreams.promoted") ?? {})
+      .find(item => projectLabel(item.name) === projectLabel(destination.workstream.group));
+    target = group?.items.find(item => item.space.machine === source.machine && projectLabel(item.space.name) === projectLabel(destination.name))?.space;
+    if (!target && conflict) throw new Error("A workstream with this name is being created in another project");
+    if (!target && creating) target = await until(cx, () => spaces().find(item => item.name === destination.name && item.machine === source.machine && !creating.previous.includes(item.id)), "Creating the workstream");
+    if (target && target.id === source.space?.id) throw new Error("The destination is the terminal's current workstream");
+  }
+  if (destination.name && !target) {
     const before = new Set(spaces().map(item => item.id));
-    run("space.new", { name: destination.name, machine: source.machine ?? "", focus: false });
-    target = await until(cx, () => spaces().find(item => !before.has(item.id) && item.name === destination.name && item.machine === source.machine), "Creating the workstream");
+    const workstream = destination.workstream;
+    const key = workstream?.group && workstream.group !== "Tasks" ? `\u0000terminal:${JSON.stringify([destination.name, source.machine, workstream.group])}` : null;
+    if (key) {
+      const pending = shared("workstreams.pendingProjects") ?? {};
+      if (pending[key]) throw new Error("This workstream is already being created");
+      setShared("workstreams.pendingProjects", { ...pending, [key]: { name: destination.name, project: workstream.group, machine: source.machine, previous: [...before], expires: Date.now() + 60000 } });
+    }
+    try {
+      run("space.new", { name: destination.name, machine: source.machine ?? "", focus: false });
+      target = await until(cx, () => spaces().find(item => !before.has(item.id) && item.name === destination.name && item.machine === source.machine), "Creating the workstream");
+      if (key && shared("workstreams.pendingProjects")?.[key]) setShared("workstreams.projects", { ...(shared("workstreams.projects") ?? {}), [target.id]: workstream.group });
+    } finally {
+      if (key) {
+        const pending = shared("workstreams.pendingProjects") ?? {};
+        if (pending[key]) { const remaining = { ...pending }; delete remaining[key]; setShared("workstreams.pendingProjects", remaining); }
+      }
+    }
   }
   const name = source.pane?.name || terminal.name || source.pane?.title || address;
   const currentSource = terminalSource(address, panes(), spaces());

@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
-import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, stripTitleTag, treeOrder, treeStatus, workstreamKey, workstreamName } from "./registry.js";
+import { EMOJI, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, treeStatus, workstreamKey, workstreamName } from "./registry.js";
 import { agentStatus, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
@@ -851,7 +851,13 @@ export default class Workstreams extends View {
     const anchor = (mainItem(group) ?? group.items[0])?.space;
     if (!anchor) return null;
     const machine = anchor.machine ?? null;
-    return { machine, anchor: anchor.id, ids: treeOrder(group, new Set()).map(entry => entry.item.space).filter(member => member && (member.machine ?? null) === machine).map(member => member.id) };
+    const ids = [];
+    const visit = node => {
+      if (node.item.space && (node.item.space.machine ?? null) === machine) ids.push(node.item.space.id);
+      for (const child of node.children) visit(child);
+    };
+    for (const node of spaceTree(group)) visit(node);
+    return { machine, anchor: anchor.id, ids };
   }
 
   validDrop(target) {
@@ -859,7 +865,7 @@ export default class Workstreams extends View {
     if (target.terminal && !drag?.terminal) return false;
     if (drag && !drag.space && !drag.terminal) return this.siblings(target);
     if (drag?.space) return Boolean(this.siblings(target) || (target.space && !this.containsNode(drag.node, targetKey(target.space))
-      && reparentName(drag.space, target.space, drag.parent)));
+      && reparentName(drag.space, target.space, drag.parent, drag.group, target.group)));
     if (!drag?.moving || !drag.terminal) return false;
     const all = spaces(), allPanes = panes();
     const source = terminalSource(drag.terminal, allPanes, all);
@@ -884,7 +890,7 @@ export default class Workstreams extends View {
         const allPanes = panes(), all = spaces();
         return terminalSource(this.drag.terminal, allPanes, all).space?.id !== terminalSource(target.terminal, allPanes, all).space?.id;
       }
-      return Boolean(this.drag?.space && target.space && reparentName(this.drag.space, target.space, this.drag.parent));
+      return Boolean(this.drag?.space && target.space && !this.containsNode(this.drag.node, targetKey(target.space)) && reparentName(this.drag.space, target.space, this.drag.parent, this.drag.group, target.group));
     };
     const edgeAllowed = place => {
       if (!target.terminal || !target.tabPanes) return true;
@@ -978,7 +984,7 @@ export default class Workstreams extends View {
         } else for (const move of blockMoves(spaces().map(space => space.id), block, targetBlock, target.place, anchor)) run("space.move", move);
         return;
       }
-      const name = reparentName(drag.space, target.space, drag.parent);
+      const name = reparentName(drag.space, target.space, drag.parent, drag.group, target.group);
       if (!name) return;
       cx.spawn(async () => {
         try { await renameWorkstream(drag.space, name, this.dirs, undefined, this.notes, target.group); }
@@ -1401,14 +1407,19 @@ export default class Workstreams extends View {
     if (!checking()) reconcilePrPlacements(ss);
     const savedPulls = shared("workstreams.prs");
     let pullOverrides = savedPulls && typeof savedPulls === "object" && !Array.isArray(savedPulls) ? savedPulls : {};
-    if (!checking()) {
+    if (!checking() && this.registryReady && Object.keys(pullOverrides).length) {
       const ready = layouts.length > 0 && layouts.every(machine => machine.layout === "ready");
       const bySpace = new Map(), byWorkstream = new Map();
-      for (const group of groups) for (const { item } of treeOrder(group, new Set())) {
-        const identity = workstreamKey({ space: null, name: workstreamName(item), group: group.name });
-        const target = { id: item.space?.id ?? identity, name: workstreamName(item), group: group.name };
-        bySpace.set(target.id, target);
-        byWorkstream.set(identity, byWorkstream.has(identity) ? null : target);
+      if (Object.values(pullOverrides).some(placement => placement?.space)) for (const group of groups) {
+        const visit = node => {
+          const item = node.item;
+          const identity = workstreamKey({ space: null, name: workstreamName(item), group: group.name });
+          const target = { id: item.space?.id ?? identity, name: workstreamName(item), group: group.name };
+          bySpace.set(target.id, target);
+          byWorkstream.set(identity, byWorkstream.has(identity) ? null : target);
+          for (const child of node.children) visit(child);
+        };
+        for (const node of spaceTree(group)) visit(node);
       }
       let reconciled = pullOverrides;
       for (const [key, placement] of Object.entries(pullOverrides)) {
@@ -1440,6 +1451,7 @@ export default class Workstreams extends View {
       groups.push({ name: note.file, tasks: false, projectNote: note, items: [] });
     }
     const orderedGroups = sortGroups(groups.flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]), ss);
+    const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
     const rail = (this.width ?? find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
     // The rail has no room for tabs, so it always shows Projects.
     const prsTab = !rail && shared("workstreams.tab") === "prs";
@@ -1485,7 +1497,7 @@ export default class Workstreams extends View {
     const savedFilter = shared("workstreams.prsFilter");
     const filter = prsTab && savedFilter && typeof savedFilter === "object"
       && ((typeof savedFilter.space === "string" && ss.some(space => space.id === savedFilter.space))
-        || (typeof savedFilter.workstream === "string" && orderedGroups.some(group => treeOrder(group, folded, expanded).some(entry => !entry.item.space && workstreamKey(entry.item) === savedFilter.workstream)))
+        || (typeof savedFilter.workstream === "string" && orderedGroups.some(group => orders.get(group).some(entry => !entry.item.space && workstreamKey(entry.item) === savedFilter.workstream)))
         || (typeof savedFilter.project === "string" && orderedGroups.some(group => !group.tasks && projectLabel(group.name) === projectLabel(savedFilter.project)))) ? savedFilter : null;
     // See PRs opens what it names: on its first render, the target and its group unfold.
     const reveal = new Set();
@@ -1500,7 +1512,7 @@ export default class Workstreams extends View {
     for (const group of orderedGroups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
       const main = mainItem(group);
-      const entries = treeOrder(group, folded, expanded);
+      const entries = orders.get(group);
       // The PRs tab lists every placed PR under its project and workstream, whatever Projects folds.
       // Projects draws none; it still places them, for the badge and No workstream.
       const section = [], nested = [], counts = { open: 0, you: 0 };
@@ -1724,7 +1736,7 @@ export default class Workstreams extends View {
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .when(Boolean(filter), el => el.child(h_flex().id("prs-filter").h(28).mx(8).mb(4).px(8).gap(6).flex_none().items_center().rounded(6)
         .bg(t.raised).text_size(12).text_color(t.muted)
-        .child(div().flex_1().min_w(0).truncate().child(`PRs for ${filter?.space ? ss.find(space => space.id === filter.space)?.name : filter?.workstream ? orderedGroups.flatMap(group => treeOrder(group, folded, expanded)).find(entry => workstreamKey(entry.item) === filter.workstream)?.item.name : filter?.project}`))
+        .child(div().flex_1().min_w(0).truncate().child(`PRs for ${filter?.space ? ss.find(space => space.id === filter.space)?.name : filter?.workstream ? orderedGroups.flatMap(group => orders.get(group)).find(entry => workstreamKey(entry.item) === filter.workstream)?.item.name : filter?.project}`))
         .child(div().id("prs-filter-clear").flex_none().cursor_pointer().text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Show every PR")
           .on_click((_event, cx) => { setShared("workstreams.prsFilter", null); cx?.notify(); }).child("✕ Show all"))))
       .child(v_flex().id("workstream-list").flex_1().min_h(0).px(rail ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").children(rows))
