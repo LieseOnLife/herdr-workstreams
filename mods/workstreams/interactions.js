@@ -473,7 +473,10 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     moveKnown(node, name, destination);
     return;
   }
-  const main = cascade && !space.withoutSpace && group && mainItem(group)?.space?.id === space.id;
+  const projectMain = group && mainItem(group);
+  const main = cascade && projectMain && (space.withoutSpace
+    ? !projectMain.space && projectMain.name === space.name && (projectMain.machine ?? null) === (space.machine ?? null)
+    : projectMain.space?.id === space.id);
   const prefix = main ? group.prefix || space.name : space.name;
   if (node) moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix, false);
   const changes = node && cascade ? subtreeRenames(node, name, prefix) : space.withoutSpace ? [] : [{ space, name }];
@@ -481,7 +484,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   const prefixNotes = main && !destination && !linkTo && !/:\s/.test(name) && projectNote?.type === "project-index"
     && (projectNote.prefix ? group.prefix && projectLabel(projectNote.prefix) === projectLabel(group.prefix)
       : projectLabel(projectNote.file) === projectLabel(space.name)) ? [projectNote] : [];
-  if (main) rememberProject(group.name, space.id);
+  if (main && space.id) rememberProject(group.name, space.id);
   const pending = pendingRenames(spaces());
   const ids = group && !group.tasks ? group.items.map(item => item.space.id) : [space.id];
   if (Object.values(pending).some(item => item.ids.some(id => ids.includes(id)))) throw new Error("A workstream in this project is already being renamed");

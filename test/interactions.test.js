@@ -219,6 +219,39 @@ test("remembered renames use both a project's prefix and main-space name", async
   assert.ok(!names.includes('Account Pooling: direct'));
 });
 
+test("renaming a closed project main moves its records and project overrides", async () => {
+  const state = fixture();
+  state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'c', name: 'P: child', machine: null }, { id: 'x', name: 'External', machine: null }];
+  state.shared['workstreams.projects'] = { p: 'P', c: 'P', x: 'P' };
+  rememberWorkstreams(groupSpaces(state.spaces, [], state.shared['workstreams.projects']));
+  state.spaces.shift();
+  await renameWorkstream({ name: 'P', group: 'P', machine: null, withoutSpace: true }, 'Q', ['/vault']);
+  const known = state.shared['workstreams.known'];
+  assert.deepEqual(Object.values(known).map(({ name, project }) => [name, project]).sort(), [['External', 'Q'], ['Q', 'Q'], ['Q: child', 'Q']]);
+  assert.deepEqual(state.shared['workstreams.projects'], { p: 'P', c: 'Q', x: 'Q' });
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'c', name: 'Q: child' } }]);
+  assert.equal(state.shared['workstreams.promoted'], undefined);
+  const renamed = [{ id: 'c', name: 'Q: child', machine: null }, { id: 'x', name: 'External', machine: null }];
+  assert.deepEqual(groupSpaces(renamed, [], state.shared['workstreams.projects'], {}, known).map(group => group.name), ['Q']);
+});
+
+test("renaming a closed project main updates its project note prefix", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'Account Pooling', machine: null }, { id: 'c', name: 'Pool: fallback', machine: null }];
+  state.files = new Map([['/vault/project.md', '---\ntype: project-index\nherdr_prefix: Pool\n---\n']]);
+  const note = { path: '/vault/project.md', file: '🎱 Account Pooling', type: 'project-index', prefix: 'Pool', spaces: [], links: [] };
+  rememberWorkstreams(groupSpaces(state.spaces, [note]));
+  state.spaces.shift();
+  await renameWorkstream({ name: 'Account Pooling', group: '🎱 Account Pooling', machine: null, withoutSpace: true }, 'New Pool', ['/vault'], undefined, [note]);
+  assert.match(state.files.get('/vault/project.md'), /herdr_prefix: "New Pool"/);
+  assert.deepEqual(state.commands.map(command => command.args.name), ['New Pool: fallback']);
+  const known = state.shared['workstreams.known'];
+  assert.equal(known[JSON.stringify([null, 'New Pool'])].project, '🎱 Account Pooling');
+  assert.equal(known[JSON.stringify([null, 'New Pool: fallback'])].project, '🎱 Account Pooling');
+  assert.equal(state.shared['workstreams.promoted'], undefined);
+});
+
 test("a remembered spaceless rename rolls back if a live space appears during note writes", async () => {
   const state = fixture(), missing = { name: 'P: parent', group: 'P', machine: null, withoutSpace: true };
   state.spaces = [{ id: 'c', name: 'P: parent: child', machine: null }];
