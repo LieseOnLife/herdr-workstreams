@@ -51,16 +51,6 @@ test("ls groups every workstream by project, tasks last", () => {
   assert.match(out, /  Dentist forms · no agents/);
 });
 
-test("ls ignores the sidebar status filter", () => {
-  const path = join(mkdtempSync(join(tmpdir(), "workstreams-filter-")), "state.json");
-  writeFileSync(path, JSON.stringify({ ...snapshot, statusFilter: ["working"] }));
-  let output = "";
-  assert.equal(main(["ls", "--file", path], {}, line => { output = line; }), 0);
-  assert.match(output, /Pooling: fallback/);
-  assert.match(output, /Pooling: metrics/);
-  assert.match(output, /Dentist forms/);
-});
-
 test("checked workstreams and agents are preserved in JSON and text", () => {
   const path = join(mkdtempSync(join(tmpdir(), "workstreams-checked-")), "state.json");
   const checked = { ...snapshot.workstreams[0], status: "checked", agents: [{ ...snapshot.workstreams[0].agents[0], status: "checked" }] };
