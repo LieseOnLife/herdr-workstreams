@@ -2,20 +2,20 @@
 
 One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: projects, their workstreams, the agents working in each, and, in its own tab, each workstream's pull requests. It shows what's waiting on you, and one click takes you there.
 
-![The sidebar: two projects, an agent that needs you, and a workstream's ticket chips](docs/sidebar.svg)
+![The sidebar with status filter chips, a folder rollup, checked, needs-you and working agents, and an offline workstream on a remote machine](docs/sidebar.svg)
 
 *Mockups with made-up projects, in the [Herdr pink](https://github.com/LieseOnLife/herdr-themes) theme.*
 
 ## What's in the sidebar
 
 - **Projects** are the big pink headers. A project can be a space of its own (Website) or just a header over its workstreams.
-- **Workstreams** nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
+- **Workstreams** nest under a project by name: `Website: Checkout redesign`, deeper with another `: `. A workstream can be a folder without tabs, including a missing level in the name. One with nothing nested under it starts folded to its title (and its agent, if it has only one); click it to open it.
 - **Tasks** are loose spaces with no project, each its own top-level row (Rituals, Dentist forms).
 - **Space marks:** a space whose name starts with an emoji (`🧪 Search bugs`) shows the emoji as its mark, like Herdr's own spaces list, and in the rail in place of its number. With Settings › Look › Space marks set to **Letter**, a space without an emoji gets a colored letter square instead.
 - **Agents** are the orchestrators in a space, each with its status and a glance: one line from its last reply, or the question it's asking. A space's only agent shows as a small line, with its status on the space row. Subagents stay hidden; plain shells show without a status.
 - **Ticket chips** sit under a workstream's agents: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
-A workstream stays in the sidebar until you explicitly delete it, even after its last tab closes or its machine goes offline. A workstream with no tabs can be folded or unfolded; right-click and choose **New tab** to open one there. An offline workstream shows `offline` until its machine is available again. Loose tasks without a project are not remembered. Moving a workstream to Tasks makes its space a loose task and forgets that workstream; its nested workstreams remain in their project. To move one without a space to Tasks, open a tab there first.
+A workstream stays in the sidebar until you explicitly delete it, even after its last tab closes, its last child is deleted, or its machine goes offline. A workstream with no tabs can be folded or unfolded; right-click and choose **New tab** to open one there. An offline workstream shows `offline` until its machine is available again. Loose tasks without a project are not remembered. Moving a workstream to Tasks makes its space a loose task and forgets that workstream; its nested workstreams remain in their project. To move one without a space to Tasks, open a tab there first.
 
 **The PRs tab**, next to **Projects** at the top, is where pull requests live: each project, then each workstream, then one row per PR with its icon, stack position (`8.2`, or the PR number), title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). A workstream's PRs are its stack, found from its branches and its linked note. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96; click a count to see its PRs. Weekends don't count toward their age. Click a row to open the PR on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 
@@ -25,7 +25,7 @@ To see one workstream's PRs, right-click it (or its project) in Projects and cho
 
 **No workstream** at the bottom of the PRs tab is an inbox for your open PRs that aren't on a workstream or project yet. Right-click a row to file it; PRs not updated in more than 14 days sit in that repo's archive instead.
 
-Each agent shows one status. A workstream with no tabs always shows the most urgent status under it; a folded row also includes its descendants. Project headers roll up their workstreams. Most urgent first:
+Each agent shows one status. A workstream with no tabs shows the most urgent status under it; a folded workstream with tabs also includes its descendants. An unfolded workstream with tabs shows its own agents' most urgent status. Project headers roll up their workstreams. Most urgent first:
 
 | Status | Means |
 |---|---|
@@ -53,7 +53,7 @@ The Dock badge counts the agents that need you (now or otherwise), but not check
 
 ## Filter by status
 
-In Projects, click the status chips under the tabs to show matching workstreams; select several to combine them, or **All** to clear the filter. **Needs you** includes urgent asks. Counts are agents, not workstreams. Ancestors stay visible but dim when they don't match; folded rows can match their rollup. Click **N more** to show the other agents and shells in one workstream. Offline workstreams don't match. The selection is remembered, including in the rail, and doesn't affect the PRs tab or `herdr-workstreams ls`.
+In Projects, click the status chips under the tabs to show matching workstreams; select several to combine them, or **All** to clear the filter. Scroll the chip row sideways if it doesn't fit. **Needs you** includes urgent asks. Counts are online agents, not workstreams. Ancestors stay visible but dim when they don't match; folded rows can match their rollup. In a matching workstream, other agents and shells hide; click **N more** to show them. Offline workstreams don't match. The selection is remembered, including in the rail, and doesn't affect the PRs tab or `herdr-workstreams ls`.
 
 ## Knowing when an agent needs you
 
@@ -62,7 +62,7 @@ Herdr only marks an agent as waiting while a question form is open. Agents that 
 - starts with `❓`: its last reply ended on a question or listed asks for you, e.g. `❓ Should guest checkout keep the old flow?` or `❓ 2 asks: …`
 - starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
-Focusing an agent's pane marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to all agents under it. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
+Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
 
 A glance that starts with `🚨` or `❗`, or says `needs you now` (e.g. `🚨 urgent: prod creds expire in 10 min`), is **needs you now**: red, above needs you in every rollup, and it posts its own toast once per line, which opens the agent when clicked.
 
@@ -83,14 +83,15 @@ The sidebar writes what it shows to `${HERDR_APP_HOME:-~/.config/herdr-app}/work
 ```sh
 herdr-workstreams          # this terminal's workstream, project, PRs, tickets, and its sibling workstreams' agents
 herdr-workstreams ls       # every workstream by project
-herdr-workstreams --json   # either one as JSON; --terminal t7 looks up another terminal
-herdr-workstreams delete 'Website: Checkout redesign'             # delete it and its descendants
-herdr-workstreams delete 'Website: Checkout redesign' --machine ws # on a remote machine
+herdr-workstreams ls --json # either here or ls as JSON
+herdr-workstreams --terminal t7 --file /path/to/workstreams-state.json # another terminal or snapshot
+herdr-workstreams delete 'Website: Checkout redesign'             # select the root on the local machine
+herdr-workstreams delete 'Website: Checkout redesign' --machine ws # select the root on a remote machine
 ```
 
 It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
-Agents delete workstreams with `herdr-workstreams delete`. It closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root. An unknown workstream is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded.
-`herdr-workstreams delete` is for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
+
+`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root and defaults to the local machine. It returns a JSON result. An unknown workstream is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded. `herdr-workstreams delete` is for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
 
 ## Reorder and nest
 
@@ -100,9 +101,13 @@ Drag a row: a copy follows the pointer and the original dims. Drop a project or 
 
 ## Menus
 
-![A workstream's right-click menu, the + New menu, and a PR's menu](docs/menus.svg)
+![A workstream's right-click menu, the + New menu, an agent's menu, and a PR's menu](docs/menus.svg)
 
-Every workstream has a right-click menu: see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, close its own tabs, or **Delete workstream…**. Delete asks for confirmation and also deletes workstreams nested under it and closes their tabs. A project header's menu shows its PRs, opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
+Every workstream has a right-click menu: mark eligible agents done, see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, open a new tab, close its own tabs, or **Delete workstream…**. Close leaves nested workstreams alone. Delete asks for confirmation and also deletes workstreams nested under it and closes their tabs; the dialog counts descendants and tabs per machine. A project header's menu shows its PRs, opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
+
+Pickers, prompts and confirmations have **Cancel**; Escape closes them too. A running move can be canceled until it has gone too far, after which it finishes.
+
+![Delete confirmation counting workstreams and tabs on each machine, and a move too far along to cancel](docs/dialogs.svg)
 
 ## Install
 
@@ -126,7 +131,9 @@ A sidebar around 268–300 px wide works well.
 
 `workstreams-tabs` is a clone of Herdr's `sheet-tabs` (0.1.21), and `workstreams-pane` is a clone of `sheet-pane` (0.1.19). Both give an agent that needs you, by the sidebar's rule, the same mark Herdr gives an agent with an open question: the pink tab dot and the **Needs you** pill; an urgent one gets a red **Needs you now** pill. The tab bar also drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it. Clones don't get Herdr's updates, so re-clone them when `sheet-tabs` or `sheet-pane` changes.
 
-When tabs overflow, the counts at either end list the hidden tabs; click one to jump to it.
+When tabs overflow, the counts at either end include partly hidden tabs. Click a count to open its picker, then choose a tab to jump to it. The picker shows available icons and status marks; use the arrow keys and Enter to choose, or Escape to close it.
+
+![Tab bar with hidden-tab counts and a picker listing tab icons and statuses](docs/tabs.svg)
 
 ## Move windows
 
@@ -136,7 +143,7 @@ The terminal keeps running and opens in a new tab named after its pane. Moves st
 
 If a move fails after the terminal leaves its pane, the sidebar returns it to its source, recreating the source workstream if it closed. If recovery also fails, the error includes a command for keeping the still-running terminal again.
 
-The terminal menu reproduces Herdr's shipped menu, including terminals without tab panes, and adds the move action. When upgrading Herdr, compare it with the shipped `mods/menu` for new or changed items.
+The terminal menu reproduces Herdr's shipped menu, including terminals without tab panes, and adds **Move to workstream…** and, when an agent has an ask or completion to clear, **Mark done**. When upgrading Herdr, compare it with the shipped `mods/menu` for new or changed items.
 
 ## Registry
 
