@@ -3,7 +3,7 @@ import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualLi
 import { closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, theme, writeTextFile } from "herdr";
 import { editPrefix, editSpaces, groupSpaces, knownKey, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName, workstreamKey, workstreamName } from "./registry.js";
 import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
-import { availableWorkstreams, closesWorkstream, terminalSource } from "./movement.js";
+import { availableWorkstreams, cancelTerminalMove, closesWorkstream, queueTerminalMove, terminalMoveStatus, terminalSource } from "./movement.js";
 
 const OVERLAY = "workstreams.dialog";
 const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
@@ -688,6 +688,7 @@ export class WorkstreamDialog {
 
   dispose() {
     if (this.closed) return;
+    if (this.moveId) cancelTerminalMove(this.moveId, true);
     this.closed = true;
     this.input?.release();
     this.scroll.release();
@@ -696,6 +697,18 @@ export class WorkstreamDialog {
 
   close() { this.dispose(); closeOverlay(this.p.overlay); }
   alive = () => !this.closed && (!shared(OVERLAY) || shared(OVERLAY) === this.p.overlay);
+
+  cancel(cx) {
+    if (this.view === "terminal-confirm" && this.busy && this.moveId) {
+      if (cancelTerminalMove(this.moveId) === "finishing") {
+        this.tooLate = true;
+        cx.notify();
+        return;
+      }
+      this.moveId = null;
+    } else if (this.busy) return;
+    this.close();
+  }
 
   menuItems() {
     if (this.menu === "terminal") return [{ label: "Move to workstream…", action: "terminal-pick" }];
@@ -1003,15 +1016,40 @@ export class WorkstreamDialog {
     cx.notify();
   }
 
-  terminalMove(goThere, _cx) {
+  terminalMove(goThere, cx) {
     if (this.busy || !this.alive()) return;
     this.busy = true;
-    const saved = shared("workstreams.terminalMoves");
-    const queue = Array.isArray(saved) ? saved : [];
+    this.error = null;
+    this.tooLate = false;
+    this.moveId = this.p.overlay;
     const destination = this.pendingDestination.workstream ? { ...this.pendingDestination, notes: this.p.notes ?? [] } : this.pendingDestination;
-    setShared("workstreams.terminalMoves", [...queue, { terminal: this.p.terminal, destination, goThere, confirmedClose: this.confirmedClose }]);
-    run("workstreams.execute-terminal-move");
-    this.close();
+    queueTerminalMove({ id: this.moveId, terminal: this.p.terminal, destination, goThere, confirmedClose: this.confirmedClose });
+    try { run("workstreams.execute-terminal-move"); }
+    catch (error) {
+      cancelTerminalMove(this.moveId);
+      this.moveId = null;
+      this.busy = false;
+      this.error = message(error);
+      cx.notify();
+      return;
+    }
+    cx.notify();
+    cx.spawn(async cx => {
+      while (this.alive() && this.moveId) {
+        const status = terminalMoveStatus(this.moveId);
+        if (status?.phase === "done" || status?.phase === "failed") {
+          cancelTerminalMove(this.moveId);
+          this.moveId = null;
+          if (status.phase === "done") { this.close(); return; }
+          this.busy = false;
+          this.tooLate = false;
+          this.error = status.error;
+          cx.notify();
+          return;
+        }
+        await cx.sleep(100);
+      }
+    });
   }
 
   submit(cx) {
@@ -1143,7 +1181,7 @@ export class WorkstreamDialog {
     });
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
-        if (e.key === "escape") { if (!this.busy) this.close(); cx.stop_propagation(); return; }
+        if (e.key === "escape") { this.cancel(cx); cx.stop_propagation(); return; }
         if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "delete-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
         if (!list.length) return;
         if (e.key === "down") this.at = (this.at + 1) % list.length;
@@ -1167,15 +1205,18 @@ export class WorkstreamDialog {
             if (entry?.index != null) { this.at = entry.index; this.submit(cx); }
           }))
         .child(Scrollbar.vertical("workstreams-choices").absolute().inset_0())))
+      .when(this.view === "picker", el => el.child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-picker", "Cancel", () => this.close()))))
       .when(this.view === "confirm", el => el.child(div().text_size(15).font_semibold().child("Replace existing prefix?"))
         .child(div().pt(10).child(`This note uses “${this.pendingPrefix.old}”. Replace it with “${this.project.name}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel", "Cancel", () => this.close()))
           .child(button("workstreams-confirm", this.busy ? "Working…" : "Replace", (_e, cx) => this.submit(cx)))))
       .when(this.view === "link-confirm", el => el.child(div().text_size(15).font_semibold().child(`Rename to “${this.pendingLink.suggestion}”?`))
-        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep", "Keep name", (_e, cx) => this.linkChoice(false, cx)))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-link", "Cancel", () => this.close()))
+          .child(button("workstreams-keep", "Keep name", (_e, cx) => this.linkChoice(false, cx)))
           .child(button("workstreams-rename", "Rename", (_e, cx) => this.linkChoice(true, cx)))))
       .when(this.view === "move-confirm", el => el.child(div().text_size(15).font_semibold().child(`Also rename to “${this.pendingMove.suggestion}”?`))
-        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-keep-move", "Keep name", (_e, cx) => this.moveChoice(false, cx)))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-move", "Cancel", () => this.close()))
+          .child(button("workstreams-keep-move", "Keep name", (_e, cx) => this.moveChoice(false, cx)))
           .child(button("workstreams-rename-move", "Rename", (_e, cx) => this.moveChoice(true, cx)))))
       .when(this.view === "unlink-confirm", el => el.child(div().text_size(15).font_semibold().child(`Unlink from “${this.p.note.file}”?`))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-unlink", "Cancel", () => this.close()))
@@ -1209,7 +1250,8 @@ export class WorkstreamDialog {
       })
       .when(this.view === "terminal-confirm", el => el.child(div().text_size(15).font_semibold().child(`Move to “${this.pendingDestination.space?.name ?? this.pendingDestination.name}”?`))
         .when(Boolean(this.confirmedClose), box => box.child(div().pt(10).child("This is the last pane in its workstream. Moving it will close that workstream.")))
-        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-terminal", "Cancel", () => { if (!this.busy) this.close(); }))
+        .when(Boolean(this.tooLate), box => box.child(div().pt(10).text_color(t.dim).child("Too far along to cancel; finishing")))
+        .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-terminal", "Cancel", (_e, cx) => this.cancel(cx)))
           .child(button("workstreams-move-terminal", this.busy ? "Moving…" : "Move", (_e, cx) => this.terminalMove(false, cx)))
           .child(button("workstreams-move-terminal-go", "Move & go there", (_e, cx) => this.terminalMove(true, cx)))))
       .when(this.view === "prompt", el => el.child(h_flex().pt(20).gap(8).justify_end()
