@@ -142,17 +142,28 @@ function deleteSelection(name, machine, notes = []) {
   return { members, aliases };
 }
 const offlineSuffix = " is offline; delete it once it's back";
-const offlineMessage = machine => `${machine ?? "local machine"}${offlineSuffix}`;
+const offlineMessage = (machine, action = "delete") => `${machine ?? "local machine"} is offline; ${action} it once it's back`;
 
 
-function requireDeletable(members, saved = knownWorkstreams()) {
+function requireOnline(members, action, saved = knownWorkstreams()) {
   const layouts = new Map(machines().map(item => [item.name ?? null, item.layout]));
   const listed = new Set(spaces().map(space => space.machine ?? null));
   for (const item of members) {
     const machine = item.space?.machine ?? item.machine ?? null, layout = layouts.get(machine);
     const offline = layout === "unavailable" || layout === "loading" || (machine !== null && (layout !== "ready" || !listed.has(machine)));
-    if (offline && (item.space || saved[knownKey(machine, workstreamName(item))]?.spaceId)) throw new Error(offlineMessage(machine));
+    if (offline && (item.space || saved[knownKey(machine, workstreamName(item))]?.spaceId)) throw new Error(offlineMessage(machine, action));
   }
+}
+
+function requireDeletable(members, saved) { requireOnline(members, "delete", saved); }
+
+function requireRenameable(node) {
+  const nodes = [node], members = [];
+  for (let index = 0; index < nodes.length; index++) {
+    members.push(nodes[index].item);
+    nodes.push(...nodes[index].children);
+  }
+  requireOnline(members, "rename");
 }
 
 export function deleteWorkstream(name, machine, notes = []) {
@@ -488,6 +499,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     ? !projectMain.space && projectMain.name === space.name && (projectMain.machine ?? null) === (space.machine ?? null)
     : projectMain.space?.id === space.id);
   const prefix = main ? group.prefix || space.name : space.name;
+  if (node && cascade) requireRenameable(node);
   if (node) moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix, false);
   const changes = node && cascade ? subtreeRenames(node, name, prefix) : space.withoutSpace ? [] : [{ space, name }];
   const projectNote = group?.projectNote;
@@ -528,6 +540,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
         }, journal, alive);
         ensureActive(alive);
       }
+      if (node && cascade) requireRenameable(node);
       if (space.withoutSpace) requireSpace(space, notes);
       for (const change of changes) requireSpace(change.space);
       ensureActive(alive);

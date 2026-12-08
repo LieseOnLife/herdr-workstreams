@@ -286,6 +286,58 @@ test("cross-machine ancestors prefer live spaces, then the laptop, without hidin
   assert.equal(entries.filter(entry => workstreamName(entry.item) === remote.name).length, 2);
 });
 
+test("same-machine parents own their children before cross-machine fallback", () => {
+  const spaces = [
+    { id: 'p', name: 'P', machine: null },
+    { id: 'a', name: 'P: a', machine: null },
+    { id: 'ws/a', name: 'P: a', machine: 'ws' },
+    { id: 'ws/b', name: 'P: a: b', machine: 'ws' },
+    { id: 'other/b', name: 'P: a: other', machine: 'other' },
+  ];
+  const entries = treeOrder(groupSpaces(spaces, [])[0], new Set());
+  assert.equal(entries.find(entry => entry.item.space?.id === 'ws/b').parent.item.space.id, 'ws/a');
+  assert.equal(entries.find(entry => entry.item.space?.id === 'other/b').parent.item.space.id, 'a');
+});
+
+test("real remembered records outrank laptop phantoms for merging and parent fallback", () => {
+  for (const evidence of [{ spaceId: 'ws/a' }, { hadSpace: true }]) {
+    const phantom = { name: 'P: a', machine: null, project: 'P' };
+    const real = { name: 'P: a', machine: 'ws', project: 'P', ...evidence };
+    const known = { '[null,"P: a"]': phantom, '["ws","P: a"]': real };
+    const root = { id: 'p', name: 'P', machine: null };
+    const child = { id: 'other/c', name: 'P: a: child', machine: 'other' };
+    const group = groupSpaces([root, child], [], {}, {}, known)[0];
+    assert.deepEqual(group.known, [real]);
+    assert.deepEqual(group.mergedKnownKeys, [{ key: '[null,"P: a"]', owner: '["ws","P: a"]' }]);
+    let entries = treeOrder(group, new Set());
+    assert.equal(entries.find(entry => entry.item.space?.id === 'other/c').parent.item.machine, 'ws');
+
+    // Exercise tree preference independently of groupSpaces' phantom merging.
+    const raw = { ...group, known: [phantom, real] };
+    entries = treeOrder(raw, new Set());
+    assert.equal(entries.find(entry => entry.item.space?.id === 'other/c').parent.item.machine, 'ws');
+  }
+});
+
+test("remote Swarm nests under the one laptop AWS Org Transfer", () => {
+  const main = 'Pooling: AWS Org Transfer', swarm = `${main}: 🐝Swarm`;
+  const spaces = [
+    { id: 'main', name: main, machine: null },
+    { id: 'ws/pr1', name: `${swarm}: pr1`, machine: 'ws' },
+    { id: 'ws/pr2', name: `${swarm}: pr2`, machine: 'ws' },
+  ];
+  const known = {
+    [JSON.stringify([null, main])]: { name: main, machine: null, project: 'Pooling', spaceId: 'main' },
+    [JSON.stringify(['ws', swarm])]: { name: swarm, machine: 'ws', project: 'Pooling' },
+  };
+  const entries = treeOrder(groupSpaces(spaces, [], {}, {}, known)[0], new Set());
+  assert.equal(entries.filter(entry => workstreamName(entry.item) === main).length, 1);
+  const row = entries.find(entry => workstreamName(entry.item) === swarm);
+  assert.equal(row.item.machine, 'ws');
+  assert.equal(row.parent.item.space.id, 'main');
+  assert.deepEqual(row.children.map(child => child.item.space.id), ['ws/pr1', 'ws/pr2']);
+});
+
 test("spaceless workstreams roll up status, inherit notes, and rename descendants", () => {
   const note = parseNote('/a.md', '---\nherdr_spaces: ["P: a"]\n---\n');
   const spaces = [{ id: 'c', name: 'P: a: b: c' }, { id: 'd', name: 'P: a: d' }];
