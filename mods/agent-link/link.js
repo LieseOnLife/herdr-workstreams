@@ -1,4 +1,5 @@
-import { notify, run, terminals } from "herdr";
+import { focused, notify, run, setShared, shared, terminals } from "herdr";
+import { BACK_KEY, remember } from "./history.js";
 
 export function handleLink(click) {
   if (click.link.kind !== "url") return "pass";
@@ -12,6 +13,9 @@ export function handleLink(click) {
   if (!terminals().some((item) => item.address === terminal && item.state === "live" && item.status)) {
     notify({ title: "Agent not found", body: `Unknown terminal: ${terminal}`, level: "warning" });
   } else {
+    // Remember where she was before the jump moves her: the tab bar's Back returns there.
+    const history = shared(BACK_KEY), next = remember(history, focused() ?? click.source, terminal);
+    if (next !== history) setShared(BACK_KEY, next);
     run("agent.focus", { terminal });
   }
   return "handled";

@@ -136,6 +136,8 @@ A sidebar around 268–300 px wide works well.
 
 When tabs overflow, the counts at either end include partly hidden tabs. Click a count to open its picker, then choose a tab to jump to it. The picker shows available icons and status marks; use the arrow keys and Enter to choose, or Escape to close it.
 
+After an agent link jumps you somewhere, a back arrow appears at the left of the tab bar. Click it (or pick **Back to where an agent link jumped from** in the command palette) to return to the space, tab and pane you were on; each click undoes one more jump, up to the last 20, and the arrow goes away when there is nothing left. If that pane moved, Back follows it; if it or its tab was closed, a toast says so. `agent-link` records each jump in the shared value `agent-link.back`, so Back needs both mods installed.
+
 ![Tab bar with hidden-tab counts and a picker listing tab icons and statuses](docs/tabs.svg)
 
 ## Move windows
