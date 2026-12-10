@@ -48,8 +48,11 @@ function rows(items, now) {
 function find(node, id) {
   if (!node || typeof node !== "object" || node.hidden) return null;
   if (node.id === id) return node;
+  const selected = node.type === "stack"
+    ? (node.children ?? []).find(child => child.id === node.active && !child.hidden) ?? (node.children ?? []).find(child => !child.hidden)
+    : null;
   for (const child of node.children ?? []) {
-    if (node.type === "stack" && child.id !== node.active) continue;
+    if (node.type === "stack" && child !== selected) continue;
     const found = find(child, id);
     if (found) return found;
   }
@@ -84,7 +87,7 @@ export default class Notifications extends View {
     const now = Date.now(), minute = Math.floor(now / 60000);
     if (minute !== this.pruneMinute) { this.pruneMinute = minute; this.prune(); }
     const panel = find(layout(), "panel"), body = find(panel, "panel-body"), w = window();
-    if (!body || body.active !== "notifications" || w?.visible === false || w?.active === false) return;
+    if (!body || !find(body, "notifications") || w?.visible === false || w?.active === false) return;
     const offset = this.scroll.offset().y, height = this.scroll.viewport_size().height;
     if (height > 0 && (shared(HISTORY) ?? []).some(n => !n.read)) {
       let top = 0;

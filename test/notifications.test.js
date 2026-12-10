@@ -48,9 +48,10 @@ const KEY = 'workstreams.notifications';
 const DAY = 86400000;
 
 function fixture() {
+  delete globalThis[Symbol.for('workstreams.toast.session')];
   const state = globalThis.__notificationsTest = {
     props: {}, shared: {}, commands: [], closed: [], window: { visible: true, active: true },
-    layout: { id: 'panel', children: [{ id: 'panel-body', active: 'notifications' }] },
+    layout: { id: 'panel', children: [{ id: 'panel-body', type: 'stack', active: 'notifications', children: [{ id: 'files' }, { id: 'notifications' }] }] },
   };
   const cx = { notify() {}, timer: { every(_ms, fn) { state.tick = fn; } } };
   return { state, cx };
@@ -84,8 +85,9 @@ test('toast records once while retaining its rendering and click action', () => 
   const view = toast(state, { action, level: 'warning', icon: 'icon.svg' });
   const root = view.render(cx);
   assert.match(text(root), /Agent needs you/); assert.match(text(root), /Question/);
-  assert.deepEqual(state.shared[KEY].map(({ id, title, body, level, icon, action, read }) => ({ id, title, body, level, icon, action, read })),
-    [{ id: 'toast-1', title: 'Agent needs you', body: 'Question', level: 'warning', icon: 'icon.svg', action, read: false }]);
+  assert.deepEqual(state.shared[KEY].map(({ title, body, level, icon, action, read }) => ({ title, body, level, icon, action, read })),
+    [{ title: 'Agent needs you', body: 'Question', level: 'warning', icon: 'icon.svg', action, read: false }]);
+  assert.ok(state.shared[KEY][0].id);
   view.render(cx); assert.equal(state.shared[KEY].length, 1);
   clickableHaveIds(root); root.handlers.on_click();
   assert.deepEqual(state.commands, [{ name: 'agent.focus', args: { terminal: 't1' } }]);
@@ -98,8 +100,56 @@ test('identical titles and bodies within five seconds are deduplicated', () => {
     toast(state, {}); now += 5000; toast(state, { overlay: 'toast-2' });
     assert.equal(state.shared[KEY].length, 1);
     now++; toast(state, { overlay: 'toast-3' }); toast(state, { overlay: 'toast-4', body: 'Different' });
-    assert.deepEqual(state.shared[KEY].map(n => n.id), ['toast-1', 'toast-3', 'toast-4']);
+    assert.deepEqual(state.shared[KEY].map(n => n.body), ['Question', 'Question', 'Different']);
   } finally { Date.now = original; }
+});
+
+test('a recycled overlay id after restart records a new notification', t => {
+  t.mock.method(Date, 'now', () => 2000000000000);
+  let random = 0;
+  t.mock.method(Math, 'random', () => ++random / 10);
+  const { state } = fixture();
+  toast(state, { overlay: 'o1', title: 'Earlier' });
+  const previous = state.shared[KEY][0].id;
+  delete globalThis[Symbol.for('workstreams.toast.session')];
+  toast(state, { overlay: 'o1', title: 'New' });
+  assert.deepEqual(state.shared[KEY].map(n => n.title), ['Earlier', 'New']);
+  assert.notEqual(state.shared[KEY][1].id, previous);
+});
+
+test('reinitializing one overlay does not record it twice later in the session', t => {
+  let now = 2000000000000;
+  t.mock.method(Date, 'now', () => now);
+  const { state } = fixture();
+  toast(state, { overlay: 'o1' });
+  now += 6000;
+  toast(state, { overlay: 'o1' });
+  assert.equal(state.shared[KEY].length, 1);
+});
+
+test('toast body preserves multiline content and offers the full text in a tooltip', () => {
+  const { state, cx } = fixture(), body = 'First line\nSecond line\nThird line';
+  const root = toast(state, { body }).render(cx);
+  function bodyNode(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (node.styles?.tooltip?.[0] === body) return node;
+    for (const child of node.children ?? []) { const found = bodyNode(child); if (found) return found; }
+    return null;
+  }
+  const node = bodyNode(root);
+  assert.ok(node); assert.equal(text(node), body);
+  assert.deepEqual(node.styles.max_h, [32]);
+  assert.ok(node.styles.whitespace_normal); assert.ok(node.styles.overflow_hidden);
+});
+
+test('back-to-back toast initializations retain both notifications', async () => {
+  const { state } = fixture();
+  await Promise.all([
+    Promise.resolve().then(() => toast(state, { overlay: 'o1', title: 'First' })),
+    Promise.resolve().then(() => toast(state, { overlay: 'o2', title: 'Second' })),
+  ]);
+  assert.deepEqual(state.shared[KEY].map(n => n.title), ['First', 'Second']);
+  assert.notEqual(state.shared[KEY][0].id, state.shared[KEY][1].id);
 });
 
 test('history removes entries older than fourteen days and retains the newest 300', () => {
@@ -108,7 +158,7 @@ test('history removes entries older than fourteen days and retains the newest 30
     ...Array.from({ length: 300 }, (_, i) => ({ id: String(i), at: now - 1000 + i, title: String(i), read: false }))];
   toast(state, { overlay: 'new', title: 'new' });
   assert.equal(state.shared[KEY].length, 300);
-  assert.equal(state.shared[KEY][0].id, '1'); assert.equal(state.shared[KEY].at(-1).id, 'new');
+  assert.equal(state.shared[KEY][0].id, '1'); assert.equal(state.shared[KEY].at(-1).title, 'new');
 });
 
 test('opening the panel marks only visible items read and clicking runs their action', t => {
@@ -148,6 +198,21 @@ test('notifications stay unread while their panel or an ancestor is hidden', () 
   state.tick(cx);
   assert.equal(state.shared[KEY][0].read, false);
   state.window.active = true;
+  state.tick(cx);
+  assert.equal(state.shared[KEY][0].read, true);
+});
+
+test('hidden active stack children do not acknowledge invisible notifications', () => {
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[KEY] = [{ id: '1', at: now, title: 'One', read: false }];
+  const view = panel(state, cx), body = state.layout.children[0];
+  view.scroll.height = 200;
+  body.children[1].hidden = true;
+  state.tick(cx);
+  assert.equal(state.shared[KEY][0].read, false);
+  body.children[1].hidden = false;
+  body.children[0].hidden = true;
+  body.active = 'files';
   state.tick(cx);
   assert.equal(state.shared[KEY][0].read, true);
 });
