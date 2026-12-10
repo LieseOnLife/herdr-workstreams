@@ -72,6 +72,8 @@ function hosted(state, cx, index) {
   state.props = { ...spec.props, overlay: id };
   const view = new Toast(); view.init({}, cx); return view;
 }
+// The queue worker's 250 ms timer; hosted toasts add their own 500 ms fit checks.
+function queueTick(state) { state.every.filter(e => e.ms === 250).at(-1).fn(); }
 function panel(state, cx) { state.props = { bare: true }; const view = new Notifications(); view.init({}, cx); return view; }
 function find(node, id) {
   if (!node || typeof node !== 'object') return null;
@@ -344,11 +346,27 @@ test('a zoom or width change requeues a toast that no longer fits', () => {
   width = 300; view.render(cx);
   assert.equal(state.tasks.at(-1).ms, 0); state.tasks.at(-1).fn();
   assert.equal(state.shared['workstreams.toasts.queue'][0].id, originalId);
-  hosted(state, cx, 1); width = 1200; state.zoom = 2; state.every[0].fn();
+  hosted(state, cx, 1); width = 1200; state.zoom = 2; queueTick(state);
   assert.equal(state.overlays[2].spec.props.item.id, originalId);
   assert.deepEqual(state.overlays[2].spec.at, { x: 488, y: 624 });
   hosted(state, cx, 2);
   assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+});
+
+test('a pure resize requeues an overflowing toast from its own timer, without a render', () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  let height = 800; globalThis.window.viewport_size = () => ({ width: 1200, height });
+  toast(state, { overlay: 'o1', title: 'One' });
+  hosted(state, cx, 0);
+  const fit = state.every.find(e => e.ms === 500);
+  assert.ok(fit, 'a hosted toast checks its fit on a timer');
+  fit.fn();
+  assert.deepEqual(state.shared['workstreams.toasts.queue'] ?? [], [], 'a toast that fits stays');
+  height = 40; fit.fn();
+  assert.equal(state.closed.at(-1), state.overlays[0].id);
+  assert.equal(state.shared['workstreams.toasts.queue'][0].id, state.shared[KEY][0].id);
+  fit.fn();
+  assert.equal(state.shared['workstreams.toasts.queue'].length, 1, 'requeued once, not every tick');
 });
 
 test('teardown never drains queued notifications and an unacknowledged open survives recovery', async () => {
@@ -363,13 +381,13 @@ test('teardown never drains queued notifications and an unacknowledged open surv
   assert.equal(state.overlays.length, 3, 'close during teardown does not open a queued toast');
   assert.equal(state.shared['workstreams.toasts.queue'][0].id, waitingId);
   delete globalThis[Symbol.for('workstreams.toast.session')];
-  hosted(state, cx, 2); state.every[0].fn();
+  hosted(state, cx, 2); queueTick(state);
   assert.equal(state.overlays[3].spec.props.item.id, waitingId);
   assert.equal(state.shared['workstreams.toasts.queue'][0].id, waitingId, 'opening is not an acknowledgement');
   delete globalThis[Symbol.for('workstreams.toast.session')];
   hosted(state, cx, 3);
   assert.equal(state.closed.at(-1), state.overlays[3].id);
-  hosted(state, cx, 2); state.every[1].fn();
+  hosted(state, cx, 2); queueTick(state);
   assert.equal(state.overlays[4].spec.props.item.id, waitingId);
   hosted(state, cx, 4);
   assert.deepEqual(state.shared['workstreams.toasts.queue'], []);

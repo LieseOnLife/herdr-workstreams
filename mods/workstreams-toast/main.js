@@ -176,6 +176,12 @@ export default class Toast extends View {
         setShared(QUEUE, queue.filter(item => item.id !== p.item.id || item.session !== session.id));
       }
       cx.timer.after(p.until - Date.now(), () => this.dismiss());
+      // Herdr caches renders and a resize alone doesn't invalidate them, so check the fit on a timer.
+      cx.timer.every(500, () => {
+        if (this.reflowScheduled) return;
+        const open = (shared(OPEN) ?? []).filter(item => item.session === p.session);
+        if (!fits(p, open, globalThis.window.viewport_size(), settings().zoom)) { this.reflowScheduled = true; this.requeue(); }
+      });
       return;
     }
     this.details = detailsFor(p.action);
