@@ -536,6 +536,53 @@ test("a handled delete request notifies the sidebar once", async () => {
   assert.equal(JSON.parse(files.get(`${dir}/one.result.json`)).ok, true);
 });
 
+test("project delete waits for the registry before acting on a note-backed project", async () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: a', machine: null, tabs: [] }, { id: 'b', name: 'P: b', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  view.registryReady = false;
+  renderFixture(view, state);
+  const dir = '/home/.config/herdr-app/data/workstreams/requests', request = `${dir}/one.request.json`, note = '/vault/P.md';
+  const text = '---\ntype: project-index\nherdr_links: [https://github.com/a/b/pull/1]\n---\nbody\n';
+  const files = new Map([[request, JSON.stringify({ id: 'one', name: 'P', machine: null, kind: 'project', at: Date.now() })], [note, text]]);
+  state.exec = async command => ({ code: 0, stdout: `${command === 'find' ? request : note}\0`, stderr: '' });
+  state.read = async path => files.get(path) ?? null;
+  state.write = async (path, text, expected) => { assert.equal(files.get(path) ?? null, expected); files.set(path, text); };
+  const jobs = [], cx = { notify() {}, spawn(work) { jobs.push(work(cx)); } };
+  view.startDeleteRequests(cx);
+  await jobs[0];
+  assert.equal(files.get(note), text);
+  assert.deepEqual(state.commands, []);
+  assert.equal(files.has(`${dir}/one.result.json`), false);
+  assert.ok(files.has(`${dir}/one.loading.json`));
+  view.scanRegistry(cx);
+  await jobs[1];
+  await jobs[2];
+  assert.equal(files.get(note), '---\ntype: project-index\n---\nbody\n');
+  assert.equal(JSON.parse(files.get(`${dir}/one.result.json`)).ok, true);
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'b']);
+});
+
+test("a registry scan starting during request discovery defers project deletion", async () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: a', machine: null, tabs: [] }, { id: 'b', name: 'P: b', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  renderFixture(view, state);
+  const dir = '/home/.config/herdr-app/data/workstreams/requests', request = `${dir}/one.request.json`;
+  const files = new Map([[request, JSON.stringify({ id: 'one', name: 'P', machine: null, kind: 'project', at: Date.now() })]]);
+  let release;
+  state.exec = () => new Promise(resolve => { release = resolve; });
+  state.read = async path => files.get(path) ?? null;
+  state.write = async (path, text, expected) => { assert.equal(files.get(path) ?? null, expected); files.set(path, text); };
+  let job;
+  const cx = { notify() {}, spawn(work) { job = work(cx); } };
+  view.startDeleteRequests(cx);
+  view.registryReady = false;
+  release({ code: 0, stdout: `${request}\0`, stderr: '' });
+  await job;
+  assert.ok(files.has(`${dir}/one.loading.json`));
+  assert.equal(files.has(`${dir}/one.result.json`), false);
+  assert.deepEqual(state.commands, []);
+});
+
 test("an external rename that changes only the leading emoji retains both full names", () => {
   const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: '🧪 P: a', machine: null, tabs: [] }]);
   renderFixture(view, state);

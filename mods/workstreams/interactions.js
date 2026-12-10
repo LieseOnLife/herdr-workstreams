@@ -191,14 +191,14 @@ function forgetMembers(members, aliases, saved = knownWorkstreams()) {
   setShared("workstreams.known", next);
 }
 
-function deleteMembers(members, aliases, saved, forget = true) {
+function deleteMembers(members, aliases, saved) {
   const tabsClosed = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0), ids = [];
   for (const item of members) if (item.space) {
     run("space.close", { id: item.space.id, confirmed: true });
     ids.push(item.space.id);
   }
   if (ids.length) setShared("workstreams.deleting", [...new Set([...(shared("workstreams.deleting") ?? []), ...ids])]);
-  if (forget) forgetMembers(members, aliases, saved);
+  forgetMembers(members, aliases, saved);
   return { ok: true, deleted: [...new Set(members.map(workstreamName))], tabsClosed };
 }
 
@@ -228,32 +228,34 @@ function projectSelection(name, notes) {
 }
 
 export async function deleteProject(name, dirs, notes = [], permit = null) {
-  let selection = projectSelection(name, notes);
+  const selection = projectSelection(name, notes);
   requireDeletable(selection.members);
   const paths = selection.names.length ? await matchedNotes(dirs, selection.names, active) : [];
-  if (selection.note) {
-    const text = await readTextFile(selection.note.path);
-    if (text === null) throw new Error(`Note not found: ${selection.note.path}`);
-    unlinkProjectNote(text);
-  }
   if (permit && !(await permit())) return null;
-  const current = projectSelection(name, notes);
-  requireDeletable(current.members);
   const identity = value => JSON.stringify([value.members.map(item => [item.space?.id ?? null, item.space?.machine ?? item.machine ?? null, workstreamName(item)]), value.aliases, value.note?.path, value.names]);
-  if (identity(current) !== identity(selection)) throw new Error("The project changed; try deleting it again");
-  selection = current;
-  const result = deleteMembers(selection.members, selection.aliases, knownWorkstreams(), false);
-  try { await transaction(active, async journal => {
-    for (const path of paths) if (path !== selection.note?.path) {
-      await updateNote(path, text => {
-        const linked = parseNote(path, text)?.spaces ?? [];
-        for (const name of selection.names) if (linked.includes(name)) text = editSpaces(text, { remove: name });
-        return text;
-      }, journal, active);
-    }
-    if (selection.note) await updateNote(selection.note.path, unlinkProjectNote, journal, active);
-  }); } catch (error) { throw new Error(`Tabs may have closed, but unlinking notes failed: ${message(error)}`); }
-  forgetMembers(selection.members, selection.aliases);
+  const cancelled = Symbol("cancelled delete request");
+  let result;
+  try {
+    await transaction(active, async journal => {
+      for (const path of paths) if (path !== selection.note?.path) {
+        await updateNote(path, text => {
+          const linked = parseNote(path, text)?.spaces ?? [];
+          for (const name of selection.names) if (linked.includes(name)) text = editSpaces(text, { remove: name });
+          return text;
+        }, journal, active);
+      }
+      if (selection.note) await updateNote(selection.note.path, unlinkProjectNote, journal, active);
+      for (const entry of journal) if (await readTextFile(entry.path) !== entry.after) throw new Error(`Note changed while deleting project: ${entry.path}`);
+      if (permit && !(await permit())) throw cancelled;
+      const current = projectSelection(name, notes);
+      requireDeletable(current.members);
+      if (identity(current) !== identity(selection)) throw new Error("The project changed; try deleting it again");
+      result = deleteMembers(current.members, current.aliases, knownWorkstreams());
+    });
+  } catch (error) {
+    if (error === cancelled) return null;
+    throw error;
+  }
   const placements = shared("workstreams.prs") ?? {}, label = projectLabel(name);
   const remaining = Object.fromEntries(Object.entries(placements).filter(([, item]) => typeof item?.project !== "string" || projectLabel(item.project) !== label));
   if (Object.keys(remaining).length !== Object.keys(placements).length) setShared("workstreams.prs", remaining);
@@ -261,7 +263,7 @@ export async function deleteProject(name, dirs, notes = [], permit = null) {
 }
 
 
-export async function processDeleteRequests(dir, notes = [], now = Date.now(), dirs = []) {
+export async function processDeleteRequests(dir, notes = [], now = Date.now(), dirs = [], registryReady = () => true, onDeferred = () => {}) {
   const started = Date.now(), current = () => now + Date.now() - started;
   let changed = false;
   const listing = await exec("find", [dir, "-maxdepth", "1", "-type", "f", "-name", "*.request.json", "-print0"], { timeout: 5000 });
@@ -281,7 +283,17 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
       if (await readTextFile(path) !== text || current() - request.at >= 10000) continue;
       try {
         if (typeof request.name !== "string" || !request.name || !(request.machine === null || typeof request.machine === "string") || ![undefined, "project"].includes(request.kind)) throw new Error("Invalid delete request");
-        result = request.kind === "project" ? await deleteProject(request.name, dirs, notes, async () => await readTextFile(path) === text && current() - request.at < 10000) : deleteWorkstream(request.name, request.machine, notes);
+        if (request.kind === "project" && !registryReady()) {
+          const loading = `${dir}/${request.id}.loading.json`;
+          if (await readTextFile(loading) === null) {
+            try { await writeTextFile(loading, "", null); }
+            catch (error) { if (await readTextFile(loading) === null) throw error; }
+          }
+          onDeferred();
+          continue;
+        }
+        const currentNotes = typeof notes === "function" ? notes() : notes;
+        result = request.kind === "project" ? await deleteProject(request.name, dirs, currentNotes, async () => await readTextFile(path) === text && current() - request.at < 10000) : deleteWorkstream(request.name, request.machine, currentNotes);
       } catch (error) { result = { ok: false, error: message(error) }; }
       if (!result) continue;
       const recent = Object.fromEntries(Object.entries(cached).filter(([, entry]) => current() - entry.at < 10000));

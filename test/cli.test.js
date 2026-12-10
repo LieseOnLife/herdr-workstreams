@@ -171,6 +171,22 @@ test("delete CLI expires relative to request creation and removes its request", 
   assert.deepEqual(readdirSync(dir), []);
 });
 
+test("project CLI waits until its deadline and reports a loading registry", async t => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-project-loading-')), dir = join(home, 'data/workstreams/requests'), errors = [];
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const nudge = () => {
+    const request = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
+    writeFileSync(join(dir, `${request.id}.loading.json`), '');
+    now += 10000;
+    return { status: 0 };
+  };
+  assert.equal(await deleteCommand(['P'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), nudge, true), 1);
+  assert.match(errors[0], /sidebar.*still loading/i);
+  assert.equal(now, 11000);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
 test("delete CLI waits for a partially written result", async () => {
   const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-partial-')), dir = join(home, 'data/workstreams/requests'), output = [], errors = [];
   const nudge = () => {

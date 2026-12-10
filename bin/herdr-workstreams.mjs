@@ -84,7 +84,7 @@ export async function deleteCommand(argv, env, out = console.log, err = console.
     err(USAGE); return 2;
   }
   const id = randomUUID(), dir = `${env.HERDR_APP_HOME || `${homedir()}/.config/herdr-app`}/data/workstreams/requests`;
-  const requestPath = `${dir}/${id}.request.json`, tempPath = `${dir}/${id}.tmp`, resultPath = `${dir}/${id}.result.json`;
+  const requestPath = `${dir}/${id}.request.json`, tempPath = `${dir}/${id}.tmp`, resultPath = `${dir}/${id}.result.json`, loadingPath = `${dir}/${id}.loading.json`;
   try {
     await mkdir(dir, { recursive: true });
     const at = Date.now(), deadline = at + 10000;
@@ -106,10 +106,16 @@ export async function deleteCommand(argv, env, out = console.log, err = console.
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
+    if (project) {
+      let loading = false;
+      try { await readFile(loadingPath, "utf8"); loading = true; }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (loading) throw new Error("The workstreams sidebar is still loading its registry");
+    }
     throw new Error("Timed out waiting for the workstreams sidebar");
   } catch (error) { err(error.message); return 1; }
   finally {
-    await Promise.all([tempPath, requestPath, resultPath].map(path => unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; })));
+    await Promise.all([tempPath, requestPath, resultPath, loadingPath].map(path => unlink(path).catch(error => { if (error.code !== "ENOENT") throw error; })));
   }
 }
 

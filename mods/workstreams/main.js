@@ -179,6 +179,7 @@ export default class Workstreams extends View {
     this.registryRevision = shared("workstreams.registryRevision");
     this.deleteBusy = false;
     this.deletePending = false;
+    this.deleteWaiting = false;
     this.deleteAt = 0;
     this.badge = null;
     this.wasVisible = Boolean(window()?.visible);
@@ -267,7 +268,11 @@ export default class Workstreams extends View {
   }
 
   scanRegistry(cx) {
-    if (!this.dirs.length) { this.notes = []; this.registryDue = 0; this.registryReady = true; cx.notify(); return; }
+    if (!this.dirs.length) {
+      this.notes = []; this.registryDue = 0; this.registryReady = true; cx.notify();
+      if (this.deleteWaiting) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
+      return;
+    }
     if (this.registryBusy) { this.registryDue = Date.now() + 500; return; }
     this.registryBusy = true;
     this.registryReady = false;
@@ -297,6 +302,7 @@ export default class Workstreams extends View {
         // Keep the last good registry if the scanner cannot start or times out.
       }
       this.registryBusy = false;
+      if (this.registryReady && this.deleteWaiting) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
     });
   }
 
@@ -732,7 +738,13 @@ export default class Workstreams extends View {
     this.deleteAt = Date.now();
     this.deleteBusy = true;
     cx.spawn(async cx => {
-      try { if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, this.notes, Date.now(), this.dirs)) cx.notify(); }
+      try {
+        const deferred = () => {
+          this.deleteWaiting = true;
+          if (this.registryReady) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
+        };
+        if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, () => this.notes, Date.now(), this.dirs, () => this.registryReady, deferred)) cx.notify();
+      }
       catch (error) { notify({ title: "Workstream delete failed", body: String(error?.message ?? error), level: "error" }); }
       finally {
         this.deleteBusy = false;

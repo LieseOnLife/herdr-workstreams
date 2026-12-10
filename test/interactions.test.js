@@ -166,7 +166,7 @@ test("a missing project note is rejected before closing its workstreams", async 
   assert.deepEqual(state.commands, []);
 });
 
-test("a note write failure keeps the project for retry after its tabs close", async () => {
+test("a note write failure keeps every tab open and the project retryable", async () => {
   const state = fixture(), path = '/vault/Project.md';
   const text = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
   state.files = new Map([[path, text]]);
@@ -175,14 +175,81 @@ test("a note write failure keeps the project for retry after its tabs close", as
   rememberWorkstreams(groupSpaces(state.spaces, notes));
   const write = state.write;
   state.write = async () => { throw new Error('disk full'); };
-  await assert.rejects(deleteProject('Project', ['/vault'], notes), /Tabs may have closed.*disk full/);
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /disk full/);
+  assert.deepEqual(state.commands, []);
   assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])]);
   assert.equal(state.files.get(path), text);
   state.write = write;
   await deleteProject('Project', ['/vault'], notes);
   assert.deepEqual(state.commands.map(command => command.args.id), ['a']);
+  assert.equal(state.commands[0].files.get(path), '---\ntype: project-index\n---\nbody\n');
   assert.deepEqual(state.shared['workstreams.known'], {});
-  assert.equal(state.files.get(path), '---\ntype: project-index\n---\nbody\n');
+});
+
+test("a later note failure rolls back earlier edits without closing tabs", async () => {
+  const state = fixture(), projectPath = '/vault/Project.md', taskPath = '/vault/task.md';
+  const project = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  const task = original('P: a');
+  state.files = new Map([[projectPath, project], [taskPath, task]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text, true));
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async function(path, text, expected) {
+    if (path === projectPath) throw new Error('read-only');
+    await write.call(this, path, text, expected);
+  };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /read-only/);
+  assert.equal(state.files.get(projectPath), project);
+  assert.equal(state.files.get(taskPath), task);
+  assert.deepEqual(state.commands, []);
+});
+
+test("unsupported multiline workstream notes never close project tabs", async () => {
+  const state = fixture(), path = '/vault/task.md';
+  const text = '---\nherdr_spaces:\n  - "P: a"\n  - |\n    continued\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }, { id: 'b', name: 'P: b', machine: null, tabs: [] }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  await assert.rejects(deleteProject('P', ['/vault'], notes), /Cannot edit multiline herdr_spaces/);
+  assert.equal(state.files.get(path), text);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a machine going offline during note edits rolls them back without closing tabs", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: local', machine: null, tabs: [] }, { id: 'ws/b', name: 'P: remote', machine: 'ws', tabs: [{ id: 't' }] }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async function(path, next, expected) {
+    await write.call(this, path, next, expected);
+    if (next !== text) { this.spaces.pop(); this.machines[1].layout = 'unavailable'; }
+  };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /ws is offline/);
+  assert.equal(state.files.get(path), text);
+  assert.deepEqual(state.commands, []);
+});
+
+test("project membership changing during note edits rolls them back before closing", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [] }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async function(path, next, expected) {
+    await write.call(this, path, next, expected);
+    if (next !== text) this.spaces.push({ id: 'b', name: 'P: b', machine: null, tabs: [] });
+  };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /project changed/);
+  assert.equal(state.files.get(path), text);
+  assert.deepEqual(state.commands, []);
 });
 
 test("a machine going offline during the note scan refuses project deletion", async () => {
