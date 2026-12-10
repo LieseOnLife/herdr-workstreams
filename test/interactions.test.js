@@ -29,8 +29,8 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { createProject, createWorkstream, deleteWorkstream, linkWorkstream, markAgentsDone, pendingRenames, processDeleteRequests, reconcilePendingProjects, reconcilePrPlacements, rememberWorkstreams, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
-const { groupSpaces } = await import("../mods/workstreams/registry.js");
+const { createProject, createWorkstream, deleteProject, deleteWorkstream, linkWorkstream, markAgentsDone, pendingRenames, processDeleteRequests, reconcilePendingProjects, reconcilePrPlacements, rememberWorkstreams, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { groupSpaces, parseNote } = await import("../mods/workstreams/registry.js");
 const { ackToken } = await import("../mods/workstreams/glance.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
@@ -50,6 +50,227 @@ function fixture() {
   globalThis.__workstreamsTest = state;
   return state;
 }
+
+test("deleting a note-only project unlinks its PRs and preserves all other bytes", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '\uFEFF---\r\ntype: project-index\r\n# keep\r\nherdr_links:\r\n  - https://github.com/a/b/pull/1\r\nother: value\r\n---\r\nBody\r\n';
+  state.spaces = [];
+  state.files = new Map([[path, text]]);
+  const notes = [parseNote(path, text, true)];
+  assert.deepEqual(await deleteProject('Project', ['/vault'], notes), { ok: true, deleted: [], tabsClosed: 0 });
+  assert.equal(state.files.get(path), '\uFEFF---\r\ntype: project-index\r\n# keep\r\nother: value\r\n---\r\nBody\r\n');
+  assert.deepEqual(state.commands, []);
+});
+
+test("deleting a project removes stale spaces and only the three project fields", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_spaces:\n  - missing\n# keep\nother: value\n---\nbody\nherdr_spaces: body\n';
+  state.spaces = [];
+  state.files = new Map([[path, text]]);
+  await deleteProject('Project', ['/vault'], [parseNote(path, text, true)]);
+  assert.equal(state.files.get(path), '---\ntype: project-index\n# keep\nother: value\n---\nbody\nherdr_spaces: body\n');
+});
+
+test("deleting a project closes both machines and unlinks only deleted names", async () => {
+  const state = fixture(), projectPath = '/vault/Project.md', taskPath = '/vault/task.md';
+  const project = '---\ntype: project-index\nherdr_prefix: P\nherdr_spaces: ["P: local", "P: vanished"]\nherdr_links: [https://github.com/a/b/pull/1]\nother: yes\n---\nproject body\n';
+  const task = '---\nherdr_spaces:\n  - "P: local"\n  - "P: remote"\n  - keep\nother: yes\n---\ntask body\n';
+  state.files = new Map([[projectPath, project], [taskPath, task]]);
+  state.spaces = [{ id: 'a', name: 'P: local', machine: null, tabs: [{ id: 'a1' }] }, { id: 'ws/b', name: 'P: remote', machine: 'ws', tabs: [{ id: 'b1' }, { id: 'b2' }] }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text, true));
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  state.shared['workstreams.known'][JSON.stringify(['ws', 'P: remembered'])] = { name: 'P: remembered', machine: 'ws', project: 'Project' };
+  state.shared['workstreams.prs'] = { 'a/b#3': { project: 'Project' }, 'a/b#4': { project: 'Other' } };
+  const result = await deleteProject('Project', ['/vault'], notes);
+  assert.deepEqual(new Set(result.deleted), new Set(['P: local', 'P: remote', 'P: remembered']));
+  assert.equal(result.tabsClosed, 3);
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'ws/b']);
+  assert.deepEqual(state.shared['workstreams.known'], {});
+  assert.equal(state.files.get(projectPath), '---\ntype: project-index\nother: yes\n---\nproject body\n');
+  assert.equal(state.files.get(taskPath), '---\nherdr_spaces:\n  - keep\nother: yes\n---\ntask body\n');
+  assert.deepEqual(state.shared['workstreams.prs'], { 'a/b#4': { project: 'Other' } });
+});
+
+test("project deletion refuses an offline machine before changing anything", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'a', name: 'P: local', machine: null, tabs: [] }, { id: 'ws/b', name: 'P: remote', machine: 'ws', tabs: [{ id: 't' }] }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces.pop();
+  state.machines[1].layout = 'unavailable';
+  const saved = state.shared['workstreams.known'];
+  await assert.rejects(deleteProject('P', ['/vault']), /ws is offline; delete it once it's back/);
+  assert.equal(state.shared['workstreams.known'], saved);
+  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.writes, []);
+});
+
+test("deleting a prefix-only project forgets all of its workstreams", async () => {
+  const state = fixture();
+  state.spaces = [{ id: 'a', name: 'FAFO: one', machine: null, tabs: [] }, { id: 'b', name: 'FAFO: two', machine: null, tabs: [] }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  const result = await deleteProject('FAFO', ['/vault']);
+  assert.deepEqual(result.deleted, ['FAFO: one', 'FAFO: two']);
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'b']);
+  assert.deepEqual(state.shared['workstreams.known'], {});
+  assert.deepEqual(state.writes, []);
+});
+
+test("project requests report success, unknown projects, and offline refusals", async () => {
+  const state = fixture(), dir = '/requests', path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_links: [https://github.com/a/b/pull/1]\n---\nbody\n';
+  state.spaces = [];
+  state.machines.push({ name: 'ws', layout: 'unavailable' });
+  state.shared['workstreams.known'] = { [JSON.stringify(['ws', 'Remote: a'])]: { name: 'Remote: a', machine: 'ws', project: 'Remote', spaceId: 'ws/a' } };
+  state.files = new Map([[path, text], ...[['one', 'Project'], ['two', 'missing'], ['three', 'Remote']].map(([id, name]) => [`${dir}/${id}.request.json`, JSON.stringify({ id, name, machine: null, kind: 'project', at: 1000 })])]);
+  state.write = async (path, text, expected) => { assert.equal(state.files.get(path) ?? null, expected); state.files.set(path, text); };
+  await processDeleteRequests(dir, [parseNote(path, text, true)], 1000, ['/vault']);
+  assert.equal(JSON.parse(state.files.get(`${dir}/one.result.json`)).ok, true);
+  assert.match(JSON.parse(state.files.get(`${dir}/two.result.json`)).error, /Unknown project/);
+  assert.match(JSON.parse(state.files.get(`${dir}/three.result.json`)).error, /ws is offline/);
+  assert.equal(state.files.get(path), '---\ntype: project-index\n---\nbody\n');
+});
+
+test("a withdrawn project request cannot delete after its note scan", async () => {
+  const state = fixture(), dir = '/requests', path = '/vault/Project.md', requestPath = `${dir}/one.request.json`;
+  const text = '---\ntype: project-index\nherdr_links: [https://github.com/a/b/pull/1]\n---\nbody\n';
+  state.spaces = [];
+  state.files = new Map([[path, text], [requestPath, JSON.stringify({ id: 'one', name: 'Project', machine: null, kind: 'project', at: 1000 })]]);
+  let reads = 0;
+  state.read = async path => path === requestPath && ++reads === 3 ? null : state.files.get(path) ?? null;
+  await processDeleteRequests(dir, [parseNote(path, text, true)], 1000, ['/vault']);
+  assert.equal(state.files.get(path), text);
+  assert.equal(state.files.has(`${dir}/one.result.json`), false);
+  assert.deepEqual(state.commands, []);
+});
+
+test("project deletion preserves a note for a same-named workstream in another project", async () => {
+  const state = fixture(), path = '/vault/shared.md', text = original('P: same');
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: same', machine: null, tabs: [] }, { id: 'b', name: 'P: same', machine: null, tabs: [] }];
+  state.shared['workstreams.projects'] = { a: 'P', b: 'Q' };
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes, state.shared['workstreams.projects']));
+  await deleteProject('P', ['/vault'], notes);
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a']);
+  assert.equal(state.files.get(path), text);
+});
+
+test("a missing project note is rejected before closing its workstreams", async () => {
+  const state = fixture(), path = '/vault/missing.md';
+  const note = parseNote(path, '---\ntype: project-index\nherdr_prefix: P\n---\n', true);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [] }];
+  rememberWorkstreams(groupSpaces(state.spaces, [note]));
+  await assert.rejects(deleteProject('missing', ['/vault'], [note]), /Note not found/);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a note write failure keeps every tab open and the project retryable", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async () => { throw new Error('disk full'); };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /disk full/);
+  assert.deepEqual(state.commands, []);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])]);
+  assert.equal(state.files.get(path), text);
+  state.write = write;
+  await deleteProject('Project', ['/vault'], notes);
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a']);
+  assert.equal(state.commands[0].files.get(path), '---\ntype: project-index\n---\nbody\n');
+  assert.deepEqual(state.shared['workstreams.known'], {});
+});
+
+test("a later note failure rolls back earlier edits without closing tabs", async () => {
+  const state = fixture(), projectPath = '/vault/Project.md', taskPath = '/vault/task.md';
+  const project = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  const task = original('P: a');
+  state.files = new Map([[projectPath, project], [taskPath, task]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text, true));
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async function(path, text, expected) {
+    if (path === projectPath) throw new Error('read-only');
+    await write.call(this, path, text, expected);
+  };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /read-only/);
+  assert.equal(state.files.get(projectPath), project);
+  assert.equal(state.files.get(taskPath), task);
+  assert.deepEqual(state.commands, []);
+});
+
+test("unsupported multiline workstream notes never close project tabs", async () => {
+  const state = fixture(), path = '/vault/task.md';
+  const text = '---\nherdr_spaces:\n  - "P: a"\n  - |\n    continued\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }, { id: 'b', name: 'P: b', machine: null, tabs: [] }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  await assert.rejects(deleteProject('P', ['/vault'], notes), /Cannot edit multiline herdr_spaces/);
+  assert.equal(state.files.get(path), text);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a machine going offline during note edits rolls them back without closing tabs", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: local', machine: null, tabs: [] }, { id: 'ws/b', name: 'P: remote', machine: 'ws', tabs: [{ id: 't' }] }];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async function(path, next, expected) {
+    await write.call(this, path, next, expected);
+    if (next !== text) { this.spaces.pop(); this.machines[1].layout = 'unavailable'; }
+  };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /ws is offline/);
+  assert.equal(state.files.get(path), text);
+  assert.deepEqual(state.commands, []);
+});
+
+test("project membership changing during note edits rolls them back before closing", async () => {
+  const state = fixture(), path = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_prefix: P\n---\nbody\n';
+  state.files = new Map([[path, text]]);
+  state.spaces = [{ id: 'a', name: 'P: a', machine: null, tabs: [] }];
+  const notes = [parseNote(path, text, true)];
+  rememberWorkstreams(groupSpaces(state.spaces, notes));
+  const write = state.write;
+  state.write = async function(path, next, expected) {
+    await write.call(this, path, next, expected);
+    if (next !== text) this.spaces.push({ id: 'b', name: 'P: b', machine: null, tabs: [] });
+  };
+  await assert.rejects(deleteProject('Project', ['/vault'], notes), /project changed/);
+  assert.equal(state.files.get(path), text);
+  assert.deepEqual(state.commands, []);
+});
+
+test("a machine going offline during the note scan refuses project deletion", async () => {
+  const state = fixture();
+  const remote = { id: 'ws/a', name: 'P: remote', machine: 'ws', tabs: [{ id: 't' }] };
+  state.spaces = [{ id: 'a', name: 'P: local', machine: null, tabs: [] }, remote];
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  let release, started;
+  const scanning = new Promise(resolve => { started = resolve; });
+  const paused = new Promise(resolve => { release = resolve; });
+  state.exec = async () => { started(); await paused; return { code: 1, stdout: '', stderr: '' }; };
+  const deletion = deleteProject('P', ['/vault']);
+  await scanning;
+  state.spaces.pop();
+  state.machines[1].layout = 'unavailable';
+  release();
+  await assert.rejects(deletion, /ws is offline; delete it once it's back/);
+  assert.deepEqual(state.commands, []);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify(['ws', 'P: remote'])]);
+});
 
 test("delete selects the root by machine and leaves a same-named sibling", () => {
   const state = fixture();
@@ -489,7 +710,7 @@ test("linked and unlinked workstreams offer the correct note actions", () => {
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
   assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…", "Delete workstream…"]);
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", p: {}, project: { note: { file: "p" } } });
-  assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…"]);
+  assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Delete project…"]);
 });
 
 test("new projects keep their emoji and moves suggest that emoji in the prefix", () => {

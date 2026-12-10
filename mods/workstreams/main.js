@@ -179,6 +179,7 @@ export default class Workstreams extends View {
     this.registryRevision = shared("workstreams.registryRevision");
     this.deleteBusy = false;
     this.deletePending = false;
+    this.deleteWaiting = false;
     this.deleteAt = 0;
     this.badge = null;
     this.wasVisible = Boolean(window()?.visible);
@@ -266,8 +267,25 @@ export default class Workstreams extends View {
     this.watchers.clear();
   }
 
+  reconcileRegistry(ss = null, overrides = projectOverrides()) {
+    const provisional = Object.entries(knownWorkstreams()).filter(([, record]) => record.tentative);
+    if (!provisional.length) return;
+    if (!ss) {
+      const unavailable = new Set(machines().filter(machine => machine.layout === "unavailable").map(machine => machine.name ?? null));
+      const deleting = new Set(shared("workstreams.deleting") ?? []);
+      ss = spaces().filter(space => !deleting.has(space.id) && !unavailable.has(space.machine ?? null));
+    }
+    const listed = new Set(ss.map(space => knownKey(space.machine, space.name)));
+    const missing = provisional.filter(([key]) => !listed.has(key)).map(([key, record]) => ({ id: `provisional:${key}`, name: record.name, machine: record.machine, tabs: [] }));
+    reconcileTentative(groupSpaces([...ss, ...missing], this.notes, overrides, promotedProjects(), {}, taskRoots()));
+  }
+
   scanRegistry(cx) {
-    if (!this.dirs.length) { this.notes = []; this.registryDue = 0; this.registryReady = true; cx.notify(); return; }
+    if (!this.dirs.length) {
+      this.notes = []; this.registryDue = 0; this.reconcileRegistry(); this.registryReady = true; cx.notify();
+      if (this.deleteWaiting) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
+      return;
+    }
     if (this.registryBusy) { this.registryDue = Date.now() + 500; return; }
     this.registryBusy = true;
     this.registryReady = false;
@@ -291,12 +309,14 @@ export default class Workstreams extends View {
           this.notes = nextNotes;
           cx.notify();
         }
+        this.reconcileRegistry();
         this.registryReady = true;
         cx.notify();
       } catch {
         // Keep the last good registry if the scanner cannot start or times out.
       }
       this.registryBusy = false;
+      if (this.registryReady && this.deleteWaiting) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
     });
   }
 
@@ -732,7 +752,13 @@ export default class Workstreams extends View {
     this.deleteAt = Date.now();
     this.deleteBusy = true;
     cx.spawn(async cx => {
-      try { if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, this.notes)) cx.notify(); }
+      try {
+        const deferred = () => {
+          this.deleteWaiting = true;
+          if (this.registryReady) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
+        };
+        if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, () => this.notes, Date.now(), this.dirs, () => this.registryReady, deferred)) cx.notify();
+      }
       catch (error) { notify({ title: "Workstream delete failed", body: String(error?.message ?? error), level: "error" }); }
       finally {
         this.deleteBusy = false;
@@ -1112,14 +1138,14 @@ export default class Workstreams extends View {
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        this.spaceMenu(entry, project, null, group.tasks, project ? spaceTree(group) : [entry]);
+        this.spaceMenu(entry, project, null, group.tasks, project ? spaceTree(group) : [entry], Boolean(project && entry.depth === 0));
       });
   }
 
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
-  spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry]) {
+  spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry], projectHeader = false) {
     const space = workstreamTarget(entry.item);
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
@@ -1348,7 +1374,7 @@ export default class Workstreams extends View {
       .on_mouse_down("left", () => { this.suppressClick = false; })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks, group.tasks ? [entry] : spaceTree(group));
+        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks, group.tasks ? [entry] : spaceTree(group), !group.tasks);
         else this.openDialog("project", { project, doneTargets: this.doneTargets(spaceTree(group)) });
       })
       .on_click(() => this.terminalClick(() => this.togglePrsFold(key)))
@@ -1489,12 +1515,7 @@ export default class Workstreams extends View {
       });
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
-    const known = knownWorkstreams(), provisional = Object.entries(known).filter(([, record]) => record.tentative);
-    if (!checking() && this.registryReady && provisional.length) {
-      const listed = new Set(ss.map(space => knownKey(space.machine, space.name)));
-      const missing = provisional.filter(([key]) => !listed.has(key)).map(([key, record]) => ({ id: `provisional:${key}`, name: record.name, machine: record.machine, tabs: [] }));
-      reconcileTentative(groupSpaces([...ss, ...missing], this.notes, overrides, promotedProjects(), {}, taskRoots()));
-    }
+    if (!checking() && this.registryReady) this.reconcileRegistry(ss, overrides);
     const groups = groupSpaces(ss, this.notes, overrides, promotedProjects(), knownWorkstreams(), taskRoots());
     const blockedNames = new Set(Object.values(pendingRenames(allSpaces)).flatMap(request => request.oldKeys ?? []));
     if (!checking()) rememberWorkstreams(groups, blockedNames, this.registryReady);

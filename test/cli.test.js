@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { deleteCommand, main } from "../bin/herdr-workstreams.mjs";
 
 const snapshot = {
@@ -98,6 +100,45 @@ test("delete CLI sends a request and reports the sidebar result", async () => {
   assert.deepEqual(readdirSync(dir), []);
 });
 
+test("delete-project CLI sends project requests and reports success and errors", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-project-')), dir = join(home, 'data/workstreams/requests');
+  const out = [], errors = [];
+  for (const response of [{ ok: true, deleted: ['P: a'], tabsClosed: 1 }, { ok: false, error: 'Unknown project: missing' }, { ok: false, error: "ws is offline; delete it once it's back" }]) {
+    const nudge = (command, args) => {
+      assert.equal(command, 'herdr-app');
+      assert.deepEqual(args, ['do', 'workstreams.delete']);
+      const request = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
+      assert.equal(request.kind, 'project');
+      assert.equal(request.name, 'P');
+      assert.equal(request.machine, null);
+      writeFileSync(join(dir, `${request.id}.result.json`), JSON.stringify(response));
+      return { status: 0 };
+    };
+    assert.equal(await deleteCommand(['P'], { HERDR_APP_HOME: home }, value => out.push(value), value => errors.push(value), nudge, true), response.ok ? 0 : 1);
+    assert.deepEqual(readdirSync(dir), []);
+  }
+  assert.deepEqual(JSON.parse(out[0]), { ok: true, deleted: ['P: a'], tabsClosed: 1 });
+  assert.deepEqual(errors, ['Unknown project: missing', "ws is offline; delete it once it's back"]);
+  assert.equal(await main(['delete-project', 'P', '--machine', 'ws'], { HERDR_APP_HOME: home }, () => {}, () => {}), 2);
+});
+
+test("delete-project executable dispatches success, unknown and offline results", () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-project-executable-'));
+  const program = join(home, 'herdr-app');
+  writeFileSync(program, `#!${process.execPath}\nconst fs = require('node:fs');\nconst dir = process.env.HERDR_APP_HOME + '/data/workstreams/requests';\nconst file = fs.readdirSync(dir).find(name => name.endsWith('.request.json'));\nconst request = JSON.parse(fs.readFileSync(dir + '/' + file, 'utf8'));\nif (request.kind !== 'project') process.exit(2);\nconst result = request.name === 'P' ? { ok: true, deleted: [], tabsClosed: 0 } : { ok: false, error: request.name === 'missing' ? 'Unknown project: missing' : "ws is offline; delete it once it's back" };\nfs.writeFileSync(dir + '/' + request.id + '.result.json', JSON.stringify(result));\n`, { mode: 0o755 });
+  const cli = fileURLToPath(new URL('../bin/herdr-workstreams.mjs', import.meta.url));
+  const run = name => spawnSync(process.execPath, [cli, 'delete-project', name], { env: { ...process.env, HERDR_APP_HOME: home, PATH: `${home}:${process.env.PATH}` }, encoding: 'utf8' });
+  const success = run('P');
+  assert.equal(success.status, 0);
+  assert.equal(JSON.parse(success.stdout).ok, true);
+  const unknown = run('missing');
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /Unknown project/);
+  const offline = run('offline');
+  assert.equal(offline.status, 1);
+  assert.match(offline.stderr, /ws is offline/);
+});
+
 test("delete CLI exits non-zero and reports the offline refusal", async () => {
   const home = mkdtempSync(join(tmpdir(), 'workstreams-delete-offline-')), dir = join(home, 'data/workstreams/requests'), errors = [];
   const nudge = () => {
@@ -127,6 +168,22 @@ test("delete CLI expires relative to request creation and removes its request", 
   const nudge = () => { now += 10000; return { status: 0 }; };
   assert.equal(await deleteCommand(['P: a'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), nudge), 1);
   assert.match(errors[0], /Timed out/);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test("project CLI waits until its deadline and reports a loading registry", async t => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-project-loading-')), dir = join(home, 'data/workstreams/requests'), errors = [];
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
+  const nudge = () => {
+    const request = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), 'utf8'));
+    writeFileSync(join(dir, `${request.id}.loading.json`), '');
+    now += 10000;
+    return { status: 0 };
+  };
+  assert.equal(await deleteCommand(['P'], { HERDR_APP_HOME: home }, () => {}, error => errors.push(error), nudge, true), 1);
+  assert.match(errors[0], /sidebar.*still loading/i);
+  assert.equal(now, 11000);
   assert.deepEqual(readdirSync(dir), []);
 });
 
