@@ -244,3 +244,24 @@ test('hidden tabs use the same acknowledgement and urgency marks as the tab bar'
   terminal.labels['workstreams.glance'] = '🚨 Needs you now';
   assert.deepEqual(marks(), ['urgent-red', 'urgent-red']);
 });
+
+test('notifications button and unread badge appear even when the enabled panels omit it', () => {
+  const { state, view, cx } = fixture([{ id: 'a', name: 'A', active: true }]);
+  state.shared['workspace.panels'] = ['files', 'changes'];
+  const now = Date.now();
+  state.shared['workstreams.notifications'] = [
+    { id: '1', at: now, read: false }, { id: '2', at: now, read: false },
+    { id: '3', at: now, read: true }, { id: 'old', at: now - 15 * 86400000, read: false },
+  ];
+  state.layout = { id: 'panel', hidden: true, children: [{ id: 'panel-body', active: 'files' }] };
+  const root = view.render(cx), button = find(root, 'panel-notifications');
+  assert.ok(button);
+  const badge = button.children.find(child => child?.styles?.bg?.[0] === '#ff0000');
+  assert.equal(badge?.children[0], '3');
+  button.handlers.on_click(null, cx);
+  assert.deepEqual(state.commands.slice(-2), [
+    { name: 'layout.select', args: { stack: 'panel-body', child: 'notifications' } },
+    { name: 'layout.show', args: { id: 'panel' } },
+  ]);
+  assert.deepEqual(state.shared['workspace.panels'], ['files', 'changes']);
+});
