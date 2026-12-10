@@ -55,11 +55,11 @@ function fixture() {
   delete globalThis[Symbol.for('workstreams.toast.session')];
   globalThis.window = { viewport_size: () => ({ width: 1200, height: 800 }) };
   const state = globalThis.__notificationsTest = {
-    props: {}, shared: {}, commands: [], closed: [], overlays: [], agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
+    props: {}, shared: {}, commands: [], closed: [], overlays: [], every: [], agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
     layout: { id: 'panel', children: [{ id: 'panel-body', type: 'stack', active: 'notifications', children: [{ id: 'files' }, { id: 'notifications' }] }] },
   };
   const tasks = [];
-  const cx = { notify() {}, stop_propagation() {}, timer: { every(_ms, fn) { state.tick = fn; }, after(ms, fn) { const task = { ms, fn }; tasks.push(task); return task; } } };
+  const cx = { notify() {}, stop_propagation() {}, timer: { every(ms, fn) { state.tick = fn; state.every.push({ ms, fn }); }, after(ms, fn) { const task = { ms, fn }; tasks.push(task); return task; } } };
   state.tasks = tasks;
   return { state, cx };
 }
@@ -110,15 +110,15 @@ test('agent notifications snapshot remote context and show it after the terminal
   const { state, cx } = fixture();
   state.terminals = [{ address: 'ws/t15', name: 'π WORK: Pool fallback', labels: { 'workstreams.glance': '❓ Ready to merge?' } }];
   state.agents = [{ address: 'ws/t15', space: 'ws/s1', tab: 'ws/tab', status: 'blocked', title: 'Other' }];
-  state.spaces = [{ id: 'ws/s1', name: 'Pooling: fallback', machine: 'ws', tabs: [{ id: 'ws/tab' }] }];
-  const view = toast(state, { title: 'oh-my-pi needs you', body: 'old place / old tab', action: { name: 'agent.focus', args: { terminal: 'ws/t15' } } });
-  assert.deepEqual(state.shared[KEY][0].details, { name: 'π Pool fallback', glance: '❓ Ready to merge?', status: 'blocked', workstream: 'Pooling: fallback', machine: 'ws' });
+  state.spaces = [{ id: 'ws/s1', name: 'Pooling: fallback', machine: 'ws', tabs: [{ id: 'ws/tab', name: 'Review' }] }];
+  const view = toast(state, { title: 'oh-my-pi needs you', body: 'Pooling: fallback / Review', action: { name: 'agent.focus', args: { terminal: 'ws/t15' } } });
+  assert.deepEqual(state.shared[KEY][0].details, { name: 'π Pool fallback', glance: '❓ Ready to merge?', status: 'blocked', workstream: 'Pooling: fallback', location: 'Pooling: fallback / Review', machine: 'ws' });
   state.terminals = []; state.agents = []; state.spaces = [];
   let root = view.render(cx);
   assert.match(text(root), /π Pool fallback needs you/);
   assert.match(text(root), /❓ Ready to merge\?/);
   assert.match(text(root), /Pooling: fallback · ws/);
-  assert.doesNotMatch(text(root), /old place/);
+  assert.doesNotMatch(text(root), /Pooling: fallback \/ Review/);
   const panelView = panel(state, cx); root = panelView.render(cx);
   const list = find(root, 'notifications-list'), row = list.renderRows({ start: 1, end: 2 })[0];
   assert.match(text(row), /π Pool fallback needs you/);
@@ -136,7 +136,7 @@ test('subagent notifications use their own name and their parent workstream', ()
   state.agents = [{ address: 'remote/root', space: 's1', tab: 'tab', status: 'working', title: 'Parent' }];
   state.spaces = [{ id: 's1', name: 'Child project', machine: 'remote', tabs: [{ id: 'tab' }] }];
   const view = toast(state, { title: 'oh-my-pi needs you', action: { name: 'agent.focus', args: { terminal: 'remote/child' } } });
-  assert.deepEqual(state.shared[KEY][0].details, { name: 'π Child', glance: 'Choose a direction', status: 'blocked', workstream: 'Child project', machine: 'remote' });
+  assert.deepEqual(state.shared[KEY][0].details, { name: 'π Child', glance: 'Choose a direction', status: 'blocked', workstream: 'Child project', location: null, machine: 'remote' });
   assert.match(text(view.render(cx)), /π Child needs you/);
   assert.match(text(view.render(cx)), /Child project · remote/);
 });
@@ -146,7 +146,7 @@ test('local pane title and empty glance are recorded, while missing details keep
   state.panes = [{ terminal: 't1', tab: 'tab', title: 'WORK: Local agent', status: 'done' }];
   state.spaces = [{ id: 's1', name: 'Local work', machine: null, tabs: [{ id: 'tab' }] }];
   const view = toast(state, { title: 'oh-my-pi finished', action: { name: 'agent.focus', args: { terminal: 't1' } } });
-  assert.deepEqual(state.shared[KEY][0].details, { name: 'Local agent', glance: '', status: 'done', workstream: 'Local work', machine: null });
+  assert.deepEqual(state.shared[KEY][0].details, { name: 'Local agent', glance: '', status: 'done', workstream: 'Local work', location: null, machine: null });
   assert.match(text(view.render(cx)), /Local agent finished/);
   const other = toast(state, { overlay: 'other', title: 'oh-my-pi finished', body: 'Original body', action: { name: 'agent.focus', args: { terminal: 'missing' } } });
   assert.equal(state.shared[KEY][1].details, null);
@@ -155,6 +155,30 @@ test('local pane title and empty glance are recorded, while missing details keep
   const list = find(panel(state, cx).render(cx), 'notifications-list');
   const rendered = list.renderRows({ start: 1, end: 3 }).map(text).join(' ');
   assert.match(rendered, /oh-my-pi finished/); assert.match(rendered, /Original body/);
+});
+
+test('custom agent bodies and distinct glances both survive in toasts and history rows', () => {
+  const { state, cx } = fixture();
+  state.terminals = [{ address: 't1', name: 'Agent', labels: { 'workstreams.glance': 'Ready to merge?' } }];
+  state.agents = [{ address: 't1', space: 's1', tab: 'tab', tab_name: 'Review', status: 'done' }];
+  state.spaces = [{ id: 's1', name: 'Project', tabs: [{ id: 'tab', name: 'Review' }] }];
+  const action = { name: 'agent.focus', args: { terminal: 't1' } };
+  const view = toast(state, { title: 'Told Agent about #42', body: 'CI failed; 2 comments', action });
+  assert.equal(state.shared[KEY][0].body, 'CI failed; 2 comments');
+  assert.equal(state.shared[KEY][0].details.glance, 'Ready to merge?');
+  assert.match(text(view.render(cx)), /CI failed; 2 comments/);
+  assert.match(text(view.render(cx)), /Ready to merge\?/);
+  let list = find(panel(state, cx).render(cx), 'notifications-list');
+  let row = list.renderRows({ start: 1, end: 2 })[0];
+  assert.match(text(row), /CI failed; 2 comments/); assert.match(text(row), /Ready to merge\?/);
+  const same = toast(state, { overlay: 'same', title: 'Urgent', body: 'Ready to merge?', action });
+  assert.equal(text(same.render(cx)).split('Ready to merge?').length - 1, 1);
+  const slash = toast(state, { overlay: 'slash', title: 'Other', body: 'Project / custom message', action });
+  assert.match(text(slash.render(cx)), /Project \/ custom message/);
+  assert.match(text(slash.render(cx)), /Ready to merge\?/);
+  list = find(panel(state, cx).render(cx), 'notifications-list');
+  row = list.renderRows({ start: 1, end: 2 })[0];
+  assert.match(text(row), /Project \/ custom message/); assert.match(text(row), /Ready to merge\?/);
 });
 
 test('handoff extends default and explicit timeouts and stacks hosted toasts', t => {
@@ -196,6 +220,95 @@ test('hosted toast clicks and right clicks close without removing history; faile
   const fallback = toast(state, { overlay: 'o3', title: 'Third' });
   assert.equal(state.closed.length, before);
   assert.match(text(fallback.render(cx)), /Third/);
+});
+
+test('overflow toasts queue in order and occupy released slots for their full lifetime', t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const { state, cx } = fixture(); state.failOpen = false;
+  globalThis.window.viewport_size = () => ({ width: 1200, height: 184 });
+  toast(state, { overlay: 'o1', title: 'One' });
+  toast(state, { overlay: 'o2', title: 'Two' });
+  toast(state, { overlay: 'o3', title: 'Three' });
+  toast(state, { overlay: 'o4', title: 'Four', timeout: 1000 });
+  assert.equal(state.shared[KEY].length, 4);
+  assert.deepEqual(state.closed, ['o1', 'o2', 'o3', 'o4']);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'].map(item => item.props.title), ['Three', 'Four']);
+  assert.equal(state.overlays.filter(o => o.spec.props.hosted).length, 2);
+  assert.deepEqual(state.overlays.slice(0, 2).map(o => o.spec.at.y), [96, 16]);
+  const worker = hosted(state, cx, 2);
+  assert.equal(worker.render(cx).styles.size[0], 0);
+  assert.equal(state.every[0].ms, 250);
+  now += 9000;
+  hosted(state, cx, 0).dismiss();
+  assert.equal(state.overlays[3].spec.props.title, 'Three');
+  assert.equal(state.overlays[3].spec.at.y, 96);
+  assert.equal(state.overlays[3].spec.props.until, now + 15000);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'].map(item => item.props.title), ['Four']);
+  hosted(state, cx, 1).dismiss();
+  assert.equal(state.overlays[4].spec.props.title, 'Four');
+  assert.equal(state.overlays[4].spec.at.y, 16);
+  assert.equal(state.overlays[4].spec.props.until, now + 11000);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+  state.every[0].fn();
+  assert.equal(state.closed.at(-1), state.overlays[2].id);
+});
+
+test('a queue with no available slots resumes after the window grows', () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  let height = 100; globalThis.window.viewport_size = () => ({ width: 1200, height });
+  toast(state, { overlay: 'o1', title: 'Waiting' });
+  assert.equal(state.shared[KEY].length, 1);
+  assert.equal(state.overlays.filter(o => o.spec.props.hosted).length, 0);
+  hosted(state, cx, 0);
+  height = 184; state.every[0].fn();
+  assert.equal(state.overlays[1].spec.props.title, 'Waiting');
+  assert.equal(state.overlays[1].spec.at.y, 96);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+});
+
+test('the queue survives a VM recovery and the reopened worker drains it', () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  let height = 100; globalThis.window.viewport_size = () => ({ width: 1200, height });
+  toast(state, { overlay: 'o1', title: 'Waiting' });
+  delete globalThis[Symbol.for('workstreams.toast.session')];
+  hosted(state, cx, 0);
+  assert.ok(!state.closed.includes(state.overlays[0].id));
+  height = 184; state.every[0].fn();
+  assert.equal(state.overlays[1].spec.props.title, 'Waiting');
+  assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+  assert.equal(state.shared[KEY].length, 1);
+});
+
+test('a removed queue worker is replaced while notifications are waiting', async () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  let height = 100; globalThis.window.viewport_size = () => ({ width: 1200, height });
+  toast(state, { overlay: 'o1', title: 'Waiting' });
+  const worker = hosted(state, cx, 0);
+  await worker.close();
+  assert.equal(state.overlays.length, 2);
+  hosted(state, cx, 1);
+  height = 184; state.every[1].fn();
+  assert.equal(state.overlays[2].spec.props.title, 'Waiting');
+  assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+});
+
+test('expired and orphaned hosted copies close after recovery rather than occupying untracked slots', t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const { state, cx } = fixture(); state.failOpen = false;
+  toast(state, { overlay: 'o1', title: 'One' });
+  now += 16000;
+  hosted(state, cx, 0);
+  assert.equal(state.closed.at(-1), 'host-1');
+  assert.deepEqual(state.shared['workstreams.toasts.open'], []);
+  toast(state, { overlay: 'o2', title: 'Two' });
+  delete globalThis[Symbol.for('workstreams.toast.session')];
+  hosted(state, cx, 1);
+  assert.equal(state.closed.at(-1), 'host-2');
+  assert.deepEqual(state.shared['workstreams.toasts.open'], []);
+  toast(state, { overlay: 'o3', title: 'Three' });
+  state.shared['workstreams.toasts.open'] = [];
+  hosted(state, cx, 2);
+  assert.equal(state.closed.at(-1), 'host-3');
 });
 
 test('identical titles and bodies within five seconds are deduplicated', () => {

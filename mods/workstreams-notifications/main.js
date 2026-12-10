@@ -9,6 +9,12 @@ const DAY_HEIGHT = 26, ROW_HEIGHT = 76;
 const titleFor = n => n.details?.name
   ? n.title.replace(/^oh-my-pi(?= (?:finished|needs you)\b)/i, n.details.name)
   : n.title;
+const bodyLines = (body, details) => {
+  body ??= "";
+  const glance = details?.glance ?? "";
+  const primary = glance && (!body || body === details?.location) ? glance : body;
+  return { primary, glance: glance && glance !== primary ? glance : "" };
+};
 
 function dayKey(at) {
   const d = new Date(at);
@@ -130,7 +136,7 @@ export default class Notifications extends View {
         .child(v_virtual_list("notifications-list", entries.length, this.heights, i => entries[i].key,
           range => entries.slice(range.start, range.end).map(row => {
             if (!row.item) return div().id(row.key).h(DAY_HEIGHT).px(14).flex().items_center().text_size(11).text_color(t.dim).child(dayLabel(row.at, now));
-            const n = row.item, body = n.details ? n.details.glance : n.body;
+            const n = row.item, { primary: body, glance } = bodyLines(n.body, n.details);
             const place = n.details?.workstream ? `${n.details.workstream}${n.details.machine ? ` · ${n.details.machine}` : ""}` : n.details?.machine ?? "";
             return h_flex().id(row.key).h(row.height).px(14).gap(8).items_center().cursor_pointer().hover(s => s.bg(t.hover))
               .child(div().size(7).rounded(4).flex_none().bg(t[DOT[n.level] ?? "accent"]))
@@ -139,6 +145,7 @@ export default class Notifications extends View {
                   .child(div().flex_1().min_w(0).truncate().font_medium().child(titleFor(n)))
                   .child(div().flex_none().text_size(10).text_color(t.dim).child(relative(n.at, now))))
                 .when(Boolean(body), e => e.child(div().min_w(0).h(32).line_height(16).overflow_hidden().whitespace_normal().tooltip(body).text_size(12).text_color(t.muted).child(body)))
+                .when(Boolean(glance), e => e.child(div().truncate().tooltip(glance).text_size(11).text_color(t.muted).child(glance)))
                 .when(Boolean(place), e => e.child(div().truncate().tooltip(place).text_size(11).text_color(t.dim).child(place))))
               .child(div().size(6).rounded(3).flex_none().when(!n.read, e => e.bg(t.blocked)));
           })).size_full().track_scroll(this.scroll).on_item_click(key => this.select(key)))
