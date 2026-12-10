@@ -38,7 +38,7 @@ const modules = {
     export const theme = () => ({ blocked: 'pink', working: 'orange', done: 'green', accent: 'blue', muted: 'muted', dim: 'dim', background: 'background', foreground: 'foreground', hover: 'hover', popover: 'popover' });
     export const layout = () => s().layout, window = () => s().window;
     export const agents = () => s().agents, panes = () => s().panes, spaces = () => s().spaces, terminals = () => s().terminals;
-    export const settings = () => ({ zoom: 1 });
+    export const settings = () => ({ zoom: s().zoom });
     export const openOverlay = spec => { if (s().failOpen) throw new Error('unavailable'); const id = 'host-' + (s().overlays.length + 1); s().overlays.push({ id, spec }); return id; };
   `,
 };
@@ -55,7 +55,7 @@ function fixture() {
   delete globalThis[Symbol.for('workstreams.toast.session')];
   globalThis.window = { viewport_size: () => ({ width: 1200, height: 800 }) };
   const state = globalThis.__notificationsTest = {
-    props: {}, shared: {}, commands: [], closed: [], overlays: [], every: [], agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
+    props: {}, shared: {}, commands: [], closed: [], overlays: [], every: [], zoom: 1, agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
     layout: { id: 'panel', children: [{ id: 'panel-body', type: 'stack', active: 'notifications', children: [{ id: 'files' }, { id: 'notifications' }] }] },
   };
   const tasks = [];
@@ -243,11 +243,13 @@ test('overflow toasts queue in order and occupy released slots for their full li
   assert.equal(state.overlays[3].spec.props.title, 'Three');
   assert.equal(state.overlays[3].spec.at.y, 96);
   assert.equal(state.overlays[3].spec.props.until, now + 15000);
+  hosted(state, cx, 3);
   assert.deepEqual(state.shared['workstreams.toasts.queue'].map(item => item.props.title), ['Four']);
   hosted(state, cx, 1).dismiss();
   assert.equal(state.overlays[4].spec.props.title, 'Four');
   assert.equal(state.overlays[4].spec.at.y, 16);
   assert.equal(state.overlays[4].spec.props.until, now + 11000);
+  hosted(state, cx, 4);
   assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
   state.every[0].fn();
   assert.equal(state.closed.at(-1), state.overlays[2].id);
@@ -263,6 +265,7 @@ test('a queue with no available slots resumes after the window grows', () => {
   height = 184; state.every[0].fn();
   assert.equal(state.overlays[1].spec.props.title, 'Waiting');
   assert.equal(state.overlays[1].spec.at.y, 96);
+  hosted(state, cx, 1);
   assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
 });
 
@@ -275,6 +278,7 @@ test('the queue survives a VM recovery and the reopened worker drains it', () =>
   assert.ok(!state.closed.includes(state.overlays[0].id));
   height = 184; state.every[0].fn();
   assert.equal(state.overlays[1].spec.props.title, 'Waiting');
+  hosted(state, cx, 1);
   assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
   assert.equal(state.shared[KEY].length, 1);
 });
@@ -289,6 +293,85 @@ test('a removed queue worker is replaced while notifications are waiting', async
   hosted(state, cx, 1);
   height = 184; state.every[1].fn();
   assert.equal(state.overlays[2].spec.props.title, 'Waiting');
+  hosted(state, cx, 2);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+});
+
+test('resizing requeues overflowing toasts in original order with their identity and remaining time', t => {
+  let now = 100000; t.mock.method(Date, 'now', () => now);
+  const { state, cx } = fixture(); state.failOpen = false;
+  let height = 264; globalThis.window.viewport_size = () => ({ width: 1200, height });
+  toast(state, { overlay: 'o1', title: 'One' });
+  toast(state, { overlay: 'o2', title: 'Two' });
+  toast(state, { overlay: 'o3', title: 'Three' });
+  toast(state, { overlay: 'o4', title: 'Four' });
+  const ids = state.shared[KEY].map(item => item.id);
+  const first = hosted(state, cx, 0), second = hosted(state, cx, 1), third = hosted(state, cx, 2);
+  hosted(state, cx, 3); // queue worker
+  now += 3000; height = 184;
+  state.props = { ...state.overlays[0].spec.props, overlay: state.overlays[0].id }; first.render(cx);
+  const firstRequeue = state.tasks.at(-1);
+  state.props = { ...state.overlays[1].spec.props, overlay: state.overlays[1].id }; const tasksBefore = state.tasks.length; second.render(cx);
+  assert.equal(state.tasks.length, tasksBefore, 'a toast that still fits stays in place');
+  state.props = { ...state.overlays[2].spec.props, overlay: state.overlays[2].id }; third.render(cx);
+  const thirdRequeue = state.tasks.at(-1);
+  assert.equal(firstRequeue.ms, 0); assert.equal(thirdRequeue.ms, 0);
+  thirdRequeue.fn();
+  state.props = { ...state.overlays[0].spec.props, overlay: state.overlays[0].id }; firstRequeue.fn();
+  let queue = state.shared['workstreams.toasts.queue'];
+  assert.deepEqual(queue.map(item => item.props.title), ['One', 'Three', 'Four']);
+  assert.deepEqual(queue.map(item => item.id), [ids[0], ids[2], ids[3]]);
+  assert.deepEqual(queue.slice(0, 2).map(item => item.remaining), [12000, 12000]);
+  assert.ok(!state.closed.includes(state.overlays[1].id));
+  state.every[0].fn();
+  assert.equal(state.overlays.length, 4, 'the surviving toast blocks an overlapping new placement');
+  state.props = { ...state.overlays[1].spec.props, overlay: state.overlays[1].id }; second.dismiss();
+  assert.deepEqual(state.overlays.slice(4).map(o => o.spec.props.title), ['One', 'Three']);
+  assert.deepEqual(state.overlays.slice(4).map(o => o.spec.at.y), [96, 16]);
+  assert.deepEqual(state.overlays.slice(4).map(o => o.spec.props.until), [now + 12000, now + 12000]);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'].map(item => item.id), [ids[0], ids[2], ids[3]], 'opening requests do not dequeue before their views start');
+  hosted(state, cx, 4); hosted(state, cx, 5);
+  queue = state.shared['workstreams.toasts.queue'];
+  assert.deepEqual(queue.map(item => item.id), [ids[3]]);
+  assert.equal(state.shared[KEY].length, 4);
+});
+
+test('a zoom or width change requeues a toast that no longer fits', () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  let width = 1200; globalThis.window.viewport_size = () => ({ width, height: 800 });
+  toast(state, { overlay: 'o1', title: 'One' });
+  const view = hosted(state, cx, 0), originalId = state.shared[KEY][0].id;
+  width = 300; view.render(cx);
+  assert.equal(state.tasks.at(-1).ms, 0); state.tasks.at(-1).fn();
+  assert.equal(state.shared['workstreams.toasts.queue'][0].id, originalId);
+  hosted(state, cx, 1); width = 1200; state.zoom = 2; state.every[0].fn();
+  assert.equal(state.overlays[2].spec.props.item.id, originalId);
+  assert.deepEqual(state.overlays[2].spec.at, { x: 488, y: 624 });
+  hosted(state, cx, 2);
+  assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
+});
+
+test('teardown never drains queued notifications and an unacknowledged open survives recovery', async () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  globalThis.window.viewport_size = () => ({ width: 1200, height: 184 });
+  toast(state, { overlay: 'o1', title: 'One' });
+  toast(state, { overlay: 'o2', title: 'Two' });
+  toast(state, { overlay: 'o3', title: 'Waiting' });
+  const waitingId = state.shared[KEY][2].id;
+  const old = hosted(state, cx, 0);
+  await old.close();
+  assert.equal(state.overlays.length, 3, 'close during teardown does not open a queued toast');
+  assert.equal(state.shared['workstreams.toasts.queue'][0].id, waitingId);
+  delete globalThis[Symbol.for('workstreams.toast.session')];
+  hosted(state, cx, 2); state.every[0].fn();
+  assert.equal(state.overlays[3].spec.props.item.id, waitingId);
+  assert.equal(state.shared['workstreams.toasts.queue'][0].id, waitingId, 'opening is not an acknowledgement');
+  delete globalThis[Symbol.for('workstreams.toast.session')];
+  hosted(state, cx, 3);
+  assert.equal(state.closed.at(-1), state.overlays[3].id);
+  hosted(state, cx, 2); state.every[1].fn();
+  assert.equal(state.overlays[4].spec.props.item.id, waitingId);
+  hosted(state, cx, 4);
   assert.deepEqual(state.shared['workstreams.toasts.queue'], []);
 });
 

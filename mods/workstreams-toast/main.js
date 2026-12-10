@@ -55,7 +55,8 @@ function detailsFor(action) {
 
 function getSession() {
   return globalThis[Symbol.for("workstreams.toast.session")] ??= {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`, next: 0, overlays: new Map(),
+    id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    next: (shared(QUEUE) ?? []).reduce((max, item) => Math.max(max, item.order ?? 0), 0), overlays: new Map(),
   };
 }
 
@@ -68,15 +69,42 @@ function adoptQueue(session) {
 }
 
 function room(viewport, zoom) {
+  if (viewport.width < (WIDTH + 2 * INSET) * zoom) return 0;
   return Math.max(0, Math.floor((viewport.height / zoom - 2 * INSET + GAP) / (HEIGHT + GAP)));
 }
 
+function position(viewport, zoom, slot) {
+  return { x: viewport.width - (WIDTH + INSET) * zoom, y: viewport.height - (HEIGHT + INSET + slot * (HEIGHT + GAP)) * zoom };
+}
+
+function overlaps(y, other, viewport, zoom) {
+  const otherY = Math.max(0, Math.min(other.at.y, viewport.height - 48));
+  return y < otherY + (HEIGHT + GAP) * zoom && otherY < y + (HEIGHT + GAP) * zoom;
+}
+
+function available(slot, open, viewport, zoom) {
+  const at = position(viewport, zoom, slot);
+  return !open.some(other => other.slot === slot || overlaps(at.y, other, viewport, zoom));
+}
+
+function inBounds(item, viewport, zoom) {
+  const at = item.at;
+  return item.slot < room(viewport, zoom) && at.x >= INSET * zoom && at.y >= INSET * zoom
+    && at.x + (WIDTH + INSET) * zoom <= viewport.width && at.y + (HEIGHT + INSET) * zoom <= viewport.height;
+}
+
+function fits(p, open, viewport, zoom) {
+  return inBounds(p, viewport, zoom)
+    && !open.some(other => other.id !== p.overlay && other.order < p.item.order
+      && inBounds(other, viewport, zoom) && overlaps(p.at.y, other, viewport, zoom));
+}
+
 function show(item, slot, session, viewport, zoom) {
-  const p = item.props;
-  const until = Date.now() + (p.timeout ?? (p.level === "error" || p.level === "warning" ? 8000 : 5000)) + 10000;
-  return openOverlay({ mod: "workstreams-toast", kind: "window", frame: "none", width: WIDTH, height: HEIGHT,
-    at: { x: Math.max(0, viewport.width - (WIDTH + INSET) * zoom), y: viewport.height - (HEIGHT + INSET + slot * (HEIGHT + GAP)) * zoom },
-    props: { ...p, hosted: true, until, details: item.details, session: session.id } });
+  const p = item.props, at = position(viewport, zoom, slot);
+  const until = Date.now() + (item.remaining ?? ((p.timeout ?? (p.level === "error" || p.level === "warning" ? 8000 : 5000)) + 10000));
+  const id = openOverlay({ mod: "workstreams-toast", kind: "window", frame: "none", width: WIDTH, height: HEIGHT,
+    at, props: { ...p, hosted: true, until, details: item.details, session: session.id, item, slot, at } });
+  return { id, slot, at, order: item.order, itemId: item.id, session: session.id };
 }
 
 function fillQueue() {
@@ -86,20 +114,16 @@ function fillQueue() {
   if (!queue.length) return;
   const viewport = globalThis.window.viewport_size(), zoom = settings().zoom;
   const open = (shared(OPEN) ?? []).filter(item => item.session === session.id);
-  const used = new Set(open.map(item => item.slot));
+  const pending = new Set(open.map(item => item.itemId));
+  const waiting = queue.filter(item => !pending.has(item.id));
   let count = 0;
-  for (let slot = 0, capacity = room(viewport, zoom); slot < capacity && count < queue.length; slot++) {
-    if (used.has(slot)) continue;
-    let id;
-    try { id = show(queue[count], slot, session, viewport, zoom); }
+  for (let slot = 0, capacity = room(viewport, zoom); slot < capacity && count < waiting.length; slot++) {
+    if (!available(slot, open, viewport, zoom)) continue;
+    try { open.push(show(waiting[count], slot, session, viewport, zoom)); }
     catch { break; }
-    open.push({ id, slot, height: HEIGHT, session: session.id });
     count++;
   }
-  if (count) {
-    setShared(OPEN, open);
-    setShared(QUEUE, queue.slice(count));
-  }
+  if (count) setShared(OPEN, open);
 }
 
 function ensureWorker(session) {
@@ -113,8 +137,8 @@ function ensureWorker(session) {
   }
 }
 
-function removeHosted(id) {
-  const open = shared(OPEN) ?? [], next = open.filter(item => item.id !== id);
+function removeHosted(id, session) {
+  const open = shared(OPEN) ?? [], next = open.filter(item => item.id !== id || item.session !== session);
   if (next.length === open.length) return false;
   setShared(OPEN, next);
   return true;
@@ -130,6 +154,7 @@ export default class Toast extends View {
       session.worker = p.overlay;
       adoptQueue(session);
       cx.timer.every(250, () => {
+        if (globalThis[Symbol.for("workstreams.toast.session")] !== session || session.worker !== p.overlay) return;
         fillQueue();
         if (!(shared(QUEUE) ?? []).some(item => item.session === session.id)) {
           if (session.worker === p.overlay) session.worker = null;
@@ -146,6 +171,10 @@ export default class Toast extends View {
         this.dismiss();
         return;
       }
+      const queue = shared(QUEUE) ?? [];
+      if (queue.some(item => item.id === p.item.id && item.session === session.id)) {
+        setShared(QUEUE, queue.filter(item => item.id !== p.item.id || item.session !== session.id));
+      }
       cx.timer.after(p.until - Date.now(), () => this.dismiss());
       return;
     }
@@ -158,39 +187,52 @@ export default class Toast extends View {
       session.overlays.delete(id);
     }
     if (session.overlays.has(p.overlay)) return;
-    const history = shared(HISTORY) ?? [];
+    const history = shared(HISTORY) ?? [], order = ++session.next, id = `${session.id}-${order}`;
     if (!history.some(n => n.title === p.title && (n.body ?? "") === (p.body ?? "") && now - n.at >= 0 && now - n.at <= 5000)) {
       const next = history.slice(-999);
-      next.push({ id: `${session.id}-${++session.next}`, at: now, title: p.title, body: p.body ?? "", level: p.level ?? "info", icon: p.icon ?? null, action: p.action ?? null, details: this.details, read: false });
+      next.push({ id, at: now, title: p.title, body: p.body ?? "", level: p.level ?? "info", icon: p.icon ?? null, action: p.action ?? null, details: this.details, read: false });
       setShared(HISTORY, next);
     }
     session.overlays.set(p.overlay, now);
     const open = (shared(OPEN) ?? []).filter(o => o.session === session.id);
     const queue = adoptQueue(session);
     const viewport = globalThis.window.viewport_size(), zoom = settings().zoom;
-    const used = new Set(open.map(o => o.slot));
-    let slot = 0;
-    while (used.has(slot)) slot++;
-    const item = { props: p, details: this.details, session: session.id };
-    if (queue.length || slot >= room(viewport, zoom)) {
+    let slot = 0, capacity = room(viewport, zoom);
+    while (slot < capacity && !available(slot, open, viewport, zoom)) slot++;
+    const item = { id, order, props: p, details: this.details, session: session.id };
+    if (queue.length || slot >= capacity) {
       if (!ensureWorker(session)) return;
       setShared(QUEUE, [...queue, item]);
       closeOverlay(p.overlay);
       fillQueue();
       return;
     }
-    let id;
-    try { id = show(item, slot, session, viewport, zoom); }
+    let entry;
+    try { entry = show(item, slot, session, viewport, zoom); }
     catch { return; } // Herdr's original toast remains visible if the hand-off cannot start.
-    setShared(OPEN, [...open, { id, slot, height: HEIGHT, session: session.id }]);
+    setShared(OPEN, [...open, entry]);
     closeOverlay(p.overlay);
   }
 
   dismiss() {
     const p = props() ?? {};
-    const removed = p.hosted && removeHosted(p.overlay);
+    const removed = p.hosted && removeHosted(p.overlay, p.session);
     closeOverlay(p.overlay);
-    if (removed) fillQueue();
+    if (removed && globalThis[Symbol.for("workstreams.toast.session")]?.id === p.session) fillQueue();
+  }
+
+  requeue() {
+    const p = props() ?? {}, session = globalThis[Symbol.for("workstreams.toast.session")];
+    if (!p.hosted || session?.id !== p.session) return;
+    const open = (shared(OPEN) ?? []).filter(item => item.session === session.id);
+    if (!open.some(item => item.id === p.overlay) || fits(p, open, globalThis.window.viewport_size(), settings().zoom)) return;
+    const remaining = p.until - Date.now();
+    if (remaining <= 0) { this.dismiss(); return; }
+    if (!ensureWorker(session)) return;
+    const queue = adoptQueue(session);
+    setShared(QUEUE, [...queue, { ...p.item, remaining, session: session.id }].sort((a, b) => a.order - b.order));
+    removeHosted(p.overlay, p.session);
+    closeOverlay(p.overlay);
   }
 
   async close() {
@@ -201,8 +243,8 @@ export default class Toast extends View {
         session.worker = null;
         if ((shared(QUEUE) ?? []).some(item => item.session === session.id)) ensureWorker(session);
       }
-    } else if (p.hosted && removeHosted(p.overlay)) {
-      fillQueue();
+    } else if (p.hosted) {
+      removeHosted(p.overlay, p.session);
     }
   }
 
@@ -210,6 +252,13 @@ export default class Toast extends View {
     if (props()?.queueWorker) return div().size(0);
     const t = theme();
     const p = props() ?? {};
+    if (p.hosted && !this.reflowScheduled) {
+      const open = (shared(OPEN) ?? []).filter(item => item.session === p.session);
+      if (!fits(p, open, globalThis.window.viewport_size(), settings().zoom)) {
+        this.reflowScheduled = true;
+        cx.timer.after(0, () => { this.reflowScheduled = false; this.requeue(); });
+      }
+    }
     const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run hc machine login \1$/.exec(p.body ?? "");
     const command = login ? `hc machine login ${login[1]}` : null;
     const details = this.details, title = login ? `${login[1]} needs a login: run` : titleFor(p.title ?? "", details);
