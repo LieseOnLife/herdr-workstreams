@@ -12,6 +12,7 @@ const modules = {
         if (key in target) return target[key];
         if (key === 'child') return child => { target.children.push(child); return proxy; };
         if (key === 'when') return (condition, fn) => { if (condition) fn(proxy); return proxy; };
+        if (key === 'on_mouse_down' || key === 'on_mouse_up') return (button, fn) => { target.handlers[key + '-' + button] = fn; return proxy; };
         if (String(key).startsWith('on_')) return fn => { target.handlers[key] = fn; return proxy; };
         return (...args) => { if (key === 'id') target.id = args[0]; else target.styles[key] = args; return proxy; };
       }});
@@ -36,6 +37,9 @@ const modules = {
     export const closeOverlay = id => s().closed.push(id);
     export const theme = () => ({ blocked: 'pink', working: 'orange', done: 'green', accent: 'blue', muted: 'muted', dim: 'dim', background: 'background', foreground: 'foreground', hover: 'hover', popover: 'popover' });
     export const layout = () => s().layout, window = () => s().window;
+    export const agents = () => s().agents, panes = () => s().panes, spaces = () => s().spaces, terminals = () => s().terminals;
+    export const settings = () => ({ zoom: 1 });
+    export const openOverlay = spec => { if (s().failOpen) throw new Error('unavailable'); const id = 'host-' + (s().overlays.length + 1); s().overlays.push({ id, spec }); return id; };
   `,
 };
 registerHooks({ resolve(specifier, context, next) {
@@ -49,16 +53,24 @@ const DAY = 86400000;
 
 function fixture() {
   delete globalThis[Symbol.for('workstreams.toast.session')];
+  globalThis.window = { viewport_size: () => ({ width: 1200, height: 800 }) };
   const state = globalThis.__notificationsTest = {
-    props: {}, shared: {}, commands: [], closed: [], window: { visible: true, active: true },
+    props: {}, shared: {}, commands: [], closed: [], overlays: [], agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
     layout: { id: 'panel', children: [{ id: 'panel-body', type: 'stack', active: 'notifications', children: [{ id: 'files' }, { id: 'notifications' }] }] },
   };
-  const cx = { notify() {}, timer: { every(_ms, fn) { state.tick = fn; } } };
+  const tasks = [];
+  const cx = { notify() {}, stop_propagation() {}, timer: { every(_ms, fn) { state.tick = fn; }, after(ms, fn) { const task = { ms, fn }; tasks.push(task); return task; } } };
+  state.tasks = tasks;
   return { state, cx };
 }
 function toast(state, fields) {
   state.props = { overlay: 'toast-1', title: 'Agent needs you', body: 'Question', ...fields };
-  const view = new Toast(); view.init(); return view;
+  const view = new Toast(); view.init({}, { timer: { after() {} } }); return view;
+}
+function hosted(state, cx, index) {
+  const { id, spec } = state.overlays[index];
+  state.props = { ...spec.props, overlay: id };
+  const view = new Toast(); view.init({}, cx); return view;
 }
 function panel(state, cx) { state.props = { bare: true }; const view = new Notifications(); view.init({}, cx); return view; }
 function find(node, id) {
@@ -92,6 +104,98 @@ test('toast records once while retaining its rendering and click action', () => 
   clickableHaveIds(root); root.handlers.on_click();
   assert.deepEqual(state.commands, [{ name: 'agent.focus', args: { terminal: 't1' } }]);
   assert.deepEqual(state.closed, ['toast-1']);
+});
+
+test('agent notifications snapshot remote context and show it after the terminal disappears', () => {
+  const { state, cx } = fixture();
+  state.terminals = [{ address: 'ws/t15', name: 'π WORK: Pool fallback', labels: { 'workstreams.glance': '❓ Ready to merge?' } }];
+  state.agents = [{ address: 'ws/t15', space: 'ws/s1', tab: 'ws/tab', status: 'blocked', title: 'Other' }];
+  state.spaces = [{ id: 'ws/s1', name: 'Pooling: fallback', machine: 'ws', tabs: [{ id: 'ws/tab' }] }];
+  const view = toast(state, { title: 'oh-my-pi needs you', body: 'old place / old tab', action: { name: 'agent.focus', args: { terminal: 'ws/t15' } } });
+  assert.deepEqual(state.shared[KEY][0].details, { name: 'π Pool fallback', glance: '❓ Ready to merge?', status: 'blocked', workstream: 'Pooling: fallback', machine: 'ws' });
+  state.terminals = []; state.agents = []; state.spaces = [];
+  let root = view.render(cx);
+  assert.match(text(root), /π Pool fallback needs you/);
+  assert.match(text(root), /❓ Ready to merge\?/);
+  assert.match(text(root), /Pooling: fallback · ws/);
+  assert.doesNotMatch(text(root), /old place/);
+  const panelView = panel(state, cx); root = panelView.render(cx);
+  const list = find(root, 'notifications-list'), row = list.renderRows({ start: 1, end: 2 })[0];
+  assert.match(text(row), /π Pool fallback needs you/);
+  assert.match(text(row), /❓ Ready to merge\?/);
+  assert.match(text(row), /Pooling: fallback · ws/);
+  assert.equal(row.id, `notification:${state.shared[KEY][0].id}`);
+});
+
+test('subagent notifications use their own name and their parent workstream', () => {
+  const { state, cx } = fixture();
+  state.terminals = [
+    { address: 'remote/root', name: 'Parent' },
+    { address: 'remote/child', parent: 'remote/root', name: 'π WORK: Child', status: 'blocked', labels: { 'workstreams.glance': 'Choose a direction' } },
+  ];
+  state.agents = [{ address: 'remote/root', space: 's1', tab: 'tab', status: 'working', title: 'Parent' }];
+  state.spaces = [{ id: 's1', name: 'Child project', machine: 'remote', tabs: [{ id: 'tab' }] }];
+  const view = toast(state, { title: 'oh-my-pi needs you', action: { name: 'agent.focus', args: { terminal: 'remote/child' } } });
+  assert.deepEqual(state.shared[KEY][0].details, { name: 'π Child', glance: 'Choose a direction', status: 'blocked', workstream: 'Child project', machine: 'remote' });
+  assert.match(text(view.render(cx)), /π Child needs you/);
+  assert.match(text(view.render(cx)), /Child project · remote/);
+});
+
+test('local pane title and empty glance are recorded, while missing details keep the original message', () => {
+  const { state, cx } = fixture();
+  state.panes = [{ terminal: 't1', tab: 'tab', title: 'WORK: Local agent', status: 'done' }];
+  state.spaces = [{ id: 's1', name: 'Local work', machine: null, tabs: [{ id: 'tab' }] }];
+  const view = toast(state, { title: 'oh-my-pi finished', action: { name: 'agent.focus', args: { terminal: 't1' } } });
+  assert.deepEqual(state.shared[KEY][0].details, { name: 'Local agent', glance: '', status: 'done', workstream: 'Local work', machine: null });
+  assert.match(text(view.render(cx)), /Local agent finished/);
+  const other = toast(state, { overlay: 'other', title: 'oh-my-pi finished', body: 'Original body', action: { name: 'agent.focus', args: { terminal: 'missing' } } });
+  assert.equal(state.shared[KEY][1].details, null);
+  assert.match(text(other.render(cx)), /oh-my-pi finished/);
+  assert.match(text(other.render(cx)), /Original body/);
+  const list = find(panel(state, cx).render(cx), 'notifications-list');
+  const rendered = list.renderRows({ start: 1, end: 3 }).map(text).join(' ');
+  assert.match(rendered, /oh-my-pi finished/); assert.match(rendered, /Original body/);
+});
+
+test('handoff extends default and explicit timeouts and stacks hosted toasts', t => {
+  t.mock.method(Date, 'now', () => 100000);
+  const { state, cx } = fixture(); state.failOpen = false;
+  toast(state, { overlay: 'o1', title: 'First' });
+  toast(state, { overlay: 'o2', title: 'Second', level: 'warning' });
+  toast(state, { overlay: 'o3', title: 'Third', timeout: 20000 });
+  assert.equal(state.shared[KEY].length, 3);
+  assert.deepEqual(state.closed, ['o1', 'o2', 'o3']);
+  const [first, second, third] = state.overlays.map(o => o.spec);
+  assert.deepEqual(first.at, { x: 844, y: 712 });
+  assert.deepEqual(second.at, { x: 844, y: 632 });
+  assert.deepEqual(third.at, { x: 844, y: 552 });
+  assert.deepEqual([first.props.until, second.props.until, third.props.until], [115000, 118000, 130000]);
+  assert.equal(first.mod, 'workstreams-toast'); assert.equal(first.kind, 'window'); assert.equal(first.frame, 'none');
+  hosted(state, cx, 2);
+  assert.equal(state.tasks[0].ms, 30000);
+  assert.equal(state.shared[KEY].length, 3);
+  state.tasks[0].fn();
+  assert.equal(state.closed.at(-1), 'host-3');
+  assert.deepEqual(state.shared['workstreams.toasts.open'].map(o => o.id), ['host-1', 'host-2']);
+});
+
+test('hosted toast clicks and right clicks close without removing history; failed handoff falls back', () => {
+  const { state, cx } = fixture(); state.failOpen = false;
+  toast(state, { overlay: 'o1', title: 'First', action: { name: 'agent.focus', args: { terminal: 't1' } } });
+  let view = hosted(state, cx, 0), root = view.render(cx);
+  root.handlers['on_mouse_down-right']({}, cx);
+  assert.deepEqual(state.commands, []); assert.equal(state.closed.at(-1), 'host-1');
+  assert.equal(state.shared[KEY].length, 1);
+  toast(state, { overlay: 'o2', title: 'Second', action: { name: 'agent.focus', args: { terminal: 't2' } } });
+  assert.equal(state.overlays[1].spec.at.y, 712);
+  view = hosted(state, cx, 1); root = view.render(cx); root.handlers.on_click();
+  assert.deepEqual(state.commands, [{ name: 'agent.focus', args: { terminal: 't2' } }]);
+  assert.equal(state.closed.at(-1), 'host-2'); assert.equal(state.shared[KEY].length, 2);
+  state.failOpen = true;
+  const before = state.closed.length;
+  const fallback = toast(state, { overlay: 'o3', title: 'Third' });
+  assert.equal(state.closed.length, before);
+  assert.match(text(fallback.render(cx)), /Third/);
 });
 
 test('identical titles and bodies within five seconds are deduplicated', () => {
@@ -152,13 +256,13 @@ test('back-to-back toast initializations retain both notifications', async () =>
   assert.notEqual(state.shared[KEY][0].id, state.shared[KEY][1].id);
 });
 
-test('history removes entries older than fourteen days and retains the newest 300', () => {
+test('history keeps the newest 1000 entries regardless of age', () => {
   const { state } = fixture(), now = Date.now();
-  state.shared[KEY] = [{ id: 'old', at: now - 14 * DAY - 1, title: 'old', read: false },
-    ...Array.from({ length: 300 }, (_, i) => ({ id: String(i), at: now - 1000 + i, title: String(i), read: false }))];
+  state.shared[KEY] = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), at: now - 30 * DAY + i, title: String(i), read: false }));
   toast(state, { overlay: 'new', title: 'new' });
-  assert.equal(state.shared[KEY].length, 300);
+  assert.equal(state.shared[KEY].length, 1000);
   assert.equal(state.shared[KEY][0].id, '1'); assert.equal(state.shared[KEY].at(-1).title, 'new');
+  assert.ok(state.shared[KEY][0].at < now - 14 * DAY);
 });
 
 test('opening the panel marks only visible items read and clicking runs their action', t => {
@@ -217,16 +321,32 @@ test('hidden active stack children do not acknowledge invisible notifications', 
   assert.equal(state.shared[KEY][0].read, true);
 });
 
-test('mark all read and clear require explicit confirmation with cancel', () => {
+test('mark all read remains available without history dismissal controls', () => {
   const { state, cx } = fixture(), now = Date.now();
   state.shared[KEY] = [{ id: '1', at: now, title: 'One', read: false }, { id: '2', at: now, title: 'Two', read: false }];
-  const view = panel(state, cx); let root = view.render(cx);
+  const view = panel(state, cx), root = view.render(cx), list = find(root, 'notifications-list');
+  assert.equal(find(root, 'notifications-clear'), null);
+  assert.equal(find(root, 'notifications-confirm-clear'), null);
+  assert.equal(list.handlers.on_item_secondary_click, undefined);
   find(root, 'notifications-mark-all').handlers.on_click(null, cx);
   assert.ok(state.shared[KEY].every(n => n.read));
-  find(root, 'notifications-clear').handlers.on_click(null, cx);
-  root = view.render(cx); assert.ok(find(root, 'notifications-confirm-clear')); assert.ok(find(root, 'notifications-cancel'));
-  find(root, 'notifications-cancel').handlers.on_click(null, cx); assert.equal(state.shared[KEY].length, 2);
-  root = view.render(cx); find(root, 'notifications-clear').handlers.on_click(null, cx);
-  root = view.render(cx); clickableHaveIds(root); find(root, 'notifications-confirm-clear').handlers.on_click(null, cx);
-  assert.deepEqual(state.shared[KEY], []); assert.match(text(view.render(cx)), /No notifications/);
+  assert.equal(state.shared[KEY].length, 2);
+});
+
+test('a thousand notifications build only the requested virtual rows and reuse day grouping', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 2, 3, 12).getTime());
+  const original = Date.prototype.getFullYear; let grouped = 0;
+  t.mock.method(Date.prototype, 'getFullYear', function () { grouped++; return original.call(this); });
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[KEY] = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), at: now - i, title: `Item ${i}`, body: 'Body', read: false }));
+  const view = panel(state, cx), root = view.render(cx), list = find(root, 'notifications-list');
+  assert.equal(list.count, 1001);
+  const firstGrouping = grouped;
+  assert.equal(firstGrouping, 1000);
+  view.render(cx);
+  assert.equal(grouped, firstGrouping);
+  const visible = list.renderRows({ start: 1, end: 7 });
+  assert.equal(visible.length, 6);
+  assert.ok(visible.every(row => row.id.startsWith('notification:')));
+  assert.match(text(visible[0]), /Item 0/);
 });

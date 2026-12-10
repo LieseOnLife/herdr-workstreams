@@ -112,7 +112,7 @@ Pickers, prompts and confirmations have **Cancel**; Escape closes them too. A ru
 
 ## Notifications
 
-The **Notifications** button beside Files and Changes keeps the toasts you missed. It shows the unread count in the needs-you color; opening it marks the visible rows read. Scroll to see older notifications, click one to jump to its source, or use **Mark all read** and **Clear** (which asks first). History keeps at most 300 notifications from the last 14 days, and combines identical titles and bodies received within five seconds. Toasts wrap up to two lines; hover over one to read its full message.
+The **Notifications** button beside Files and Changes keeps your last 1000 notifications. It shows the unread count in the needs-you color; opening it marks the visible rows read. Scroll to see older notifications, click one to jump to its source, or use **Mark all read**. Notifications for agents include their name, last glance and workstream, captured when the toast arrived. Hover over a glance to read it in full. Toasts stay visible for 10 seconds longer than Herdr's usual or requested timeout. Right-click a toast to close it without removing it from the list. Identical titles and bodies received within five seconds are combined.
 
 History and read state live in Herdr's persisted shared state: it is the documented state available to all mods, updates the badge and panel live, and survives restarts without coordinating separate file writes.
 

@@ -276,7 +276,9 @@ export default class Tabs extends View {
     }
     const enabled = [...(shared("workspace.panels") ?? ["files", "changes", "notifications"])];
     if (!enabled.includes("notifications")) enabled.push("notifications");
-    const unread = (shared("workstreams.notifications") ?? []).filter(n => !n.read && n.at >= Date.now() - 14 * 24 * 60 * 60 * 1000).length;
+    const notifications = shared("workstreams.notifications") ?? [];
+    let unread = 0;
+    for (let i = Math.max(0, notifications.length - 1000); i < notifications.length; i++) if (!notifications[i].read) unread++;
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;

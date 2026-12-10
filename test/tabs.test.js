@@ -257,7 +257,7 @@ test('notifications button and unread badge appear even when the enabled panels 
   const root = view.render(cx), button = find(root, 'panel-notifications');
   assert.ok(button);
   const badge = button.children.find(child => child?.styles?.bg?.[0] === '#ff0000');
-  assert.equal(badge?.children[0], '2');
+  assert.equal(badge?.children[0], '3');
   button.handlers.on_click(null, cx);
   assert.deepEqual(state.commands.slice(-2), [
     { name: 'layout.select', args: { stack: 'panel-body', child: 'notifications' } },

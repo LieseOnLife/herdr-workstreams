@@ -3,13 +3,12 @@ import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar } fr
 import { props, theme, shared, setShared, run, layout, window, checking } from "herdr";
 
 const HISTORY = "workstreams.notifications";
-const RETENTION = 14 * 24 * 60 * 60 * 1000;
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 const DAY_HEIGHT = 26, ROW_HEIGHT = 76;
 
-function history(now) {
-  return (shared(HISTORY) ?? []).filter(n => n.at >= now - RETENTION).slice(-300);
-}
+const titleFor = n => n.details?.name
+  ? n.title.replace(/^oh-my-pi(?= (?:finished|needs you)\b)/i, n.details.name)
+  : n.title;
 
 function dayKey(at) {
   const d = new Date(at);
@@ -33,13 +32,13 @@ function relative(at, now) {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-function rows(items, now) {
+function rows(items) {
   const result = [];
   let previous = null;
   for (const item of [...items].reverse().sort((a, b) => b.at - a.at)) {
     const day = dayKey(item.at);
-    if (day !== previous) result.push({ key: `day:${day}`, label: dayLabel(item.at, now), height: DAY_HEIGHT });
-    result.push({ key: `notification:${item.id}`, item, height: ROW_HEIGHT });
+    if (day !== previous) result.push({ key: `day:${day}`, at: item.at, height: DAY_HEIGHT });
+    result.push({ key: `notification:${item.id}`, item, height: item.details ? 98 : ROW_HEIGHT });
     previous = day;
   }
   return result;
@@ -62,18 +61,22 @@ function find(node, id) {
 export default class Notifications extends View {
   init(_props, cx) {
     this.scroll = VirtualListScrollHandle.new();
-    this.confirming = false;
     this.minute = Math.floor(Date.now() / 60000);
-    this.pruneMinute = this.minute;
     if (!checking()) {
-      this.prune();
+      const current = shared(HISTORY) ?? [];
+      if (current.length > 1000) setShared(HISTORY, current.slice(-1000));
       cx.timer.every(1000, cx => this.tick(cx));
     }
   }
 
-  prune() {
-    const current = shared(HISTORY) ?? [], kept = history(Date.now());
-    if (current.length !== kept.length) setShared(HISTORY, kept);
+  list(items) {
+    const start = Math.max(0, items.length - 1000), length = items.length - start;
+    if (this.keys?.length === length && this.keys.every((key, i) => key.id === items[start + i].id && key.read === items[start + i].read)) return this.entries;
+    const kept = start ? items.slice(start) : items;
+    this.keys = kept.map(n => ({ id: n.id, read: n.read }));
+    this.entries = rows(kept);
+    this.heights = this.entries.map(row => row.height);
+    return this.entries;
   }
 
   mark(ids) {
@@ -85,14 +88,14 @@ export default class Notifications extends View {
   tick(cx) {
     if (checking()) return;
     const now = Date.now(), minute = Math.floor(now / 60000);
-    if (minute !== this.pruneMinute) { this.pruneMinute = minute; this.prune(); }
+    const items = shared(HISTORY) ?? [];
     const panel = find(layout(), "panel"), body = find(panel, "panel-body"), w = window();
     if (!body || !find(body, "notifications") || w?.visible === false || w?.active === false) return;
     const offset = this.scroll.offset().y, height = this.scroll.viewport_size().height;
-    if (height > 0 && (shared(HISTORY) ?? []).some(n => !n.read)) {
+    if (height > 0 && items.some(n => !n.read)) {
       let top = 0;
       const visible = new Set();
-      for (const row of rows(history(now), now)) {
+      for (const row of this.list(items)) {
         if (row.item && top < offset + height && top + row.height > offset) visible.add(row.item.id);
         top += row.height;
         if (top >= offset + height) break;
@@ -111,7 +114,7 @@ export default class Notifications extends View {
 
   render(cx) {
     const t = theme(), bare = props()?.bare === true, now = Date.now();
-    const items = history(now), entries = rows(items, now);
+    const entries = this.list(shared(HISTORY) ?? []);
     const control = (id, label, action) => div().id(id).px(5).py(3).rounded(4).text_size(11).text_color(t.muted)
       .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
     return v_flex().id("notifications").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
@@ -121,23 +124,22 @@ export default class Notifications extends View {
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Notifications"))
         .child(div().flex_1())
-        .child(control("notifications-mark-all", "Mark all read", () => this.mark(new Set((shared(HISTORY) ?? []).map(n => n.id)))))
-        .when(!this.confirming, el => el.child(control("notifications-clear", "Clear", (_e, cx) => { this.confirming = true; cx.notify(); })))
-        .when(this.confirming, el => el.child(control("notifications-cancel", "Cancel", (_e, cx) => { this.confirming = false; cx.notify(); }))
-          .child(control("notifications-confirm-clear", "Clear all?", (_e, cx) => { setShared(HISTORY, []); this.confirming = false; cx.notify(); }))))
+        .child(control("notifications-mark-all", "Mark all read", () => this.mark(new Set((shared(HISTORY) ?? []).map(n => n.id))))))
       .when(!entries.length, el => el.child(div().p(14).text_size(12).text_color(t.dim).child("No notifications")))
       .when(entries.length > 0, el => el.child(div().flex_1().min_h(0).relative()
-        .child(v_virtual_list("notifications-list", entries.length, entries.map(row => row.height), i => entries[i].key,
+        .child(v_virtual_list("notifications-list", entries.length, this.heights, i => entries[i].key,
           range => entries.slice(range.start, range.end).map(row => {
-            if (!row.item) return div().id(row.key).h(DAY_HEIGHT).px(14).flex().items_center().text_size(11).text_color(t.dim).child(row.label);
-            const n = row.item;
-            return h_flex().id(row.key).h(ROW_HEIGHT).px(14).gap(8).items_center().cursor_pointer().hover(s => s.bg(t.hover))
+            if (!row.item) return div().id(row.key).h(DAY_HEIGHT).px(14).flex().items_center().text_size(11).text_color(t.dim).child(dayLabel(row.at, now));
+            const n = row.item, body = n.details ? n.details.glance : n.body;
+            const place = n.details?.workstream ? `${n.details.workstream}${n.details.machine ? ` · ${n.details.machine}` : ""}` : n.details?.machine ?? "";
+            return h_flex().id(row.key).h(row.height).px(14).gap(8).items_center().cursor_pointer().hover(s => s.bg(t.hover))
               .child(div().size(7).rounded(4).flex_none().bg(t[DOT[n.level] ?? "accent"]))
               .child(v_flex().flex_1().min_w(0).gap(2)
                 .child(h_flex().gap(5).items_center()
-                  .child(div().flex_1().min_w(0).truncate().font_medium().child(n.title))
+                  .child(div().flex_1().min_w(0).truncate().font_medium().child(titleFor(n)))
                   .child(div().flex_none().text_size(10).text_color(t.dim).child(relative(n.at, now))))
-                .when(Boolean(n.body), e => e.child(div().min_w(0).h(32).line_height(16).overflow_hidden().whitespace_normal().text_size(12).text_color(t.muted).child(n.body))))
+                .when(Boolean(body), e => e.child(div().min_w(0).h(32).line_height(16).overflow_hidden().whitespace_normal().tooltip(body).text_size(12).text_color(t.muted).child(body)))
+                .when(Boolean(place), e => e.child(div().truncate().tooltip(place).text_size(11).text_color(t.dim).child(place))))
               .child(div().size(6).rounded(3).flex_none().when(!n.read, e => e.bg(t.blocked)));
           })).size_full().track_scroll(this.scroll).on_item_click(key => this.select(key)))
         .child(Scrollbar.vertical("notifications-list").absolute().inset_0())));
