@@ -35,7 +35,7 @@ const modules = {
     export const shared = key => s().shared[key], setShared = (key, value) => { s().shared[key] = value; };
     export const run = (name, args) => s().commands.push({name, args});
     export const closeOverlay = id => s().closed.push(id);
-    export const theme = () => ({ blocked: 'pink', working: 'orange', done: 'green', accent: 'blue', muted: 'muted', dim: 'dim', background: 'background', foreground: 'foreground', hover: 'hover', popover: 'popover' });
+    export const theme = () => ({ blocked: 'pink', working: 'orange', done: 'green', accent: 'blue', muted: 'muted', dim: 'dim', background: 'background', foreground: 'foreground', hover: 'hover', selected: 'selected', popover: 'popover' });
     export const layout = () => s().layout, window = () => s().window;
     export const agents = () => s().agents, panes = () => s().panes, spaces = () => s().spaces, terminals = () => s().terminals;
     export const settings = () => ({ zoom: s().zoom });
@@ -49,6 +49,7 @@ registerHooks({ resolve(specifier, context, next) {
 const { default: Toast } = await import('../mods/workstreams-toast/main.js');
 const { default: Notifications } = await import('../mods/workstreams-notifications/main.js');
 const KEY = 'workstreams.notifications';
+const FILTER = 'workstreams.notifications.filter';
 const DAY = 86400000;
 
 function fixture() {
@@ -563,4 +564,170 @@ test('a thousand notifications build only the requested virtual rows and reuse d
   assert.equal(visible.length, 6);
   assert.ok(visible.every(row => row.id.startsWith('notification:')));
   assert.match(text(visible[0]), /Item 0/);
+});
+
+test('notification filter defaults to All and persists between panel instances', () => {
+  const { state, cx } = fixture();
+  const view = panel(state, cx), root = view.render(cx);
+  assert.equal(find(root, 'notifications-filter-all').styles.bg[0], 'selected');
+  assert.equal(text(find(root, 'notifications-filter-unread')), 'Unread 0');
+  clickableHaveIds(root);
+  find(root, 'notifications-filter-unread').handlers.on_click(null, cx);
+  assert.equal(state.shared[FILTER], 'unread');
+  const reopened = panel(state, cx).render(cx);
+  assert.equal(find(reopened, 'notifications-filter-unread').styles.bg[0], 'selected');
+  find(reopened, 'notifications-filter-all').handlers.on_click(null, cx);
+  assert.equal(state.shared[FILTER], 'all');
+});
+
+test('Unread filters before grouping and shows the current unread count', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 2, 3, 12).getTime());
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [
+    { id: 'old-unread', at: now - DAY, title: 'Yesterday unread', read: false },
+    { id: 'old-read', at: now - DAY, title: 'Yesterday read', read: true },
+    { id: 'new-read', at: now, title: 'Today read', read: true },
+    { id: 'new-unread', at: now, title: 'Today unread', read: false },
+  ];
+  const view = panel(state, cx), root = view.render(cx), list = find(root, 'notifications-list');
+  assert.equal(text(find(root, 'notifications-filter-unread')), 'Unread 2');
+  assert.equal(list.count, 4);
+  const rendered = list.renderRows({ start: 0, end: list.count });
+  assert.match(text(rendered[0]), /Today/);
+  assert.match(text(rendered[1]), /Today unread/);
+  assert.match(text(rendered[2]), /Yesterday/);
+  assert.match(text(rendered[3]), /Yesterday unread/);
+  assert.deepEqual(rendered.filter(row => row.id.startsWith('notification:')).map(row => row.id), ['notification:new-unread', 'notification:old-unread']);
+  rendered.forEach(clickableHaveIds);
+});
+
+test('Unread empty state links back to all notifications', () => {
+  const { state, cx } = fixture();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [{ id: 'read', at: Date.now(), title: 'Already read', read: true }];
+  const view = panel(state, cx), root = view.render(cx), link = find(root, 'notifications-show-all');
+  assert.match(text(root), /No unread notifications/);
+  assert.equal(text(link), 'Show all');
+  assert.equal(find(root, 'notifications-list'), null);
+  clickableHaveIds(root);
+  link.handlers.on_click(null, cx);
+  assert.equal(state.shared[FILTER], 'all');
+  assert.equal(find(view.render(cx), 'notifications-list').key(1), 'notification:read');
+});
+
+test('seen and clicked unread rows remain until the filter changes', () => {
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [
+    { id: 'older', at: now - DAY, title: 'Older', read: false, action: { name: 'agent.focus', args: { terminal: 't7' } } },
+    { id: 'newer', at: now, title: 'Newer', read: false },
+  ];
+  const view = panel(state, cx), list = find(view.render(cx), 'notifications-list');
+  view.scroll.height = 102;
+  state.tick(cx);
+  assert.equal(state.shared[KEY][1].read, true);
+  let root = view.render(cx);
+  assert.equal(find(root, 'notifications-list').count, 4);
+  assert.equal(text(find(root, 'notifications-filter-unread')), 'Unread 1');
+  list.handlers.on_item_click('notification:older', cx);
+  assert.equal(state.shared[KEY][0].read, true);
+  assert.deepEqual(state.commands, [{ name: 'agent.focus', args: { terminal: 't7' } }]);
+  root = view.render(cx);
+  assert.equal(find(root, 'notifications-list').count, 4);
+  assert.equal(text(find(root, 'notifications-filter-unread')), 'Unread 0');
+  find(root, 'notifications-filter-all').handlers.on_click(null, cx);
+  find(view.render(cx), 'notifications-filter-unread').handlers.on_click(null, cx);
+  assert.match(text(view.render(cx)), /No unread notifications/);
+});
+
+test('hiding and showing the panel refreshes Unread, but losing focus does not', () => {
+  const { state, cx } = fixture();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [{ id: '1', at: Date.now(), title: 'One', read: false }];
+  const view = panel(state, cx);
+  view.render(cx); view.scroll.height = 102; state.tick(cx);
+  state.window.active = false; state.tick(cx);
+  state.window.active = true; state.tick(cx);
+  assert.ok(find(view.render(cx), 'notifications-list'));
+  state.layout.children[0].active = 'files';
+  state.tick(cx);
+  state.layout.children[0].active = 'notifications';
+  state.tick(cx);
+  assert.match(text(view.render(cx)), /No unread notifications/);
+});
+
+test('new notifications refresh retained rows even when the history is full', () => {
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), at: now - i, title: `Item ${i}`, read: i !== 1 }));
+  const view = panel(state, cx);
+  view.render(cx); view.scroll.height = 102; state.tick(cx);
+  assert.equal(find(view.render(cx), 'notifications-list').key(1), 'notification:1');
+  state.shared[KEY] = [...state.shared[KEY].slice(1), { id: 'new', at: now + 1, title: 'New', read: false }];
+  const root = view.render(cx), list = find(root, 'notifications-list');
+  assert.equal(list.count, 2);
+  assert.equal(list.key(1), 'notification:new');
+  assert.equal(text(find(root, 'notifications-filter-unread')), 'Unread 1');
+});
+
+test('Mark all read keeps even offscreen unread rows until refresh', () => {
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [
+    { id: '1', at: now - DAY, title: 'One', read: false },
+    { id: '2', at: now, title: 'Two', read: false },
+    { id: '3', at: now, title: 'Already read', read: true },
+  ];
+  const view = panel(state, cx), root = view.render(cx);
+  find(root, 'notifications-mark-all').handlers.on_click(null, cx);
+  assert.ok(state.shared[KEY].every(n => n.read));
+  const after = view.render(cx), list = find(after, 'notifications-list');
+  assert.equal(list.count, 4);
+  assert.equal(text(find(after, 'notifications-filter-unread')), 'Unread 0');
+  assert.deepEqual([list.key(1), list.key(3)], ['notification:2', 'notification:1']);
+  state.window.visible = false; state.tick(cx);
+  state.window.visible = true; state.tick(cx);
+  assert.match(text(view.render(cx)), /No unread notifications/);
+});
+
+test('an unread row marked read by another view stays until this view refreshes', () => {
+  const { state, cx } = fixture();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [{ id: '1', at: Date.now(), title: 'One', read: false }];
+  const view = panel(state, cx);
+  view.render(cx);
+  state.shared[KEY] = [{ ...state.shared[KEY][0], read: true }];
+  assert.equal(find(view.render(cx), 'notifications-list').key(1), 'notification:1');
+  state.layout.hidden = true; state.tick(cx);
+  state.layout.hidden = false; state.tick(cx);
+  assert.match(text(view.render(cx)), /No unread notifications/);
+});
+
+test('reads made while the panel is hidden do not carry into the next showing', () => {
+  const { state, cx } = fixture();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = [{ id: '1', at: Date.now(), title: 'One', read: false }];
+  const view = panel(state, cx);
+  view.render(cx);
+  state.layout.children[0].active = 'files';
+  view.render(cx);
+  state.shared[KEY] = [{ ...state.shared[KEY][0], read: true }];
+  state.layout.children[0].active = 'notifications';
+  assert.match(text(view.render(cx)), /No unread notifications/);
+});
+
+test('Unread groups its filtered history once and reuses it on renders', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 2, 3, 12).getTime());
+  const original = Date.prototype.getFullYear; let grouped = 0;
+  t.mock.method(Date.prototype, 'getFullYear', function () { grouped++; return original.call(this); });
+  const { state, cx } = fixture(), now = Date.now();
+  state.shared[FILTER] = 'unread';
+  state.shared[KEY] = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), at: now - i, title: `Item ${i}`, read: i % 2 === 0 }));
+  const view = panel(state, cx), list = find(view.render(cx), 'notifications-list');
+  assert.equal(list.count, 501);
+  assert.equal(grouped, 500);
+  view.render(cx);
+  assert.equal(grouped, 500);
+  assert.equal(list.renderRows({ start: 1, end: 7 }).length, 6);
 });

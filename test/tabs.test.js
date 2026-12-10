@@ -28,6 +28,11 @@ const modules = {
     import { div } from 'gpui-kit';
     export const h_flex = div, v_flex = div, Button = { new: () => div() };
     export const ScrollHandle = { new: () => ({ x: 0, width: 0, calls: [], offset() { return { x: this.x }; }, viewport_size() { return { width: this.width }; }, scroll_to_item(i) { this.calls.push(i); } }) };
+    export const VirtualListScrollHandle = { new: () => ({ y: 0, height: 0, offset() { return { y: this.y }; }, viewport_size() { return { height: this.height }; } }) };
+    export const Scrollbar = { vertical: () => div() };
+    export function v_virtual_list(id, count, sizes, key, render) {
+      const list = div().id(id); list.count = count; list.key = key; list.renderRows = render; return list;
+    }
   `,
   herdr: `
     const state = () => globalThis.__tabsTest;
@@ -44,6 +49,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 const { default: Tabs } = await import("../mods/workstreams-tabs/main.js");
+const { default: Notifications } = await import('../mods/workstreams-notifications/main.js');
 const { div } = await import("gpui-kit");
 globalThis.window = { paint_path: () => div() };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
@@ -57,7 +63,7 @@ function fixture(tabs) {
   const tasks = [];
   const cx = {
     notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() {} }),
-    timer: { after(_ms, callback) { const task = { callback, cancel() { this.cancelled = true; } }; tasks.push(task); return task; } },
+    timer: { every() {}, after(_ms, callback) { const task = { callback, cancel() { this.cancelled = true; } }; tasks.push(task); return task; } },
   };
   const flush = () => { while (tasks.length) { const task = tasks.shift(); if (!task.cancelled) task.callback(cx); } };
   const view = new Tabs();
@@ -264,4 +270,38 @@ test('notifications button and unread badge appear even when the enabled panels 
     { name: 'layout.show', args: { id: 'panel' } },
   ]);
   assert.deepEqual(state.shared['workspace.panels'], ['files', 'changes']);
+});
+
+test('the bell refreshes retained unread rows on a quick reopen or panel switch', () => {
+  const { state, view, cx } = fixture([{ id: 'a', name: 'A', active: true }]);
+  state.shared['workspace.panels'] = ['files'];
+  state.shared['workstreams.notifications.filter'] = 'unread';
+  state.shared['workstreams.notifications'] = [{ id: '1', at: Date.now(), title: 'One', read: false }];
+  state.layout = { id: 'panel', children: [{ id: 'panel-body', type: 'stack', active: 'notifications', children: [{ id: 'files' }, { id: 'notifications' }] }] };
+  const panel = new Notifications();
+  panel.init({}, cx);
+  panel.scroll.height = 102;
+  panel.render(cx); panel.tick(cx);
+  assert.ok(find(panel.render(cx), 'notifications-list'));
+
+  find(view.render(cx), 'panel-notifications').handlers.on_click(null, cx);
+  assert.equal(state.shared['workstreams.notifications.opened'], undefined);
+  state.layout.hidden = true;
+  find(view.render(cx), 'panel-notifications').handlers.on_click(null, cx);
+  assert.equal(state.shared['workstreams.notifications.opened'], 1);
+  state.layout.hidden = false;
+  assert.equal(find(panel.render(cx), 'notifications-list'), null);
+
+  state.shared['workstreams.notifications'].push({ id: '2', at: Date.now(), title: 'Two', read: false });
+  panel.render(cx); panel.tick(cx);
+  assert.ok(find(panel.render(cx), 'notifications-list'));
+  find(view.render(cx), 'panel-files').handlers.on_click(null, cx);
+  assert.equal(state.shared['workstreams.notifications.opened'], 1);
+  state.layout.children[0].active = 'files';
+  find(view.render(cx), 'panel-notifications').handlers.on_click(null, cx);
+  assert.equal(state.shared['workstreams.notifications.opened'], 2);
+  state.layout.children[0].active = 'notifications';
+  assert.equal(find(panel.render(cx), 'notifications-list'), null);
+  view.render(cx);
+  assert.equal(state.shared['workstreams.notifications.opened'], 2);
 });

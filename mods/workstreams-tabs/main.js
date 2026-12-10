@@ -381,7 +381,10 @@ export default class Tabs extends View {
         .accessibility_label(label).when(!panelLabels, el => el.tooltip(label))
         .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label))
+        .on_click((_e, cx) => {
+          if (id === "notifications" && !on) setShared("workstreams.notifications.opened", (shared("workstreams.notifications.opened") ?? 0) + 1);
+          this.choosePanel(space, on ? null : id, cx);
+        }).child(svg(icon).size(14)).when(panelLabels, el => el.child(label))
         .when(count > 0, el => el.child(div().min_w(18).h(18).px(4).rounded(9).flex().items_center().justify_center().bg(t.blocked).text_color(t.background).text_size(10).child(String(count))));
     };
     const windowIcon = name => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);

@@ -3,6 +3,8 @@ import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar } fr
 import { props, theme, shared, setShared, run, layout, window, checking } from "herdr";
 
 const HISTORY = "workstreams.notifications";
+const FILTER = "workstreams.notifications.filter";
+const OPENED = "workstreams.notifications.opened";
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 const DAY_HEIGHT = 26, ROW_HEIGHT = 76;
 
@@ -68,6 +70,8 @@ export default class Notifications extends View {
   init(_props, cx) {
     this.scroll = VirtualListScrollHandle.new();
     this.minute = Math.floor(Date.now() / 60000);
+    this.seen = new Set();
+    this.opened = shared(OPENED) ?? 0;
     if (!checking()) {
       const current = shared(HISTORY) ?? [];
       if (current.length > 1000) setShared(HISTORY, current.slice(-1000));
@@ -77,17 +81,60 @@ export default class Notifications extends View {
 
   list(items) {
     const start = Math.max(0, items.length - 1000), length = items.length - start;
-    if (this.keys?.length === length && this.keys.every((key, i) => key.id === items[start + i].id && key.read === items[start + i].read)) return this.entries;
+    const filter = shared(FILTER) === "unread" ? "unread" : "all";
+    if (this.filter === filter && this.keys?.length === length && this.keys.every((key, i) => key.id === items[start + i].id && key.read === items[start + i].read)) return this.entries;
     const kept = start ? items.slice(start) : items;
-    this.keys = kept.map(n => ({ id: n.id, read: n.read }));
-    this.entries = rows(kept);
+    const fresh = this.ids && kept.some(n => !this.ids.has(n.id));
+    if (filter !== this.filter || fresh) this.seen.clear();
+    else if (filter === "unread" && this.showing && this.ids) {
+      for (const n of kept) if (n.read && this.ids.has(n.id) && !this.ids.get(n.id)) this.seen.add(n.id);
+    }
+    this.filter = filter;
+    this.keys = [];
+    this.ids = new Map();
+    this.unread = 0;
+    const selected = filter === "all" ? kept : [];
+    for (const n of kept) {
+      this.keys.push({ id: n.id, read: n.read });
+      this.ids.set(n.id, n.read);
+      if (!n.read) this.unread++;
+      if (filter === "unread" && (!n.read || this.seen.has(n.id))) selected.push(n);
+    }
+    this.entries = rows(selected);
     this.heights = this.entries.map(row => row.height);
     return this.entries;
+  }
+
+  visibility() {
+    const panel = find(layout(), "panel"), body = find(panel, "panel-body");
+    const visible = Boolean(body && find(body, "notifications")) && window()?.visible !== false;
+    const reopened = visible && this.showing === false;
+    const opened = shared(OPENED) ?? 0, signaled = opened !== this.opened;
+    this.opened = opened;
+    if ((!visible && this.showing !== false) || reopened || signaled) {
+      this.seen.clear();
+      this.keys = null;
+      this.ids = null;
+    }
+    this.showing = visible;
+    return reopened;
+  }
+
+  setFilter(filter, cx) {
+    if ((shared(FILTER) === "unread" ? "unread" : "all") === filter) return;
+    this.seen.clear();
+    this.keys = null;
+    this.ids = null;
+    setShared(FILTER, filter);
+    cx?.notify();
   }
 
   mark(ids) {
     const current = shared(HISTORY) ?? [];
     if (!current.some(n => !n.read && ids.has(n.id))) return;
+    if (shared(FILTER) === "unread") {
+      for (const n of current) if (!n.read && ids.has(n.id)) this.seen.add(n.id);
+    }
     setShared(HISTORY, current.map(n => !n.read && ids.has(n.id) ? { ...n, read: true } : n));
   }
 
@@ -95,8 +142,9 @@ export default class Notifications extends View {
     if (checking()) return;
     const now = Date.now(), minute = Math.floor(now / 60000);
     const items = shared(HISTORY) ?? [];
-    const panel = find(layout(), "panel"), body = find(panel, "panel-body"), w = window();
-    if (!body || !find(body, "notifications") || w?.visible === false || w?.active === false) return;
+    const reopened = this.visibility();
+    if (!this.showing || window()?.active === false) return;
+    if (reopened) cx.notify();
     const offset = this.scroll.offset().y, height = this.scroll.viewport_size().height;
     if (height > 0 && items.some(n => !n.read)) {
       let top = 0;
@@ -120,9 +168,14 @@ export default class Notifications extends View {
 
   render(cx) {
     const t = theme(), bare = props()?.bare === true, now = Date.now();
-    const entries = this.list(shared(HISTORY) ?? []);
+    this.visibility();
+    const entries = this.list(shared(HISTORY) ?? []), filter = this.filter;
     const control = (id, label, action) => div().id(id).px(5).py(3).rounded(4).text_size(11).text_color(t.muted)
       .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(label);
+    const chip = (key, label) => div().id(`notifications-filter-${key}`).h(22).px(5).flex_none().flex().items_center().rounded(5).text_size(9.5)
+      .text_color(key === filter ? t.foreground : t.muted).when(key === filter, el => el.bg(t.selected))
+      .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_event, cx) => this.setFilter(key, cx)).child(label);
     return v_flex().id("notifications").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(4).items_center()
@@ -130,8 +183,13 @@ export default class Notifications extends View {
         .when(!bare, el => el.border_b(1).border_color(t.border))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Notifications"))
         .child(div().flex_1())
+        .child(chip("all", "All"))
+        .child(chip("unread", `Unread ${this.unread}`))
         .child(control("notifications-mark-all", "Mark all read", () => this.mark(new Set((shared(HISTORY) ?? []).map(n => n.id))))))
-      .when(!entries.length, el => el.child(div().p(14).text_size(12).text_color(t.dim).child("No notifications")))
+      .when(!entries.length, el => el.child(div().p(14).text_size(12).text_color(t.dim)
+        .child(filter === "unread" ? "No unread notifications" : "No notifications")
+        .when(filter === "unread", e => e.child(div().id("notifications-show-all").cursor_pointer().text_color(t.accent)
+          .hover(s => s.text_color(t.foreground)).on_click((_event, cx) => this.setFilter("all", cx)).child("Show all")))))
       .when(entries.length > 0, el => el.child(div().flex_1().min_h(0).relative()
         .child(v_virtual_list("notifications-list", entries.length, this.heights, i => entries[i].key,
           range => entries.slice(range.start, range.end).map(row => {
