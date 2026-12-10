@@ -27,7 +27,7 @@ const modules = {
   "gpui-base": `
     import { div } from 'gpui-kit';
     export const v_flex = div, h_flex = div, InputState = {}, Input = { new: div }, Scrollbar = { vertical: div }, VirtualListScrollHandle = { new: () => ({ release() {} }) };
-    export const v_virtual_list = (id, count, _heights, key) => { const el = div().id(id); el.keys = Array.from({ length: count }, (_, i) => key(i)); return el; };
+    export const v_virtual_list = (id, count, _heights, key, renderRange) => { const el = div().id(id); el.keys = Array.from({ length: count }, (_, i) => key(i)); el.renderRange = renderRange; return el; };
   `,
   herdr: `
     const state = () => globalThis.__sidebarTest;
@@ -50,7 +50,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const { default: Workstreams } = await import("../mods/workstreams/main.js");
-const { groupSpaces, treeOrder, workstreamKey } = await import("../mods/workstreams/registry.js");
+const { groupSpaces, parseNote, treeOrder, workstreamKey } = await import("../mods/workstreams/registry.js");
 const { deleteWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const { ackToken } = await import("../mods/workstreams/glance.js");
 const { div } = await import("gpui-kit");
@@ -250,6 +250,87 @@ test("a remembered parent remains after its last child is explicitly deleted", (
   assert.ok(JSON.parse(view.snapshot).workstreams.some(item => item.name === 'P: parent' && item.space === null));
 });
 
+
+test("project header menu and centered confirmation have ids and count both machines", async () => {
+  const { state, view } = fixture([
+    { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 'a1' }] },
+    { id: 'ws/b', name: 'P: b', machine: 'ws', tabs: [{ id: 'b1' }, { id: 'b2' }] },
+  ]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  const path = '/vault/Project.md', text = '---\ntype: project-index\nherdr_prefix: P\nherdr_links: [https://github.com/a/b/pull/1]\n---\nbody\n';
+  view.notes = [parseNote(path, text, true)];
+  view.requestRepo = () => {};
+  let file = text;
+  state.exec = async () => ({ code: 0, stdout: path + '\0', stderr: '' });
+  state.read = async requested => requested === path ? file : null;
+  state.write = async (_path, next, expected) => { assert.equal(file, expected); file = next; };
+  const root = renderFixture(view, state);
+  state.shared['workstreams.known'][JSON.stringify(['ws', 'P: remembered'])] = { name: 'P: remembered', machine: 'ws', project: 'Project' };
+  findElement(root, 'project-name-Project').handlers.right({}, { stop_propagation() {} });
+  const props = state.overlays.at(-1).props, focus = { focus() {} };
+  const menu = new WorkstreamDialog({ ...props, overlay: 'overlay' }, { focus_handle: () => focus });
+  const menuRoot = menu.render(), list = findElement(menuRoot, 'workstreams-choices');
+  const index = menu.menuItems().findIndex(item => item.action === 'delete-project');
+  assert.ok(index >= 0);
+  assert.equal(list.renderRange({ start: index, end: index + 1 })[0].id, `workstreams-choice-${index}`);
+  menu.choose('delete-project', {});
+  const overlay = state.overlays.at(-1);
+  assert.equal(overlay.kind, 'dialog');
+  const confirm = new WorkstreamDialog({ ...overlay.props, overlay: 'overlay' }, { focus_handle: () => focus });
+  const content = confirm.render(), words = textContent(content);
+  assert.match(words, /3 workstreams under it and closes 1 tab on laptop and 2 tabs on ws/);
+  assert.match(words, /Unlinks “Project” from the sidebar \(the note stays\)/);
+  assert.ok(findElement(content, 'workstreams-cancel-delete-project'));
+  assert.ok(findElement(content, 'workstreams-confirm-delete-project'));
+  let pending;
+  confirm.submit({ notify() {}, spawn(work) { pending = work({ notify() {} }); } });
+  await pending;
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'ws/b']);
+  assert.deepEqual(state.shared['workstreams.known'], {});
+  assert.equal(file, '---\ntype: project-index\n---\nbody\n');
+});
+
+test("a note-only project disappears after deletion and registry refresh", async () => {
+  const { state, view } = fixture([]), path = '/vault/Project.md';
+  let file = '---\ntype: project-index\nherdr_links: [https://github.com/a/b/pull/1]\n---\nbody\n';
+  view.notes = [parseNote(path, file, true)];
+  view.requestRepo = () => {};
+  state.read = async () => file;
+  state.write = async (_path, next, expected) => { assert.equal(file, expected); file = next; };
+  const root = renderFixture(view, state);
+  findElement(root, 'project-name-Project').handlers.right({}, { stop_propagation() {} });
+  const props = state.overlays.at(-1).props, focus = { focus() {} };
+  const confirm = new WorkstreamDialog({ ...props, menu: 'delete-project-confirm', overlay: 'overlay' }, { focus_handle: () => focus });
+  assert.match(textContent(confirm.render()), /0 workstreams under it and closes 0 tabs/);
+  let pending;
+  confirm.submit({ notify() {}, spawn(work) { pending = work({ notify() {} }); } });
+  await pending;
+  view.notes = [parseNote(path, file, true)];
+  assert.equal(findElement(renderFixture(view, state), 'project-name-Project'), null);
+});
+
+test("a project confirmation refuses an offline remembered space", () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: a', machine: null, tabs: [] }, { id: 'ws/b', name: 'P: b', machine: 'ws', tabs: [{ id: 'b' }] }]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  renderFixture(view, state);
+  state.spaces.pop();
+  state.machines[1].layout = 'unavailable';
+  const root = renderFixture(view, state);
+  findElement(root, 'project-name-P').handlers.right({}, { stop_propagation() {} });
+  const confirm = new WorkstreamDialog({ ...state.overlays.at(-1).props, menu: 'delete-project-confirm', overlay: 'overlay' }, { focus_handle: () => ({ focus() {} }) });
+  const content = confirm.render();
+  assert.match(textContent(content), /ws is offline; delete it once it's back/);
+  assert.equal(findElement(content, 'workstreams-confirm-delete-project'), null);
+  assert.ok(findElement(content, 'workstreams-cancel-delete-project'));
+});
+
+test("a project main-space header offers project deletion too", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: a', machine: null, tabs: [] }]);
+  const root = renderFixture(view, state);
+  findElement(root, 'space-p').handlers.right({}, { stop_propagation() {} });
+  const props = state.overlays.at(-1).props;
+  assert.ok(WorkstreamDialog.prototype.menuItems.call({ menu: props.menu, p: props, project: props.project }).some(item => item.action === 'delete-project'));
+});
 test("delete menu confirms descendant and tab counts before deleting", () => {
   const { state, view } = fixture([
     { id: 'p', name: 'P', machine: null, tabs: [] },

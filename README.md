@@ -87,11 +87,12 @@ herdr-workstreams ls --json # either here or ls as JSON
 herdr-workstreams --terminal t7 --file /path/to/workstreams-state.json # another terminal or snapshot
 herdr-workstreams delete 'Website: Checkout redesign'             # select the root on the local machine
 herdr-workstreams delete 'Website: Checkout redesign' --machine ws # select the root on a remote machine
+herdr-workstreams delete-project 'Website'                         # delete the whole project
 ```
 
 It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
 
-`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root and defaults to the local machine. It returns a JSON result. An unknown workstream is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded. `herdr-workstreams delete` is for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
+`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root and defaults to the local machine. `delete-project` deletes every workstream in the named project, closes their tabs, and unlinks the project and deleted workstreams from their notes without deleting the notes. Both return a JSON result; an unknown workstream or project is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded. These commands are for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
 
 ## Reorder and nest
 
@@ -103,7 +104,7 @@ Drag a row: a copy follows the pointer and the original dims. Drop a project or 
 
 ![A workstream's right-click menu, the + New menu, an agent's menu, and a PR's menu](docs/menus.svg)
 
-Every workstream has a right-click menu: mark eligible agents done, see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, open a new tab, close its own tabs, or **Delete workstream…**. Close leaves nested workstreams alone. Delete asks for confirmation and also deletes workstreams nested under it and closes their tabs; the dialog counts descendants and tabs per machine. A project header's menu shows its PRs, opens its note or starts a workstream in it, and an agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
+Every workstream has a right-click menu: mark eligible agents done, see its PRs, open its note (and its project's), start a workstream under it, rename, move to a project, link, change or unlink its note, open a new tab, close its own tabs, or **Delete workstream…**. Close leaves nested workstreams alone. Delete asks for confirmation and also deletes workstreams nested under it and closes their tabs; the dialog counts descendants and tabs per machine. A project header's menu shows its PRs, opens its note, starts a workstream in it, or offers **Delete project…**. Deleting a project closes its workstreams' tabs and unlinks their notes and the project note; the notes stay. An agent or shell row's menu moves it to another workstream. **+ New** makes a project, a workstream, or a task. A PR row's menu jumps to the agent working on it or starts one, moves the PR to another workstream or project, or opens it on GitHub.
 
 Pickers, prompts and confirmations have **Cancel**; Escape closes them too. A running move can be canceled until it has gone too far, after which it finishes.
 

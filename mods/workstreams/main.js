@@ -732,7 +732,7 @@ export default class Workstreams extends View {
     this.deleteAt = Date.now();
     this.deleteBusy = true;
     cx.spawn(async cx => {
-      try { if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, this.notes)) cx.notify(); }
+      try { if (await processDeleteRequests(`${appHome()}/data/workstreams/requests`, this.notes, Date.now(), this.dirs)) cx.notify(); }
       catch (error) { notify({ title: "Workstream delete failed", body: String(error?.message ?? error), level: "error" }); }
       finally {
         this.deleteBusy = false;
@@ -1112,14 +1112,14 @@ export default class Workstreams extends View {
           start: event.position, offset: event.local_position ?? { x: 0, y: 0 }, bounds: event.bounds, moving: false, focus: focused() };
       }).on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        this.spaceMenu(entry, project, null, group.tasks, project ? spaceTree(group) : [entry]);
+        this.spaceMenu(entry, project, null, group.tasks, project ? spaceTree(group) : [entry], Boolean(project && entry.depth === 0));
       });
   }
 
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
-  spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry]) {
+  spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry], projectHeader = false) {
     const space = workstreamTarget(entry.item);
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
@@ -1348,7 +1348,7 @@ export default class Workstreams extends View {
       .on_mouse_down("left", () => { this.suppressClick = false; })
       .on_mouse_down("right", (_e, cx) => {
         cx.stop_propagation();
-        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks, group.tasks ? [entry] : spaceTree(group));
+        if (entry) this.spaceMenu(entry, group.tasks ? null : project, space ? { label: group.tasks ? "Go to task" : "Go to project", id: space.id } : null, group.tasks, group.tasks ? [entry] : spaceTree(group), !group.tasks);
         else this.openDialog("project", { project, doneTargets: this.doneTargets(spaceTree(group)) });
       })
       .on_click(() => this.terminalClick(() => this.togglePrsFold(key)))

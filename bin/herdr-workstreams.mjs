@@ -11,10 +11,12 @@ import { fileURLToPath } from "node:url";
 
 const USAGE = `Usage: herdr-workstreams [here|ls] [--json] [--terminal <id>] [--file <path>]
        herdr-workstreams delete <name> [--machine <machine>]
+       herdr-workstreams delete-project <name>
 
   here   (default) this terminal's workstream ($HC_TERMINAL_ID), its project, and its siblings
   ls     every workstream the sidebar shows, by project
   delete delete a workstream and its descendants, closing their tabs
+  delete-project delete a project and its workstreams, closing their tabs
   --machine      machine for delete (default: local)
   --json         print JSON instead of text
   --terminal     look up another terminal (an agent or shell address, e.g. t7)
@@ -77,8 +79,8 @@ export function formatList(snapshot) {
   return lines.join("\n");
 }
 
-export async function deleteCommand(argv, env, out = console.log, err = console.error, nudge = spawnSync) {
-  if (!argv[0] || argv[0].startsWith("--") || (argv.length !== 1 && !(argv.length === 3 && argv[1] === "--machine" && argv[2] && !argv[2].startsWith("--")))) {
+export async function deleteCommand(argv, env, out = console.log, err = console.error, nudge = spawnSync, project = false) {
+  if (!argv[0] || argv[0].startsWith("--") || (argv.length !== 1 && !(!project && argv.length === 3 && argv[1] === "--machine" && argv[2] && !argv[2].startsWith("--")))) {
     err(USAGE); return 2;
   }
   const id = randomUUID(), dir = `${env.HERDR_APP_HOME || `${homedir()}/.config/herdr-app`}/data/workstreams/requests`;
@@ -86,7 +88,7 @@ export async function deleteCommand(argv, env, out = console.log, err = console.
   try {
     await mkdir(dir, { recursive: true });
     const at = Date.now(), deadline = at + 10000;
-    await writeFile(tempPath, JSON.stringify({ id, name: argv[0], machine: argv[2] ?? null, at }), { flag: "wx", mode: 0o600 });
+    await writeFile(tempPath, JSON.stringify({ id, name: argv[0], machine: argv[2] ?? null, at, ...(project ? { kind: "project" } : {}) }), { flag: "wx", mode: 0o600 });
     await rename(tempPath, requestPath);
     const result = nudge("herdr-app", ["do", "workstreams.delete"], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 5000 });
     if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr?.trim() || "Could not contact Herdr");
@@ -113,7 +115,7 @@ export async function deleteCommand(argv, env, out = console.log, err = console.
 
 
 export function main(argv, env, out = console.log, err = console.error) {
-  if (argv[0] === "delete") return deleteCommand(argv.slice(1), env, out, err);
+  if (argv[0] === "delete" || argv[0] === "delete-project") return deleteCommand(argv.slice(1), env, out, err, spawnSync, argv[0] === "delete-project");
   let command = "here", json = false, terminal = env.HC_TERMINAL_ID ?? "", file = defaultStateFile(env);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];

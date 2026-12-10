@@ -179,6 +179,18 @@ export function editPrefix(text, prefix) {
   return fm.text.slice(0, field.start) + `herdr_prefix: ${JSON.stringify(prefix)}${comment}${field.ending}` + fm.text.slice(field.after);
 }
 
+// Remove the sidebar's project associations without rewriting the rest of the note.
+export function unlinkProjectNote(text) {
+  let result = text;
+  for (const key of ["herdr_spaces", "herdr_prefix", "herdr_links"]) {
+    const fm = frontmatter(result), field = fieldRange(fm, key);
+    if (!field) continue;
+    const comments = (fm.text.slice(field.after, field.end).match(/[^\n]*(?:\n|$)/g) ?? []).filter(line => /^[ \t]*(?:#[^\r\n]*)?(?:\r?\n|$)$/.test(line)).join("");
+    result = fm.text.slice(0, field.start) + comments + fm.text.slice(field.end);
+  }
+  return result;
+}
+
 export function projectTarget(link) {
   const match = link?.match(/^\[\[([^\]]+)\]\]$/);
   const name = match ? match[1].split("|")[0].split("#")[0] : link;

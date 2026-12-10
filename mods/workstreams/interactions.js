@@ -1,10 +1,11 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { agents, closeOverlay, exec, home, machines, notify, openOverlay, panes, readTextFile, run, setShared, shared, spaces, terminals, theme, writeTextFile } from "herdr";
-import { editPrefix, editSpaces, groupSpaces, knownKey, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName, workstreamKey, workstreamName } from "./registry.js";
+import { editPrefix, editSpaces, groupSpaces, knownKey, mainItem, parseNote, projectLabel, projectTarget, spaceTree, subtreeRenames, suggestedSpaceName, unlinkProjectNote, workstreamKey, workstreamName } from "./registry.js";
 import { agentTask, mainWorktree, newWorkstreamName, pullKey, repoLocation, worktreeFor } from "./pr-agent.js";
 import { availableWorkstreams, cancelTerminalMove, closesWorkstream, queueTerminalMove, terminalMoveStatus, terminalSource } from "./movement.js";
 import { ackToken, effectiveStatus, markable } from "./glance.js";
+import { linkedPulls } from "./pulls.js";
 
 const OVERLAY = "workstreams.dialog";
 const revision = () => setShared("workstreams.registryRevision", (Number(shared("workstreams.registryRevision")) || 0) + 1);
@@ -183,24 +184,84 @@ function requireRenameable(node) {
   requireOnline(members, "rename");
 }
 
-export function deleteWorkstream(name, machine, notes = []) {
-  const saved = knownWorkstreams(), { members, aliases } = deleteSelection(name, machine, notes);
-  requireDeletable(members, saved);
-  const tabsClosed = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0);
-  for (const item of members) if (item.space) run("space.close", { id: item.space.id, confirmed: true });
-  const next = { ...saved }, ids = [];
+function forgetMembers(members, aliases, saved = knownWorkstreams()) {
+  const next = { ...saved };
   for (const key of aliases) delete next[key];
-  for (const item of members) {
-    delete next[knownKey(item.space?.machine ?? item.machine, workstreamName(item))];
-    if (item.space) ids.push(item.space.id);
+  for (const item of members) delete next[knownKey(item.space?.machine ?? item.machine, workstreamName(item))];
+  setShared("workstreams.known", next);
+}
+
+function deleteMembers(members, aliases, saved, forget = true) {
+  const tabsClosed = members.reduce((count, item) => count + (item.space?.tabs?.length ?? 0), 0), ids = [];
+  for (const item of members) if (item.space) {
+    run("space.close", { id: item.space.id, confirmed: true });
+    ids.push(item.space.id);
   }
   if (ids.length) setShared("workstreams.deleting", [...new Set([...(shared("workstreams.deleting") ?? []), ...ids])]);
-  setShared("workstreams.known", next);
+  if (forget) forgetMembers(members, aliases, saved);
   return { ok: true, deleted: [...new Set(members.map(workstreamName))], tabsClosed };
 }
 
+export function deleteWorkstream(name, machine, notes = []) {
+  const saved = knownWorkstreams(), { members, aliases } = deleteSelection(name, machine, notes);
+  requireDeletable(members, saved);
+  return deleteMembers(members, aliases, saved);
+}
 
-export async function processDeleteRequests(dir, notes = [], now = Date.now()) {
+function projectSelection(name, notes) {
+  const saved = knownWorkstreams(), unavailable = new Set(machines().filter(item => item.layout === "unavailable").map(item => item.name ?? null));
+  const deleting = new Set(shared("workstreams.deleting") ?? []);
+  const groups = groupSpaces(spaces().filter(item => !deleting.has(item.id) && !unavailable.has(item.machine ?? null)), notes, projectOverrides(), promotedProjects(), saved, taskRoots());
+  const label = projectLabel(name), group = groups.find(item => !item.tasks && projectLabel(item.name) === label);
+  const note = group?.projectNote ?? notes.find(item => item.type === "project-index" && projectLabel(item.file) === label) ?? null;
+  const placements = shared("workstreams.prs") ?? {};
+  if (!group && !note?.spaces?.length && !note?.prefix && !linkedPulls(note).length && !Object.values(placements).some(item => typeof item?.project === "string" && projectLabel(item.project) === label)) throw new Error(`Unknown project: ${name}`);
+  const collect = group => {
+    const items = [];
+    const visit = node => { items.push(node.item); for (const child of node.children) visit(child); };
+    for (const node of group ? spaceTree(group) : []) visit(node);
+    return items;
+  };
+  const members = collect(group), aliases = (group?.mergedKnownKeys ?? []).map(entry => entry.key);
+  const others = new Set(groups.filter(item => item !== group).flatMap(item => collect(item).map(workstreamName)));
+  return { members, aliases, note, names: [...new Set(members.map(workstreamName))].filter(item => !others.has(item)) };
+}
+
+export async function deleteProject(name, dirs, notes = [], permit = null) {
+  let selection = projectSelection(name, notes);
+  requireDeletable(selection.members);
+  const paths = selection.names.length ? await matchedNotes(dirs, selection.names, active) : [];
+  if (selection.note) {
+    const text = await readTextFile(selection.note.path);
+    if (text === null) throw new Error(`Note not found: ${selection.note.path}`);
+    unlinkProjectNote(text);
+  }
+  if (permit && !(await permit())) return null;
+  const current = projectSelection(name, notes);
+  requireDeletable(current.members);
+  const identity = value => JSON.stringify([value.members.map(item => [item.space?.id ?? null, item.space?.machine ?? item.machine ?? null, workstreamName(item)]), value.aliases, value.note?.path, value.names]);
+  if (identity(current) !== identity(selection)) throw new Error("The project changed; try deleting it again");
+  selection = current;
+  const result = deleteMembers(selection.members, selection.aliases, knownWorkstreams(), false);
+  try { await transaction(active, async journal => {
+    for (const path of paths) if (path !== selection.note?.path) {
+      await updateNote(path, text => {
+        const linked = parseNote(path, text)?.spaces ?? [];
+        for (const name of selection.names) if (linked.includes(name)) text = editSpaces(text, { remove: name });
+        return text;
+      }, journal, active);
+    }
+    if (selection.note) await updateNote(selection.note.path, unlinkProjectNote, journal, active);
+  }); } catch (error) { throw new Error(`Tabs may have closed, but unlinking notes failed: ${message(error)}`); }
+  forgetMembers(selection.members, selection.aliases);
+  const placements = shared("workstreams.prs") ?? {}, label = projectLabel(name);
+  const remaining = Object.fromEntries(Object.entries(placements).filter(([, item]) => typeof item?.project !== "string" || projectLabel(item.project) !== label));
+  if (Object.keys(remaining).length !== Object.keys(placements).length) setShared("workstreams.prs", remaining);
+  return result;
+}
+
+
+export async function processDeleteRequests(dir, notes = [], now = Date.now(), dirs = []) {
   const started = Date.now(), current = () => now + Date.now() - started;
   let changed = false;
   const listing = await exec("find", [dir, "-maxdepth", "1", "-type", "f", "-name", "*.request.json", "-print0"], { timeout: 5000 });
@@ -219,9 +280,10 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now()) {
     if (!result) {
       if (await readTextFile(path) !== text || current() - request.at >= 10000) continue;
       try {
-        if (typeof request.name !== "string" || !request.name || !(request.machine === null || typeof request.machine === "string")) throw new Error("Invalid delete request");
-        result = deleteWorkstream(request.name, request.machine, notes);
+        if (typeof request.name !== "string" || !request.name || !(request.machine === null || typeof request.machine === "string") || ![undefined, "project"].includes(request.kind)) throw new Error("Invalid delete request");
+        result = request.kind === "project" ? await deleteProject(request.name, dirs, notes, async () => await readTextFile(path) === text && current() - request.at < 10000) : deleteWorkstream(request.name, request.machine, notes);
       } catch (error) { result = { ok: false, error: message(error) }; }
+      if (!result) continue;
       const recent = Object.fromEntries(Object.entries(cached).filter(([, entry]) => current() - entry.at < 10000));
       setShared("workstreams.deleteResults", { ...recent, [request.id]: { at: request.at, result } });
       changed = true;
@@ -697,7 +759,7 @@ export class WorkstreamDialog {
     else if (p.menu === "move-new") this.prompt("project", cx);
     else if (p.menu === "pr-new") this.prompt("pr-new", cx);
     else if (p.menu === "unlink") this.confirm("unlink-confirm");
-    else if (p.menu === "close-confirm" || p.menu === "delete-confirm") this.confirm(p.menu);
+    else if (p.menu === "close-confirm" || p.menu === "delete-confirm" || p.menu === "delete-project-confirm") this.confirm(p.menu);
     else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
     else if (p.menu === "terminal-pick") this.pick("terminal", cx);
     else if (p.menu === "terminal-destination") this.requestTerminalMove(p.destination.withoutSpace ? { name: p.destination.name, workstream: p.destination } : { space: p.destination, ...p.position }, cx);
@@ -751,6 +813,7 @@ export class WorkstreamDialog {
       ...(this.project.note
         ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
         : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }]),
+      { label: "Delete project…", action: "delete-project" },
     ];
     // Every space row gets the same menu; only a main row adds its project's note actions.
     return [
@@ -770,6 +833,7 @@ export class WorkstreamDialog {
       { label: "New tab", action: "new-tab" },
       ...(!this.p.space?.withoutSpace ? [{ label: "Close…", action: "close" }] : []),
       ...(!this.p.isTask ? [{ label: "Delete workstream…", action: "delete" }] : []),
+      ...(this.project && this.p.projectHeader ? [{ label: "Delete project…", action: "delete-project" }] : []),
     ];
   }
 
@@ -899,7 +963,7 @@ export class WorkstreamDialog {
 
   open(menu) {
     this.close();
-    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-project-confirm" ? 260 : menu === "delete-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
       props: { ...this.p, overlay: undefined, menu } });
   }
 
@@ -931,6 +995,7 @@ export class WorkstreamDialog {
     }
     if (action === "unlink") { this.open("unlink"); return; }
     if (action === "delete") { this.open("delete-confirm"); return; }
+    if (action === "delete-project") { this.open("delete-project-confirm"); return; }
     if (["new", "rename", "link", "link-project", "move"].includes(action)) {
       this.open({ new: "new", rename: "rename", link: "link", "link-project": "prefix", move: "move" }[action]);
     } else if (action === "new-tab") {
@@ -1088,6 +1153,16 @@ export class WorkstreamDialog {
       catch (error) { this.error = message(error); cx.notify(); }
       return;
     }
+    if (this.view === "delete-project-confirm") {
+      this.busy = true;
+      this.error = null;
+      cx.notify();
+      cx.spawn(async cx => {
+        try { await deleteProject(this.project.name, this.p.dirs, this.p.notes ?? []); this.close(); }
+        catch (error) { this.error = message(error); this.busy = false; cx.notify(); }
+      });
+      return;
+    }
     if (this.view === "confirm") return this.perform(cx, () => this.writePrefix(this.pendingPrefix.path, this.pendingPrefix.old));
     if (this.view === "link-confirm") return this.linkChoice(false, cx);
     if (this.view === "unlink-confirm") return this.perform(cx, () => unlinkWorkstream(this.space, this.p.dirs, this.alive, this.p.notes));
@@ -1205,7 +1280,7 @@ export class WorkstreamDialog {
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.cancel(cx); cx.stop_propagation(); return; }
-        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "delete-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
+        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "delete-confirm" || this.view === "delete-project-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
         if (!list.length) return;
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
@@ -1216,7 +1291,7 @@ export class WorkstreamDialog {
       .when(this.view === "prompt" || this.view === "picker", el => el.child(div().pb(10).text_size(15).font_semibold().child(title))
         .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_color(t.foreground)))
       .when(this.view === "picker" && this.choices === null, el => el.child(div().pt(10).text_color(t.dim).child("Loading notes…")))
-      .when(Boolean(this.error) && this.view !== "delete-confirm", el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.error) && this.view !== "delete-confirm" && this.view !== "delete-project-confirm", el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
       .when((this.view === "menu" || this.view === "picker") && entries.length > 0, el => el.child(div().relative().min_h(0)
         .when(this.view === "menu", box => box.h(Math.min(390, entries.reduce((sum, entry) => sum + entry.height, 0))))
         .when(this.view === "picker", box => box.flex_1().max_h(380))
@@ -1248,15 +1323,16 @@ export class WorkstreamDialog {
         .child(div().pt(10).child("Workstreams under it will stay."))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-close", "Cancel", () => this.close()))
           .child(button("workstreams-confirm-close", "Close tabs", (_e, cx) => this.submit(cx)))))
-      .when(this.view === "delete-confirm", el => {
+      .when(this.view === "delete-confirm" || this.view === "delete-project-confirm", el => {
+        const project = this.view === "delete-project-confirm";
         let members = [], problem = null;
         try {
-          const machine = this.space.machine ?? null;
-          ({ members } = deleteSelection(this.space.name, machine, this.p.notes ?? []));
+          if (project) ({ members } = projectSelection(this.project.name, this.p.notes ?? []));
+          else ({ members } = deleteSelection(this.space.name, this.space.machine ?? null, this.p.notes ?? []));
           requireDeletable(members);
         } catch (error) { problem = message(error); }
         const error = problem ?? (this.error?.endsWith(offlineSuffix) ? null : this.error);
-        const descendants = Math.max(0, new Set(members.map(item => knownKey(item.space?.machine ?? item.machine, workstreamName(item)))).size - 1);
+        const descendants = Math.max(0, new Set(members.map(item => knownKey(item.space?.machine ?? item.machine, workstreamName(item)))).size - (project ? 0 : 1));
         const counts = new Map();
         for (const item of members) {
           const machine = item.space?.machine ?? item.machine ?? null;
@@ -1265,11 +1341,12 @@ export class WorkstreamDialog {
         const tabCount = (count, machine) => `${count} tab${count === 1 ? "" : "s"}${counts.size > 1 ? ` on ${machine ?? "laptop"}` : ""}`;
         const tabs = [...counts].map(([machine, count]) => tabCount(count, machine));
         const tabSummary = tabs.length > 1 ? `${tabs.slice(0, -1).join(", ")} and ${tabs.at(-1)}` : tabs[0] ?? "0 tabs";
-        return el.child(div().text_size(15).font_semibold().child(`Delete “${this.space.name}”?`))
+        return el.child(div().text_size(15).font_semibold().child(`Delete “${project ? this.project.name : this.space.name}”?`))
           .when(Boolean(error), box => box.child(div().pt(10).text_color(t.blocked).child(error)))
-          .when(!problem, box => box.child(div().pt(10).child(`This also deletes ${descendants} workstream${descendants === 1 ? "" : "s"} under it and closes ${tabSummary}.`)))
-          .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-delete", "Cancel", () => this.close()))
-            .when(!problem, box => box.child(button("workstreams-confirm-delete", "Delete workstream", (_e, cx) => this.submit(cx)))));
+          .when(!problem, box => box.child(div().pt(10).child(`${project ? "This deletes" : "This also deletes"} ${descendants} workstream${descendants === 1 ? "" : "s"} under it and closes ${tabSummary}.`)))
+          .when(project && Boolean(this.project.note), box => box.child(div().pt(10).child(`Unlinks “${this.project.note.file}” from the sidebar (the note stays)`)))
+          .child(h_flex().pt(20).gap(8).justify_end().child(button(project ? "workstreams-cancel-delete-project" : "workstreams-cancel-delete", "Cancel", (_e, cx) => this.cancel(cx)))
+            .when(!problem, box => box.child(button(project ? "workstreams-confirm-delete-project" : "workstreams-confirm-delete", this.busy ? "Working…" : project ? "Delete project" : "Delete workstream", (_e, cx) => this.submit(cx)))));
       })
       .when(this.view === "terminal-confirm", el => el.child(div().text_size(15).font_semibold().child(`Move to “${this.pendingDestination.space?.name ?? this.pendingDestination.name}”?`))
         .when(Boolean(this.confirmedClose), box => box.child(div().pt(10).child("This is the last pane in its workstream. Moving it will close that workstream.")))
