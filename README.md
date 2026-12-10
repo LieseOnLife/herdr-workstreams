@@ -118,14 +118,16 @@ herdr-app check ~/.config/herdr-app/mods/workstreams
 herdr-app check ~/.config/herdr-app/mods/workstreams-menu
 herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
 herdr-app check ~/.config/herdr-app/mods/workstreams-pane
+herdr-app check ~/.config/herdr-app/mods/agent-link
 ```
 
-The installer copies the four mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
+The installer copies the five mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
 
-To use them, clone Herdr's `main` layout (0.1.19 or later) and make four edits:
+To use them, clone Herdr's `main` layout (0.1.19 or later) and make five edits:
 - replace the `spaces` and `agents` blocks in `sidebar-lists` with one block whose content is `{ "mod": "workstreams" }`
 - use `{ "mod": "workstreams-tabs" }` for the `tabs` block and `{ "mod": "workstreams-pane" }` for the pane header
 - set the root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action
+- add `agent-link` to the root `link_handlers` array to Cmd-click Markdown-rendered links such as `[agent (ws/t19)](herdr://agent/ws/t19)`; bare terminals refer to the source terminal's machine
 - drop the `helpers` option, which only affects Herdr's own agents list
 
 A sidebar around 268–300 px wide works well.
