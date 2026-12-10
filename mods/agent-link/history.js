@@ -6,7 +6,8 @@ export const BACK_LIMIT = 20;
 // `here` is focused() (or the click's source): ids stay as Herdr gives them, machine/ prefix included.
 export function remember(history, here, target) {
   const list = Array.isArray(history) ? history : [];
-  if (!here?.space || !here.tab || here.terminal === target || here.agent === target) return history;
+  // A pane showing a sub-agent (terminal.show) is looking at `shown`, not its own terminal.
+  if (!here?.space || !here.tab || (here.shown ?? here.terminal) === target || here.agent === target) return history;
   const entry = { space: here.space, tab: here.tab, pane: here.pane ?? null, terminal: here.terminal ?? null, shown: here.shown ?? null };
   const last = list.at(-1);
   if (last && Object.keys(entry).every(key => last[key] === entry[key])) return history;

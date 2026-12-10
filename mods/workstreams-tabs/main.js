@@ -100,10 +100,12 @@ export default class Tabs extends View {
     this.widths = new Map();
     this.edges = { left: [], right: [] };
     // The palette's "Back" (mod.json) arrives here; the button calls goBack directly.
+    // cx.notify() first: after a reload the old build's loop stops there instead of also going back.
     if (!checking()) cx.spawn(async cx => {
       for (;;) {
-        if (await nextCommand() === "back") goBack();
+        const command = await nextCommand();
         cx.notify();
+        if (command === "back") goBack();
       }
     });
   }

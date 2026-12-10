@@ -90,3 +90,15 @@ test('remembers where she was before each jump, for local, remote and sub-agent 
   assert.equal(history.length, 20);
   assert.equal(history.at(-1).tab, 'tab24');
 });
+
+test('a pane showing a sub-agent counts as looking at the sub-agent, not its own terminal', () => {
+  const state = globalThis.__agentLinkTest = {
+    terminals: [{ address: 't1', state: 'live', status: 'idle' }, { address: 't1s', state: 'live', status: 'working', parent: 't1' }],
+    commands: [], notifications: [],
+    focused: { space: 's1', tab: 'tab1', pane: 'p1', terminal: 't1', shown: 't1s', agent: null },
+  };
+  handleLink(click('herdr://agent/t1s'));
+  assert.equal(state.shared, undefined);
+  handleLink(click('herdr://agent/t1'));
+  assert.deepEqual(state.shared['agent-link.back'], [{ space: 's1', tab: 'tab1', pane: 'p1', terminal: 't1', shown: 't1s' }]);
+});

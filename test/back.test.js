@@ -25,9 +25,9 @@ function fixture(history, over = {}) {
   };
 }
 const entry = (tab, pane, terminal, space = 's1', shown = null) => ({ space, tab, pane, terminal, shown });
-const restore = (space, tab, pane) => [
+const restore = (space, tab, pane, shown = null) => [
   { name: 'space.select', args: { id: space } }, { name: 'tab.select', args: { id: tab } },
-  ...(pane ? [{ name: 'pane.focus', args: { pane } }] : []),
+  ...(pane ? [{ name: 'pane.focus', args: { pane } }, { name: 'terminal.show', args: shown ? { terminal: shown, pane } : { pane } }] : []),
 ];
 
 test('Back returns to the exact space, tab and pane, newest jump first, then does nothing harmful', () => {
@@ -35,7 +35,7 @@ test('Back returns to the exact space, tab and pane, newest jump first, then doe
   goBack();
   assert.deepEqual(state.commands, restore('ws/s2', 'ws/tab3', 'ws/p3'));
   goBack();
-  assert.deepEqual(state.commands.slice(3), restore('s1', 'tab2', 'p2'));
+  assert.deepEqual(state.commands.slice(4), restore('s1', 'tab2', 'p2'));
   assert.deepEqual(state.notifications, []);
 
   state.commands = [];
@@ -71,30 +71,46 @@ test('a moved pane is followed, a closed pane falls back to its tab, a closed ta
   assert.deepEqual(state.shared['agent-link.back'], [entry('tab1', 'p1', 't1')]);
 });
 
-test('a failing command becomes a toast instead of throwing', () => {
-  const state = fixture([entry('tab1', 'p1', 't1')], { fail: 'tab.select' });
+test('a failing command or lookup becomes a toast instead of throwing', () => {
+  let state = fixture([entry('tab1', 'p1', 't1')], { fail: 'tab.select' });
   assert.doesNotThrow(goBack);
   assert.deepEqual(state.commands, restore('s1', 'tab1').slice(0, 1));
-  const error = state.notifications.pop();
+  let error = state.notifications.pop();
   assert.equal(error.level, 'error');
   assert.match(error.body, /tab.select failed/);
+
+  state = fixture([entry('tab1', 'p1', 't1')]);
+  Object.defineProperty(state, 'spaces', { get() { throw new Error('layout unavailable'); } });
+  assert.doesNotThrow(goBack);
+  error = state.notifications.pop();
+  assert.equal(error.level, 'error');
+  assert.match(error.body, /layout unavailable/);
 });
 
-test('a sub-agent the jump showed in place of the pane is put back; a layout terminal block is refocused', () => {
-  let state = fixture([entry('tab1', 'p1', 't1')], { focused: { pane: 'p1', shown: 't1-sub' } });
-  goBack();
-  assert.deepEqual(state.commands.at(-1), { name: 'terminal.show', args: { pane: 'p1' } });
-
-  state = fixture([entry('tab1', 'p1', 't1', 's1', 't1-old')], { focused: { pane: 'p1', shown: null } });
-  goBack();
-  assert.deepEqual(state.commands.at(-1), { name: 'terminal.show', args: { terminal: 't1-old', pane: 'p1' } });
-
-  state = fixture([entry('tab1', 'p1', 't1')], { focused: { pane: 'p1', shown: null } });
+test('the pane shows again what it showed then: its own terminal, a live sub-agent, or its own when that one ended', () => {
+  // Planned without reading focus back, so it holds when Back comes from another pane.
+  let state = fixture([entry('tab1', 'p1', 't1')], { focused: { pane: 'p2', shown: null } });
   goBack();
   assert.deepEqual(state.commands, restore('s1', 'tab1', 'p1'));
 
+  state = fixture([entry('tab1', 'p1', 't1', 's1', 't9')]);
+  goBack();
+  assert.deepEqual(state.commands, restore('s1', 'tab1', 'p1', 't9'));
+  assert.deepEqual(state.notifications, []);
+
+  state = fixture([entry('tab1', 'p1', 't1', 's1', 't-ended')]);
+  goBack();
+  assert.deepEqual(state.commands, restore('s1', 'tab1', 'p1'));
+  assert.match(state.notifications.pop().body, /ended/);
+
+  // No model pane (a peek or other overlay had the keyboard): the tab, nothing that could fail.
   state = fixture([entry('tab1', null, 't9')]);
   goBack();
-  assert.deepEqual(state.commands, [...restore('s1', 'tab1'), { name: 'pane.focus', args: { terminal: 't9' } }]);
+  assert.deepEqual(state.commands, restore('s1', 'tab1'));
   assert.deepEqual(state.notifications, []);
+
+  // A mod pane has no terminal to show.
+  state = fixture([entry('tab1', 'pm', null)], { panes: [{ pane: 'pm', terminal: null, mod: 'files', tab: 'tab1' }] });
+  goBack();
+  assert.deepEqual(state.commands, restore('s1', 'tab1').concat({ name: 'pane.focus', args: { pane: 'pm' } }));
 });

@@ -260,7 +260,8 @@ test("Back shows after an agent link jump, returns there from the button or the 
   assert.deepEqual(back.styles.tooltip, ["Back to Pooling: fallback"]);
   back.handlers.on_click();
   const restore = [
-    { name: "space.select", args: { id: "space" } }, { name: "tab.select", args: { id: "here" } }, { name: "pane.focus", args: { pane: "p1" } },
+    { name: "space.select", args: { id: "space" } }, { name: "tab.select", args: { id: "here" } },
+    { name: "pane.focus", args: { pane: "p1" } }, { name: "terminal.show", args: { pane: "p1" } },
   ];
   assert.deepEqual(state.commands, restore);
   assert.deepEqual(state.shared["agent-link.back"], []);
@@ -276,4 +277,19 @@ test("Back shows after an agent link jump, returns there from the button or the 
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(state.commands, restore);
   assert.deepEqual(state.notifications, []);
+});
+
+test("after a reload the old build's palette loop stops before it can also go back", async () => {
+  const { state, cx } = fixture([{ id: "here", name: "here", named: true, active: true }]);
+  state.panes = [{ pane: "p1", terminal: "t1", tab: "here" }];
+  const history = [{ space: "space", tab: "here", pane: "p1", terminal: "t1", shown: null }];
+  state.shared["agent-link.back"] = history;
+  // A retired build's cx throws on its next use.
+  const retired = { ...cx, notify() { throw new Error("retired"); }, spawn(task) { state.spawned.push(task(retired).catch(() => {})); } };
+  let delivered = false;
+  state.nextCommand = () => delivered ? new Promise(() => {}) : (delivered = true, Promise.resolve("back"));
+  new Tabs().init({}, retired);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.commands, []);
+  assert.equal(state.shared["agent-link.back"], history);
 });
