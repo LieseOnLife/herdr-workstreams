@@ -267,9 +267,22 @@ export default class Workstreams extends View {
     this.watchers.clear();
   }
 
+  reconcileRegistry(ss = null, overrides = projectOverrides()) {
+    const provisional = Object.entries(knownWorkstreams()).filter(([, record]) => record.tentative);
+    if (!provisional.length) return;
+    if (!ss) {
+      const unavailable = new Set(machines().filter(machine => machine.layout === "unavailable").map(machine => machine.name ?? null));
+      const deleting = new Set(shared("workstreams.deleting") ?? []);
+      ss = spaces().filter(space => !deleting.has(space.id) && !unavailable.has(space.machine ?? null));
+    }
+    const listed = new Set(ss.map(space => knownKey(space.machine, space.name)));
+    const missing = provisional.filter(([key]) => !listed.has(key)).map(([key, record]) => ({ id: `provisional:${key}`, name: record.name, machine: record.machine, tabs: [] }));
+    reconcileTentative(groupSpaces([...ss, ...missing], this.notes, overrides, promotedProjects(), {}, taskRoots()));
+  }
+
   scanRegistry(cx) {
     if (!this.dirs.length) {
-      this.notes = []; this.registryDue = 0; this.registryReady = true; cx.notify();
+      this.notes = []; this.registryDue = 0; this.reconcileRegistry(); this.registryReady = true; cx.notify();
       if (this.deleteWaiting) { this.deleteWaiting = false; this.startDeleteRequests(cx); }
       return;
     }
@@ -296,6 +309,7 @@ export default class Workstreams extends View {
           this.notes = nextNotes;
           cx.notify();
         }
+        this.reconcileRegistry();
         this.registryReady = true;
         cx.notify();
       } catch {
@@ -1501,12 +1515,7 @@ export default class Workstreams extends View {
       });
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
-    const known = knownWorkstreams(), provisional = Object.entries(known).filter(([, record]) => record.tentative);
-    if (!checking() && this.registryReady && provisional.length) {
-      const listed = new Set(ss.map(space => knownKey(space.machine, space.name)));
-      const missing = provisional.filter(([key]) => !listed.has(key)).map(([key, record]) => ({ id: `provisional:${key}`, name: record.name, machine: record.machine, tabs: [] }));
-      reconcileTentative(groupSpaces([...ss, ...missing], this.notes, overrides, promotedProjects(), {}, taskRoots()));
-    }
+    if (!checking() && this.registryReady) this.reconcileRegistry(ss, overrides);
     const groups = groupSpaces(ss, this.notes, overrides, promotedProjects(), knownWorkstreams(), taskRoots());
     const blockedNames = new Set(Object.values(pendingRenames(allSpaces)).flatMap(request => request.oldKeys ?? []));
     if (!checking()) rememberWorkstreams(groups, blockedNames, this.registryReady);

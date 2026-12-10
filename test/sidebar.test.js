@@ -562,6 +562,35 @@ test("project delete waits for the registry before acting on a note-backed proje
   assert.deepEqual(state.commands.map(command => command.args.id), ['a', 'b']);
 });
 
+test("deferred project deletion reconciles tentative workstreams before any render", async () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }, { id: 'b', name: 'P: b', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  view.registryReady = false;
+  renderFixture(view, state);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].project, 'P');
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: b'])].tentative, true);
+  state.spaces.pop();
+  const dir = '/home/.config/herdr-app/data/workstreams/requests', request = `${dir}/one.request.json`, note = '/vault/Project.md';
+  const text = '---\ntype: project-index\nherdr_prefix: P\nherdr_links: [https://github.com/a/b/pull/1]\n---\nbody\n';
+  const files = new Map([[request, JSON.stringify({ id: 'one', name: 'Project', machine: null, kind: 'project', at: Date.now() })], [note, text]]);
+  state.exec = async command => ({ code: 0, stdout: `${command === 'find' ? request : note}\0`, stderr: '' });
+  state.read = async path => files.get(path) ?? null;
+  state.write = async (path, next, expected) => { assert.equal(files.get(path) ?? null, expected); files.set(path, next); };
+  const jobs = [], cx = { notify() {}, spawn(work) { jobs.push(work(cx)); } };
+  view.startDeleteRequests(cx);
+  await jobs[0];
+  assert.equal(files.has(`${dir}/one.result.json`), false);
+  view.scanRegistry(cx);
+  await jobs[1];
+  await jobs[2];
+  const result = JSON.parse(files.get(`${dir}/one.result.json`));
+  assert.equal(result.ok, true);
+  assert.deepEqual(new Set(result.deleted), new Set(['P: a', 'P: b']));
+  assert.deepEqual(state.commands.map(command => command.args.id), ['a']);
+  assert.deepEqual(state.shared['workstreams.known'], {});
+  assert.equal(files.get(note), '---\ntype: project-index\n---\nbody\n');
+});
+
 test("a registry scan starting during request discovery defers project deletion", async () => {
   const { state, view } = fixture([{ id: 'a', name: 'P: a', machine: null, tabs: [] }, { id: 'b', name: 'P: b', machine: null, tabs: [] }]);
   state.machines = [{ name: null, layout: 'ready' }];
