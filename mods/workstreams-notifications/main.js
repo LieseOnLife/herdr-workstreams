@@ -4,6 +4,7 @@ import { props, theme, shared, setShared, run, layout, window, checking } from "
 
 const HISTORY = "workstreams.notifications";
 const FILTER = "workstreams.notifications.filter";
+const OPENED = "workstreams.notifications.opened";
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 const DAY_HEIGHT = 26, ROW_HEIGHT = 76;
 
@@ -70,6 +71,7 @@ export default class Notifications extends View {
     this.scroll = VirtualListScrollHandle.new();
     this.minute = Math.floor(Date.now() / 60000);
     this.seen = new Set();
+    this.opened = shared(OPENED) ?? 0;
     if (!checking()) {
       const current = shared(HISTORY) ?? [];
       if (current.length > 1000) setShared(HISTORY, current.slice(-1000));
@@ -103,13 +105,13 @@ export default class Notifications extends View {
     return this.entries;
   }
 
-  // Hidden renders or the one-second tick detect a closed panel. A hide/reopen
-  // between ticks may retain seen rows until the next refresh.
   visibility() {
     const panel = find(layout(), "panel"), body = find(panel, "panel-body");
     const visible = Boolean(body && find(body, "notifications")) && window()?.visible !== false;
     const reopened = visible && this.showing === false;
-    if ((!visible && this.showing !== false) || reopened) {
+    const opened = shared(OPENED) ?? 0, signaled = opened !== this.opened;
+    this.opened = opened;
+    if ((!visible && this.showing !== false) || reopened || signaled) {
       this.seen.clear();
       this.keys = null;
       this.ids = null;
