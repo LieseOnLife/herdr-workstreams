@@ -130,9 +130,14 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
   }
 
   // Find all direct moves first, then match spaceless descendants by their nearest renamed prefix.
-  const moves = new Map(), byProject = new Map(), cancelled = new Set();
+  const moves = new Map(), byProject = new Map(), cancelled = new Set(), byIdentity = new Map();
   for (const [key, record] of Object.entries(saved)) {
-    const space = typeof record?.name === "string" && typeof record.project === "string" && record.spaceId && byId.get(knownKey(record.machine, record.spaceId));
+    const id = record?.spaceId ?? record?.deferredId;
+    if (id) byIdentity.set(knownKey(record.machine, id), key);
+  }
+  for (const [key, record] of Object.entries(saved)) {
+    const id = record?.spaceId ?? record?.deferredId;
+    const space = typeof record?.name === "string" && typeof record.project === "string" && id && byId.get(knownKey(record.machine, id));
     if (space && space.name !== record.name && !blocked.has(key) && !blocked.has(knownKey(record.machine, space.name))) {
       const move = { record, name: space.name };
       moves.set(key, move);
@@ -144,7 +149,8 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
   // Store it on the remembered source so deleting that source also removes the retry.
   for (const [key, record] of Object.entries(saved)) {
     if (!record?.deferredName || moves.has(key) || blocked.has(key) || blocked.has(knownKey(record.machine, record.deferredName))) continue;
-    const current = record.spaceId && byId.get(knownKey(record.machine, record.spaceId));
+    const id = record.spaceId ?? record.deferredId;
+    const current = id && byId.get(knownKey(record.machine, id));
     if (current) {
       if (current.name === record.name) cancelled.add(key);
       continue;
@@ -162,7 +168,7 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
     if (!blocked.has(knownKey(record.machine, name))) moves.set(key, { record, name });
   }
   for (const [key, record] of Object.entries(saved)) {
-    if (typeof record?.name !== "string" || typeof record.project !== "string" || moves.has(key) || blocked.has(key) || (record.spaceId && (byId.has(knownKey(record.machine, record.spaceId)) || !ready.has(record.machine ?? null) || (record.machine != null && !listed.has(record.machine))))) continue;
+    if (typeof record?.name !== "string" || typeof record.project !== "string" || moves.has(key) || cancelled.has(key) || blocked.has(key) || (record.spaceId && (byId.has(knownKey(record.machine, record.spaceId)) || !ready.has(record.machine ?? null) || (record.machine != null && !listed.has(record.machine))))) continue;
     const separators = /:\s+/g;
     let separator, parent;
     while ((separator = separators.exec(record.name))) {
@@ -174,25 +180,38 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
     }
     if (parent) {
       const name = parent.move.name + record.name.slice(parent.index);
-      if (!blocked.has(knownKey(record.machine, name))) moves.set(key, { record, name, parent: parent.key });
+      const id = parent.move.record.spaceId ?? parent.move.record.deferredId;
+      const parentId = parent.move.parentId ?? parent.move.record.deferredParent ?? (id && knownKey(parent.move.record.machine, id));
+      if (!blocked.has(knownKey(record.machine, name))) moves.set(key, { record, name, parent: parent.key, parentId });
     }
   }
-  // Retried descendants still depend on a pending parent move, even after a restart.
-  for (const move of moves.values()) {
-    if (!move.record.deferredName || move.parent || (move.record.spaceId && byId.has(knownKey(move.record.machine, move.record.spaceId)))) continue;
+  // A deferred child follows the same parent identity, even on another machine.
+  for (const [key, move] of moves) {
+    const identity = move.record.deferredParent;
+    if (!identity) continue;
+    const parentKey = byIdentity.get(identity), parent = saved[parentKey], parentMove = moves.get(parentKey);
+    if (!parent || cancelled.has(parentKey) || (!parent.deferredName && !parentMove)) {
+      moves.delete(key);
+      cancelled.add(key);
+      continue;
+    }
+    move.parentId = identity;
+    if (!parentMove) { move.waiting = true; continue; }
+    move.parent = parentKey;
     const separators = /:\s+/g;
     let separator;
-    while ((separator = separators.exec(move.record.name))) {
-      const parentKey = knownKey(move.record.machine, move.record.name.slice(0, separator.index)), parent = moves.get(parentKey);
-      if (parent && projectLabel(parent.record.project) === projectLabel(move.record.project) && move.name === parent.name + move.record.name.slice(separator.index)) move.parent = parentKey;
+    while ((separator = separators.exec(move.record.name))) if (projectLabel(move.record.name.slice(0, separator.index)) === projectLabel(parent.name)) {
+      move.name = parentMove.name + move.record.name.slice(separator.index);
+      break;
     }
   }
   // A real destination cannot represent two identities. Propagate conflicts through moves in linear time.
-  const dependents = new Map(), destinations = new Map(), conflicts = [], deferred = new Set(), deferredNames = new Map();
+  const dependents = new Map(), destinations = new Map(), conflicts = [], deferred = new Set(), deferredMoves = new Map();
   const depend = (key, child) => { if (!dependents.has(key)) dependents.set(key, []); dependents.get(key).push(child); };
   for (const [key, move] of moves) {
     const destination = knownKey(move.record.machine, move.name), occupied = saved[destination];
     if (move.parent) depend(move.parent, key);
+    if (move.waiting) conflicts.push(key);
     if (moves.has(destination)) depend(destination, key);
     else if (occupied?.spaceId || occupied?.hadSpace) conflicts.push(key);
     if (destinations.has(destination)) conflicts.push(key, destinations.get(destination));
@@ -203,7 +222,7 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
     if (!move) continue;
     moves.delete(key);
     deferred.add(key);
-    deferredNames.set(key, move.name);
+    deferredMoves.set(key, move);
     deferred.add(knownKey(move.record.machine, move.name));
     conflicts.push(...(dependents.get(key) ?? []));
   }
@@ -211,26 +230,35 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
   let next = saved, nextSuppressed = suppressed;
   for (const key of cancelled) {
     if (next === saved) next = { ...saved };
-    const { deferredName: _, ...record } = next[key];
+    const { deferredName: _, deferredParent: _parent, deferredId: _id, ...record } = next[key];
     next[key] = record;
   }
-  for (const key of deferred) {
-    const record = saved[key];
-    if (!record) continue;
-    const name = deferredNames.get(key);
-    if (!name || record.deferredName === name) continue;
+  for (const [key, move] of deferredMoves) {
+    const record = next[key], parentId = (move.waiting || (move.parent && deferredMoves.has(move.parent))) ? move.parentId : undefined;
+    const id = record.deferredId ?? (!move.parent && record.spaceId ? record.spaceId : undefined);
+    if (record.deferredName === move.name && record.deferredParent === parentId && record.deferredId === id) continue;
     if (next === saved) next = { ...saved };
-    next[key] = { ...record, deferredName: name };
+    const { deferredParent: _parent, deferredId: _id, ...rest } = record;
+    next[key] = { ...rest, deferredName: move.name, ...(parentId ? { deferredParent: parentId } : {}), ...(id ? { deferredId: id } : {}) };
+  }
+  // A collision delays the key move, not observing that its space has closed.
+  for (const [key, record] of Object.entries(next)) {
+    const machine = record?.machine ?? null, id = record?.spaceId;
+    if (!record?.deferredName || !id || byId.has(knownKey(machine, id)) || !ready.has(machine) || (machine !== null && !listed.has(machine))) continue;
+    if (next === saved) next = { ...saved };
+    const { spaceId: _id, ...rest } = record;
+    const archiveId = record.archiveId ?? (archived[`space:${id}`] ? id : undefined);
+    next[key] = { ...rest, hadSpace: true, closedAt: record.closedAt ?? Date.now(), ...(archiveId ? { archiveId } : {}) };
   }
   const rowMoves = new Map();
   if (moves.size) {
     if (next === saved) next = { ...saved };
-    for (const key of moves.keys()) delete next[key];
+    for (const [key, move] of moves) { move.record = next[key] ?? move.record; delete next[key]; }
     for (const { record, name } of moves.values()) {
       const destination = knownKey(record.machine, name);
       const aliases = record.noteNames ?? [], matches = groups[0]?.matches;
       const noteNames = !registryReady || matches?.has(record.name) ? [...new Set([...aliases, record.name])] : aliases;
-      const { deferredName: _, ...rest } = record;
+      const { deferredName: _, deferredParent: _parent, deferredId: _id, ...rest } = record;
       next[destination] = { ...rest, name, ...(noteNames.length ? { noteNames } : {}) };
       const oldRow = workstreamKey({ name: record.name, group: record.project, machine: record.machine });
       const newRow = workstreamKey({ name, group: record.project, machine: record.machine });
@@ -353,8 +381,8 @@ function moveKnown(node, name, project, cascade = true, prefix = workstreamName(
     if (renamed !== original) archiveChanges.push({ oldKey, newKey: knownKey(machine, renamed) });
     if (record) {
       delete next[oldKey];
-      const { tentative, noteNames, deferredName, ...rest } = record;
-      changes.push({ oldKey, record: { ...rest, ...(noteNames && original === renamed ? { noteNames } : {}), ...(deferredName && original === renamed ? { deferredName } : {}), ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
+      const { tentative, noteNames, deferredName, deferredParent, deferredId, ...rest } = record;
+      changes.push({ oldKey, record: { ...rest, ...(noteNames && original === renamed ? { noteNames } : {}), ...(deferredName && original === renamed ? { deferredName, ...(deferredParent ? { deferredParent } : {}), ...(deferredId ? { deferredId } : {}) } : {}), ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
     }
     if (cascade) for (const child of current.children) visit(child);
   };

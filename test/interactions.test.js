@@ -800,6 +800,58 @@ test("a renamed space never overwrites an unrelated remembered destination", () 
   assert.equal(known[JSON.stringify([null, 'P: used'])].hadSpace, true);
 });
 
+test("a collision-deferred live space records its closure without moving the key", () => {
+  const state = fixture(), key = name => JSON.stringify([null, name]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }];
+  rememberSnapshot(state);
+  state.spaces.pop();
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+  rememberSnapshot(state);
+  state.spaces.pop();
+  const known = rememberSnapshot(state), closed = known[key('P: old')];
+  assert.equal(closed.spaceId, undefined);
+  assert.equal(closed.hadSpace, true);
+  assert.ok(Number.isFinite(closed.closedAt));
+  assert.equal(known[key('P: used')].hadSpace, true);
+  assert.equal(rememberSnapshot(state)[key('P: old')].closedAt, closed.closedAt);
+  deleteWorkstream('P: used', null);
+  const moved = rememberSnapshot(state)[key('P: used')];
+  assert.equal(moved.spaceId, undefined);
+  assert.equal(moved.closedAt, closed.closedAt);
+});
+
+test("deferred children across machines wait for their parent and follow its final outcome", () => {
+  const key = (machine, name) => JSON.stringify([machine, name]);
+  for (const finalName of ['P: old', 'P: free', null]) {
+    const state = fixture();
+    state.machines.push({ name: 'ws', layout: 'ready' });
+    state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }, { id: 'c', name: 'P: old: local', machine: null }, { id: 'ws/d', name: 'P: old: remote', machine: 'ws' }, { id: 'ws/e', name: 'P: anchor', machine: 'ws' }];
+    rememberSnapshot(state);
+    state.spaces = state.spaces.filter(space => !['b', 'c', 'ws/d'].includes(space.id));
+    rememberSnapshot(state);
+    state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+    rememberSnapshot(state);
+    let known = rememberSnapshot(state);
+    for (const [machine, suffix] of [[null, 'local'], ['ws', 'remote']]) {
+      assert.equal(known[key(machine, `P: old: ${suffix}`)].hadSpace, true);
+      assert.equal(known[key(machine, `P: used: ${suffix}`)], undefined);
+    }
+    if (finalName === null) {
+      state.spaces = state.spaces.filter(space => space.id !== 'a');
+      rememberSnapshot(state);
+      deleteWorkstream('P: used', null);
+    } else state.spaces[1] = { ...state.spaces[1], name: finalName };
+    known = rememberSnapshot(state);
+    const expected = finalName ?? 'P: used';
+    for (const [machine, suffix] of [[null, 'local'], ['ws', 'remote']]) {
+      assert.equal(known[key(machine, `${expected}: ${suffix}`)].hadSpace, true);
+      assert.equal(known[key(machine, `${expected}: ${suffix}`)].deferredParent, undefined);
+      if (expected !== 'P: old') assert.equal(known[key(machine, `P: old: ${suffix}`)], undefined);
+    }
+  }
+});
+
 test("a deferred closed child follows its renamed parent when the conflict is deleted", () => {
   const state = fixture(), old = 'P: old: child', dest = 'P: new: child';
   const key = name => JSON.stringify([null, name]);
