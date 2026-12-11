@@ -9,17 +9,32 @@ import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
-const USAGE = `Usage: herdr-workstreams [here|ls] [--json] [--terminal <id>] [--file <path>]
-       herdr-workstreams delete <name> [--machine <machine>]
-       herdr-workstreams delete-project <name>
+const USAGE = `Usage: herdr-workstreams [here|ls|needs|tidy] [--json] [--file <path>]
+       herdr-workstreams notifications [--unread] [--limit <n>] [--json] [--file <path>]
+       herdr-workstreams rename <old> <new> [--project <project>] [--machine <machine>] [--json]
+       herdr-workstreams move <name> --project <project> [--machine <machine>] [--json]
+       herdr-workstreams new <name> [--machine <machine>] [--folder <path>] [--focus] [--json]
+       herdr-workstreams mark-done <name> [--machine <machine>] [--json]
+       herdr-workstreams open <name> [--machine <machine>] [--json]
+       herdr-workstreams delete <name> [--machine <machine>] [--json]
+       herdr-workstreams delete-project <name> [--json]
+       herdr-workstreams help [command]
 
-  here   (default) this terminal's workstream ($HC_TERMINAL_ID), its project, and its siblings
-  ls     every workstream the sidebar shows, by project
-  delete delete a workstream and its descendants, closing their tabs
+  here           (default) this terminal's workstream and its siblings
+  ls             every workstream by project
+  needs          agents and pull requests waiting on you
+  notifications  notification history, newest first
+  tidy           suggest explicit delete commands; never deletes
+  rename         rename a workstream and its descendants
+  move           move a workstream and its descendants to a project
+  new            create a workstream without focusing it unless --focus is set
+  mark-done      mark eligible agents in a workstream and its descendants done
+  open           focus a workstream's first tab
+  delete         delete a workstream and its descendants, closing their tabs
   delete-project delete a project and its workstreams, closing their tabs
-  --machine      machine for delete (default: local)
+  --machine      select a machine (default: local for named commands)
   --json         print JSON instead of text
-  --terminal     look up another terminal (an agent or shell address, e.g. t7)
+  --terminal     look up another terminal for here (default: $HC_TERMINAL_ID)
   --file         read another snapshot (default: $HERDR_APP_HOME/workstreams-state.json)`;
 
 export const defaultStateFile = env => `${env.HERDR_APP_HOME || `${homedir()}/.config/herdr-app`}/workstreams-state.json`;
@@ -79,16 +94,13 @@ export function formatList(snapshot) {
   return lines.join("\n");
 }
 
-export async function deleteCommand(argv, env, out = console.log, err = console.error, nudge = spawnSync, project = false) {
-  if (!argv[0] || argv[0].startsWith("--") || (argv.length !== 1 && !(!project && argv.length === 3 && argv[1] === "--machine" && argv[2] && !argv[2].startsWith("--")))) {
-    err(USAGE); return 2;
-  }
+export async function requestCommand(request, env, out = console.log, err = console.error, nudge = spawnSync) {
   const id = randomUUID(), dir = `${env.HERDR_APP_HOME || `${homedir()}/.config/herdr-app`}/data/workstreams/requests`;
   const requestPath = `${dir}/${id}.request.json`, tempPath = `${dir}/${id}.tmp`, resultPath = `${dir}/${id}.result.json`, loadingPath = `${dir}/${id}.loading.json`;
   try {
     await mkdir(dir, { recursive: true });
     const at = Date.now(), deadline = at + 10000;
-    await writeFile(tempPath, JSON.stringify({ id, name: argv[0], machine: argv[2] ?? null, at, ...(project ? { kind: "project" } : {}) }), { flag: "wx", mode: 0o600 });
+    await writeFile(tempPath, JSON.stringify({ id, ...request, at }), { flag: "wx", mode: 0o600 });
     await rename(tempPath, requestPath);
     const result = nudge("herdr-app", ["do", "workstreams.delete"], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 5000 });
     if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr?.trim() || "Could not contact Herdr");
@@ -106,12 +118,10 @@ export async function deleteCommand(argv, env, out = console.log, err = console.
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    if (project) {
-      let loading = false;
-      try { await readFile(loadingPath, "utf8"); loading = true; }
-      catch (error) { if (error.code !== "ENOENT") throw error; }
-      if (loading) throw new Error("The workstreams sidebar is still loading its registry");
-    }
+    let loading = false;
+    try { await readFile(loadingPath, "utf8"); loading = true; }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+    if (loading) throw new Error("The workstreams sidebar is still loading its registry");
     throw new Error("Timed out waiting for the workstreams sidebar");
   } catch (error) { err(error.message); return 1; }
   finally {
@@ -120,28 +130,102 @@ export async function deleteCommand(argv, env, out = console.log, err = console.
 }
 
 
+export async function deleteCommand(argv, env, out = console.log, err = console.error, nudge = spawnSync, project = false) {
+  if (!argv[0] || argv[0].startsWith("--") || (argv.length !== 1 && !(!project && argv.length === 3 && argv[1] === "--machine" && argv[2] && !argv[2].startsWith("--")))) {
+    err(USAGE); return 2;
+  }
+  return requestCommand({ name: argv[0], machine: argv[2] ?? null, ...(project ? { kind: "project" } : {}) }, env, out, err, nudge);
+}
+
+const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
+
+export function needs(snapshot, machine) {
+  const agents = [], pulls = [], seen = new Set();
+  const addPull = (pr, workstream, project, host) => {
+    const key = `${pr.repo?.toLowerCase()}#${pr.number}`;
+    if (!(pr.needsYou ?? (pr.state === "✍️")) || seen.has(key)) return;
+    seen.add(key); pulls.push({ ...pr, workstream, project, machine: host });
+  };
+  for (const item of snapshot.workstreams) {
+    if (machine !== undefined && item.machine !== machine) continue;
+    for (const agent of item.agents) if (["urgent", "blocked", "checked"].includes(agent.status)) agents.push({ name: agent.label, workstream: item.name, machine: item.machine, status: agent.status, glance: agent.glance, address: agent.address });
+    for (const pr of item.pulls) addPull(pr, item.name, item.project, item.machine);
+  }
+  if (machine === undefined) {
+    for (const project of snapshot.projects) for (const pr of project.pulls) addPull(pr, null, project.name, null);
+    for (const pr of snapshot.unfiledPulls ?? []) addPull(pr, null, null, null);
+  }
+  return { agents, pulls };
+}
+
+export function tidy(snapshot, machine, now = Date.now()) {
+  const children = new Set(), occupied = new Set(), result = [];
+  for (const item of snapshot.workstreams) {
+    if (item.parent) children.add(JSON.stringify([item.project, item.parent]));
+    if (item.project) occupied.add(item.project);
+  }
+  for (const item of snapshot.workstreams) {
+    if ((machine !== undefined && item.machine !== machine) || item.offline || item.archived) continue;
+    let reason;
+    if (item.space === null && item.hadSpace === false && !children.has(JSON.stringify([item.project, item.name]))) reason = "Never had a space and has no descendants";
+    else if (!item.space && item.hadSpace && Number.isFinite(item.closedAt) && now - item.closedAt >= 14 * 86400000) reason = "No space for at least 14 days";
+    else if (item.tabs === 0 && item.pulls.length && item.pulls.every(pr => pr.state === "✅" || pr.state === "×")) reason = "No tabs and all PRs are merged or closed";
+    if (reason && item.project) result.push({ name: item.name, machine: item.machine, reason, command: `herdr-workstreams delete ${shellQuote(item.name)}${item.machine ? ` --machine ${shellQuote(item.machine)}` : ""}` });
+  }
+  if (machine === undefined) for (const project of snapshot.projects) if (!project.archived && !occupied.has(project.name) && !project.pulls.length && !project.hasLinkedPulls) result.push({ name: project.name, reason: "Empty project", command: `herdr-workstreams delete-project ${shellQuote(project.name)}` });
+  return result;
+}
+
 export function main(argv, env, out = console.log, err = console.error) {
-  if (argv[0] === "delete" || argv[0] === "delete-project") return deleteCommand(argv.slice(1), env, out, err, spawnSync, argv[0] === "delete-project");
-  let command = "here", json = false, terminal = env.HC_TERMINAL_ID ?? "", file = defaultStateFile(env);
+  const commands = new Set(["here", "ls", "needs", "notifications", "tidy", "rename", "move", "new", "mark-done", "open", "delete", "delete-project", "help"]);
+  const values = new Set(["--machine", "--project", "--folder", "--terminal", "--file", "--limit"]), flags = new Set(["--json", "--focus", "--unread", "--help", "-h"]);
+  const options = {}, positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--json") json = true;
-    else if (arg === "--terminal" && argv[i + 1]) terminal = argv[++i];
-    else if (arg === "--file" && argv[i + 1]) file = argv[++i];
-    else if (arg === "here" || arg === "ls") command = arg;
-    else if (arg === "-h" || arg === "--help" || arg === "help") { out(USAGE); return 0; }
-    else { err(`Unknown argument: ${arg}\n${USAGE}`); return 2; }
+    if (values.has(arg)) {
+      if (!argv[i + 1] || argv[i + 1].startsWith("--") || Object.hasOwn(options, arg)) { err(USAGE); return 2; }
+      options[arg] = argv[++i];
+    } else if (flags.has(arg)) options[arg] = true;
+    else if (arg.startsWith("-")) { err(`Unknown argument: ${arg}\n${USAGE}`); return 2; }
+    else positional.push(arg);
   }
+  const command = positional.length && commands.has(positional[0]) ? positional.shift() : positional.length ? null : "here";
+  if (!command) { err(`Unknown command: ${positional[0]}\n${USAGE}`); return 2; }
+  if (command === "help" || options["--help"] || options["-h"]) {
+    if (command === "help" && (positional.length > 1 || (positional.length && !commands.has(positional[0])))) { err(USAGE); return 2; }
+    out(options["--json"] ? JSON.stringify({ usage: USAGE }) : USAGE); return 0;
+  }
+  const allowed = {
+    here: ["--json", "--terminal", "--file", "--machine"], ls: ["--json", "--file", "--machine"], needs: ["--json", "--file", "--machine"], tidy: ["--json", "--file", "--machine"],
+    notifications: ["--json", "--file", "--unread", "--limit"], rename: ["--json", "--machine", "--project"], move: ["--json", "--machine", "--project"],
+    new: ["--json", "--machine", "--folder", "--focus"], "mark-done": ["--json", "--machine"], open: ["--json", "--machine"], delete: ["--json", "--machine"], "delete-project": ["--json"],
+  };
+  const count = command === "rename" ? 2 : ["move", "new", "mark-done", "open", "delete", "delete-project"].includes(command) ? 1 : 0;
+  if (positional.length !== count || positional.some(value => !value.trim()) || Object.keys(options).some(key => !allowed[command].includes(key)) || (command === "move" && !options["--project"]) || (options["--limit"] !== undefined && (!/^[1-9]\d*$/.test(options["--limit"]) || !Number.isSafeInteger(Number(options["--limit"]))))) { err(USAGE); return 2; }
+  if (count) return requestCommand({ kind: command === "delete-project" ? "project" : command, name: positional[0], machine: options["--machine"] ?? null,
+    ...(command === "rename" ? { newName: positional[1] } : {}), ...(options["--project"] ? { project: options["--project"] } : {}),
+    ...(options["--folder"] ? { folder: options["--folder"] } : {}), ...(command === "new" ? { focus: Boolean(options["--focus"]) } : {}) }, env, out, err);
+  const file = options["--file"] ?? defaultStateFile(env), json = Boolean(options["--json"]), machine = options["--machine"];
   let snapshot;
   try { snapshot = JSON.parse(readFileSync(file, "utf8")); }
-  catch (error) {
-    err(`No sidebar snapshot at ${file} (${error.code ?? error.message}). It's written while the Herdr app shows the workstreams sidebar.`);
-    return 2;
+  catch (error) { err(`No sidebar snapshot at ${file} (${error.code ?? error.message}). It's written while the Herdr app shows the workstreams sidebar.`); return 2; }
+  if (command === "ls") {
+    const result = machine === undefined ? snapshot : { ...snapshot, workstreams: snapshot.workstreams.filter(item => item.machine === machine) };
+    out(json ? JSON.stringify(result, null, 2) : formatList(result)); return 0;
   }
-  if (command === "ls") { out(json ? JSON.stringify(snapshot, null, 2) : formatList(snapshot)); return 0; }
+  if (command === "needs") {
+    const result = needs(snapshot, machine);
+    out(json ? JSON.stringify(result, null, 2) : [...result.agents.map(agent => `${agent.name} (${agent.address}) · ${statusWord(agent.status)} · ${agent.workstream} · ${agent.machine ?? "local"}${agent.glance ? ` · ${agent.glance}` : ""}`), ...result.pulls.map(pr => `${pullLine(pr)} · ${pr.workstream ?? pr.project ?? "No workstream"}`)].join("\n")); return 0;
+  }
+  if (command === "notifications") {
+    const result = [...(snapshot.notifications ?? [])].filter(item => !options["--unread"] || !item.read).sort((a, b) => b.at - a.at).slice(0, options["--limit"] ? Number(options["--limit"]) : undefined).map(({ title, body, details, at, read }) => ({ title, body, details, at, read }));
+    out(json ? JSON.stringify(result, null, 2) : result.map(item => `${new Date(item.at).toISOString()} · ${item.read ? "read" : "unread"} · ${item.title}\n  ${item.body}${item.details ? `\n  ${JSON.stringify(item.details)}` : ""}`).join("\n")); return 0;
+  }
+  if (command === "tidy") { const result = tidy(snapshot, machine); out(json ? JSON.stringify(result, null, 2) : result.map(item => `${item.name} · ${item.reason}\n  ${item.command}`).join("\n")); return 0; }
+  const terminal = options["--terminal"] ?? env.HC_TERMINAL_ID ?? "";
   if (!terminal) { err("No terminal: run inside a Herdr terminal ($HC_TERMINAL_ID) or pass --terminal."); return 2; }
   const view = locate(snapshot, terminal);
-  if (!view) { err(`Terminal ${terminal} isn't in a workstream the sidebar shows. Subagents are hidden; ask your parent agent.`); return 1; }
+  if (!view || (machine !== undefined && view.workstream.machine !== machine)) { err(`Terminal ${terminal} isn't in a workstream the sidebar shows. Subagents are hidden; ask your parent agent.`); return 1; }
   out(json ? JSON.stringify(view, null, 2) : formatHere(view));
   return 0;
 }

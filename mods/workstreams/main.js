@@ -1327,7 +1327,7 @@ export default class Workstreams extends View {
         }
         if ((!inbox || !unfiledStale(pr)) && pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
           needsYou.add(`${key}#${pr.number}`);
-        sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count });
+        sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count, needsYou: pr.state !== "MERGED" && pr.state !== "CLOSED" && Boolean(count || pr.reviewDecision === "CHANGES_REQUESTED") });
       }
       if (draw && pulls.length) {
         const scope = inbox ? "no-workstream" : targetSpace ?? `project-${project.name}`, rowKey = `${scope}-${key}`;
@@ -1569,7 +1569,7 @@ export default class Workstreams extends View {
     if (!checking() && this.registryReady) this.reconcileRegistry(ss, overrides);
     const groups = groupSpaces(ss, this.notes, overrides, promotedProjects(), knownWorkstreams(), taskRoots());
     const blockedNames = new Set(Object.values(pendingRenames(allSpaces)).flatMap(request => request.oldKeys ?? []));
-    if (!checking()) rememberWorkstreams(groups, blockedNames, this.registryReady);
+    const remembered = checking() ? knownWorkstreams() : rememberWorkstreams(groups, blockedNames, this.registryReady);
     for (const group of groups) {
       const visit = node => {
         const item = node.item, machine = item.space?.machine ?? item.machine ?? null;
@@ -1736,7 +1736,7 @@ export default class Workstreams extends View {
       rows.push(div().id("drop-line").h(2).flex_none().rounded(1).bg(t.accent).when(rail, el => el.mx(8)));
       pending = null;
     };
-    const snapshot = { statusFilter: selection, workstreams: [], projects: [] };
+    const snapshot = { statusFilter: selection, workstreams: [], projects: [], notifications: shared("workstreams.notifications") ?? [] };
     // The PRs tab folds on its own key, so folding in one tab leaves the other alone.
     const prsFolded = foldKeys(shared("workstreams.prsCollapsed"));
     // See PRs narrows the PRs tab to one project, or to one space and what's nested under it.
@@ -1757,6 +1757,7 @@ export default class Workstreams extends View {
     };
     for (const group of orderedGroups) {
       const project = group.tasks ? null : { name: group.name, note: group.projectNote };
+      const hasLinkedPulls = Boolean(group.projectNote && linkedPulls(group.projectNote).length);
       const main = mainItem(group);
       const entries = orders.get(group);
       // The PRs tab lists every placed PR under its project and workstream, whatever Projects folds.
@@ -1785,7 +1786,7 @@ export default class Workstreams extends View {
         listed = found.length > 0;
         if (groupShown) tally(pulls, counts);
         collectPlaced(pulls);
-        snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls, tickets });
+        snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls, tickets, hasLinkedPulls, archived: archiveProjects.has(group) });
       }
       for (const entry of entries) {
         const { item, depth, hidden, closed } = entry;
@@ -1808,7 +1809,7 @@ export default class Workstreams extends View {
           ? this.pullRows(null, [], t, fresh, needsYou, shown, allLocations, orchestrators, all, project, pullOverrides, depth, projectPulls) : [];
         collectPlaced(pulls);
         collectPlaced(projectPulls);
-        if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [] });
+        if (project && depth === 0) snapshot.projects.push({ name: group.name, note: group.projectNote?.path ?? null, pulls: projectPulls, tickets: [], hasLinkedPulls, archived: archiveProjects.has(group) || Boolean(main && archiveItems.has(main)) });
         const rowShown = !archiveItems.has(item) && (!filterActive || statusBranches.has(item));
         if (after === workstreamKey(item) && !hidden && rowShown) pending = depth;
         const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed && rowShown, !prsTab && !rail && !hidden && !closed && rowShown, depth, tickets);
@@ -1818,7 +1819,9 @@ export default class Workstreams extends View {
         snapshot.workstreams.push({
           space: item.space?.id ?? null, name: workstreamName(item), label: depth === 0 ? (group.tasks ? workstreamName(item) : group.name) : item.label,
           project: project?.name ?? null, parent: entry.parent ? workstreamName(entry.parent.item) : null, machine: item.space?.machine ?? item.machine ?? null,
-          offline: Boolean(item.offline), status: rowStatus, note: item.note?.path ?? null,
+          offline: Boolean(item.offline), archived: archiveItems.has(item), status: rowStatus, note: item.note?.path ?? null,
+          tabs: item.space?.tabs?.length ?? 0, hadSpace: Boolean(remembered[knownKey(item.space?.machine ?? item.machine, workstreamName(item))]?.hadSpace),
+          closedAt: remembered[knownKey(item.space?.machine ?? item.machine, workstreamName(item))]?.closedAt ?? null,
           agents: members.map(agent => {
             const terminal = terminalByAddress.get(agent.address);
             return { address: agent.address, label: this.agentLabel(agent, terminal), status: agent.status, glance: publishedGlance(terminal) ?? this.glances?.[agent.address]?.line ?? "" };
@@ -1966,6 +1969,7 @@ export default class Workstreams extends View {
       if (draw) inboxRows.push(div().id(`unfiled-repo-${repoKey(group.repo)}`).pl(28).pr(8).pt(3).pb(3).text_size(13).font_bold().text_color(t.muted).child(group.repo.split("/")[1]));
       inboxRows.push(...this.pullRows(null, [], t, false, needsYou, draw, allLocations, orchestrators, all, null, pullOverrides, 0, inboxPulls, group));
     }
+    snapshot.unfiledPulls = inboxPulls;
     if (inboxShown && (unfiled.length || searchError)) {
       // Stale unfiled PRs never need you, so they aren't in needsYou and don't count here.
       const waiting = tally(inboxPulls).you;
@@ -2007,6 +2011,13 @@ export default class Workstreams extends View {
     if (this.drag?.moving && this.hoveredDrop && (!visibleDropTargets.has(this.hoveredDrop.key)
         || !visibleDropTargets.has(this.drag.terminal ? `terminal:${this.drag.terminal}` : this.drag.key))) this.hoveredDrop = null;
     this.sidebarOrder = order;
+    if (this.registryReady) {
+      const projectNames = new Set(snapshot.projects.map(project => projectLabel(project.name)));
+      for (const note of this.notes) if (note.type === "project-index" && !projectNames.has(projectLabel(note.file))) {
+        snapshot.projects.push({ name: note.file, note: note.path, pulls: [], tickets: [], hasLinkedPulls: Boolean(linkedPulls(note).length), archived: Boolean(archived[archivedProjectKey(note.file)]) });
+        projectNames.add(projectLabel(note.file));
+      }
+    }
     if (!checking()) this.snapshot = `${JSON.stringify(snapshot, null, 2)}\n`;
     const badge = blocked + needsYou.size ? String(blocked + needsYou.size) : "";
     if (!checking() && this.badge !== badge) { this.badge = badge; setBadge(badge); }

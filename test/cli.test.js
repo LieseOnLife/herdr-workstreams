@@ -204,3 +204,80 @@ test("delete CLI waits for a partially written result", async () => {
   assert.deepEqual(errors, []);
   assert.deepEqual(readdirSync(dir), []);
 });
+
+test('help and read commands expose useful JSON and reject bad arguments', () => {
+  const help = [], errors = [];
+  assert.equal(main(['help', 'rename'], {}, line => help.push(line), line => errors.push(line)), 0);
+  assert.match(help[0], /rename <old> <new>/);
+  assert.equal(main(['--help', '--json'], {}, line => help.push(line), line => errors.push(line)), 0);
+  assert.match(JSON.parse(help[1]).usage, /notifications/);
+  assert.equal(main(['help', 'missing'], {}, () => {}, () => {}), 2);
+  for (const args of [['move', 'P: a'], ['rename', 'one'], ['new'], ['open'], ['mark-done'], ['notifications', '--limit', '0'], ['tidy', '--unread']]) {
+    assert.equal(main(args, {}, () => {}, () => {}), 2, args.join(' '));
+  }
+  for (const command of ['needs', 'notifications', 'tidy', 'ls']) assert.equal(main([command, '--file', '/missing-state'], {}, () => {}, () => {}), 2);
+});
+
+test('needs, notifications and tidy use snapshot data without changing it', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'workstreams-queries-')), 'state.json'), now = Date.now();
+  const base = { project: 'P', parent: null, machine: null, offline: false, status: null, agents: [], shells: [], pulls: [], tickets: [], tabs: 0 };
+  const data = { workstreams: [
+    { ...base, name: 'P: active', space: 'a', tabs: 1, agents: [{ address: 't1', label: 'Lead', status: 'checked', glance: 'question' }], pulls: [{ repo: 'a/b', number: 1, url: 'https://github.com/a/b/pull/1', state: '✏️', needsYou: true }] },
+    { ...base, name: "P: ghost's", space: null, hadSpace: false },
+    { ...base, name: 'P: old', space: null, hadSpace: true, closedAt: now - 15 * 86400000 },
+    { ...base, name: 'P: recent', space: null, hadSpace: true, closedAt: now - 86400000 },
+    { ...base, name: 'P: merged', space: null, hadSpace: true, pulls: [{ repo: 'a/b', number: 2, state: '✅' }] },
+    { ...base, name: 'P: remote', space: null, machine: 'ws', hadSpace: false },
+    { ...base, name: 'P: offline', space: null, machine: 'ws', offline: true, hadSpace: true, closedAt: 1 },
+    { ...base, name: 'P: archived', space: null, archived: true, hadSpace: true, closedAt: 1 },
+  ], projects: [{ name: 'P', pulls: [], tickets: [] }, { name: 'Empty', pulls: [], tickets: [] }, { name: 'Archived', pulls: [], tickets: [], archived: true }],
+  notifications: [{ title: 'old', body: 'one', details: null, at: 1, read: false }, { title: 'new', body: 'two', details: { name: 'Lead' }, at: 2, read: false }, { title: 'read', body: '', details: null, at: 3, read: true }],
+  unfiledPulls: [{ repo: 'a/b', number: 3, state: '✍️', url: 'https://github.com/a/b/pull/3', needsYou: true }] };
+  writeFileSync(path, JSON.stringify(data));
+  const query = args => { let output; assert.equal(main([...args, '--json', '--file', path], {}, line => output = line), 0); return JSON.parse(output); };
+  const waiting = query(['needs']);
+  assert.deepEqual(waiting.agents.map(agent => [agent.name, agent.address, agent.workstream]), [['Lead', 't1', 'P: active']]);
+  assert.deepEqual(waiting.pulls.map(pr => pr.number), [1, 3]);
+  assert.deepEqual(query(['needs', '--machine', 'ws']).agents, []);
+  assert.deepEqual(query(['notifications', '--unread', '--limit', '1']).map(item => item.title), ['new']);
+  const candidates = query(['tidy']);
+  assert.deepEqual(candidates.map(item => item.name), ["P: ghost's", 'P: old', 'P: merged', 'P: remote', 'Empty']);
+  assert.match(candidates[0].command, /'P: ghost'\\''s'/);
+  assert.match(candidates[3].command, /--machine 'ws'/);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), data);
+});
+
+test('mutation commands dispatch options and propagate sidebar errors', () => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-commands-'));
+  const program = join(home, 'herdr-app');
+  writeFileSync(program, `#!${process.execPath}\nconst fs=require('node:fs'); const dir=process.env.HERDR_APP_HOME+'/data/workstreams/requests'; const name=fs.readdirSync(dir).find(n=>n.endsWith('.request.json')); const req=JSON.parse(fs.readFileSync(dir+'/'+name)); fs.writeFileSync(dir+'/'+req.id+'.result.json',JSON.stringify(req.name==='missing'?{ok:false,error:'Unknown workstream'}:{ok:true,request:req}));\n`, { mode: 0o755 });
+  const cli = fileURLToPath(new URL('../bin/herdr-workstreams.mjs', import.meta.url));
+  const run = args => spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, HERDR_APP_HOME: home, PATH: `${home}:${process.env.PATH}` }, encoding: 'utf8' });
+  for (const [args, expected] of [
+    [['rename', 'P: a', 'Q: b', '--project', 'Q', '--machine', 'ws', '--json'], { kind: 'rename', newName: 'Q: b', project: 'Q', machine: 'ws' }],
+    [['move', 'P: a', '--project', 'Q'], { kind: 'move', project: 'Q', machine: null }],
+    [['new', 'P: a', '--folder', '/tmp/work', '--focus'], { kind: 'new', folder: '/tmp/work', focus: true }],
+    [['mark-done', 'P: a'], { kind: 'mark-done' }], [['open', 'P: a'], { kind: 'open' }], [['delete', 'P: a', '--json'], { kind: 'delete' }],
+  ]) {
+    const result = run(args); assert.equal(result.status, 0, result.stderr);
+    const request = JSON.parse(result.stdout).request;
+    for (const [key, value] of Object.entries(expected)) assert.equal(request[key], value);
+  }
+  for (const args of [['rename', 'missing', 'new'], ['move', 'missing', '--project', 'Q'], ['new', 'missing'], ['mark-done', 'missing'], ['open', 'missing']]) {
+    const result = run(args); assert.equal(result.status, 1); assert.match(result.stderr, /Unknown workstream/);
+  }
+});
+
+test('zsh completion offers commands and preserves names with spaces', t => {
+  const home = mkdtempSync(join(tmpdir(), 'workstreams-completion-'));
+  writeFileSync(join(home, 'herdr-workstreams'), `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({workstreams:[{name:"P: one task"},{name:"P: one task"}],projects:[{name:"P: project"}]}));\n`, { mode: 0o755 });
+  const completion = fileURLToPath(new URL('../completions/_herdr-workstreams', import.meta.url));
+  const script = `function _values { print -rl -- "$@"; }\nfunction _arguments { :; }\nfunction compadd { print -rl -- "\${(@P)2}"; }\nwords=(herdr-workstreams rename)\nCURRENT=2\nsource "$1"\n_herdr_workstreams_names workstream\n_herdr_workstreams_names project\n`;
+  const result = spawnSync('zsh', ['-f', '-c', script, 'zsh', completion], { env: { ...process.env, PATH: `${home}:${process.env.PATH}` }, encoding: 'utf8' });
+  if (result.error?.code === 'ENOENT') return t.skip('zsh is not installed');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^rename$/m);
+  assert.match(result.stdout, /^P: one task$/m);
+  assert.match(result.stdout, /^P: project$/m);
+  assert.equal(result.stdout.match(/^P: one task$/gm).length, 1);
+});

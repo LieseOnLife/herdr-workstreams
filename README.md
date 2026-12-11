@@ -86,18 +86,37 @@ It only types into an agent that's done or idle: never into a running turn, and 
 The sidebar writes what it shows to `${HERDR_APP_HOME:-~/.config/herdr-app}/workstreams-state.json`, and `herdr-workstreams` reads it, so an agent can see where it sits without being told:
 
 ```sh
-herdr-workstreams          # this terminal's workstream, project, PRs, tickets, and its sibling workstreams' agents
-herdr-workstreams ls       # every workstream by project
-herdr-workstreams ls --json # either here or ls as JSON
-herdr-workstreams --terminal t7 --file /path/to/workstreams-state.json # another terminal or snapshot
-herdr-workstreams delete 'Website: Checkout redesign'             # select the root on the local machine
-herdr-workstreams delete 'Website: Checkout redesign' --machine ws # select the root on a remote machine
-herdr-workstreams delete-project 'Website'                         # delete the whole project
+herdr-workstreams                         # this terminal's workstream and siblings
+herdr-workstreams ls --json               # every workstream by project
+herdr-workstreams needs                   # agents and PRs waiting on you
+herdr-workstreams notifications --unread --limit 20
+herdr-workstreams tidy                    # suggestions only; never deletes anything
+herdr-workstreams rename 'Website: Old' 'Website: New' --project 'Website'
+herdr-workstreams move 'Website: New' --project 'Another project'
+herdr-workstreams new 'Website: Search' --machine ws --folder /home/bits/dd/site
+herdr-workstreams mark-done 'Website: Search' --machine ws
+herdr-workstreams open 'Website: Search' --machine ws
+herdr-workstreams delete 'Website: Search' --machine ws
+herdr-workstreams delete-project 'Website'
+herdr-workstreams help rename
 ```
 
-It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
+It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts; `--terminal t7` selects another. Subagents aren't in the sidebar, so they get an error that says to ask their parent. Read commands use the sidebar's last render, which goes stale while the Herdr window is hidden; `--file` selects another snapshot. All commands accept `--json`. `needs` includes checked agents and PRs waiting on you; `notifications` does not mark entries read.
 
-`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root and defaults to the local machine. `delete-project` deletes every workstream in the named project, closes their tabs, and unlinks the project and deleted workstreams from their notes without deleting the notes. Both return a JSON result; an unknown workstream or project is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded. These commands are for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
+Named workstream commands select the local machine by default; use `--machine` to select another. Rename cascades through descendants and updates linked notes; `--project` moves the subtree as well. Move changes the subtree's project without changing its names. New refuses an existing name, starts in the local home or Herdr's default remote folder unless `--folder` is given, and keeps focus where it is unless `--focus` is given. Mark done covers eligible agents in the selected workstream and its descendants. Open selects its first tab.
+
+`tidy` suggests explicit delete commands for workstreams with no tabs and only closed PRs, rows without a space for at least 14 days, ghost rows, and empty projects. It never deletes. The 14-day clock starts when the sidebar observes the space close, including the first observation after this update; offline and archived rows aren't suggested. Inspect each suggestion before running it: deleting a workstream also deletes its descendants across machines.
+
+`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines. `delete-project` deletes every workstream in the named project, closes their tabs, and unlinks the project and deleted workstreams from their notes without deleting the notes. Both return a JSON result; an unknown workstream or project is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Mutating commands require Herdr running with the workstreams mod loaded. These commands are for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
+
+For zsh completion, add the clone's `completions` directory to `fpath` **before** `compinit` in `~/.zshrc` (replace the path with your clone):
+
+```zsh
+fpath=(~/repos/herdr-workstreams/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+Completion reads workstream and project names from `herdr-workstreams ls --json`.
 
 ## Reorder and nest
 

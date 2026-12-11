@@ -235,10 +235,11 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
         seen.add(key);
         const existing = next[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
         const hadSpace = Boolean(existing?.hadSpace || existing?.spaceId || spaceId);
-        if (!blocked.has(key) && !deferred.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace)) {
+        const closedAt = !spaceId && hadSpace ? existing?.closedAt ?? Date.now() : undefined;
+        if (!blocked.has(key) && !deferred.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace || existing.closedAt !== closedAt)) {
           if (next === saved) next = { ...saved };
-          next[key] = { ...existing, name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
-          if (!spaceId) delete next[key].spaceId;
+          const { spaceId: _spaceId, closedAt: _closedAt, ...rest } = existing ?? {};
+          next[key] = { ...rest, name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...(closedAt !== undefined ? { closedAt } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
         }
       }
       for (const child of node.children) visit(child);
@@ -454,6 +455,66 @@ export async function deleteProject(name, dirs, notes = [], permit = null) {
 }
 
 
+const pendingCreations = new Map();
+
+function requestTarget(name, machine, notes) {
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
+  const matches = [];
+  const visit = (node, group) => {
+    if (workstreamName(node.item) === name && (node.item.space?.machine ?? node.item.machine ?? null) === machine) matches.push({ node, group });
+    for (const child of node.children) visit(child, group);
+  };
+  for (const group of groups) for (const node of spaceTree(group)) visit(node, group);
+  if (!matches.length) throw new Error(`Unknown workstream: ${name}`);
+  if (matches.length > 1) throw new Error(`More than one workstream named ${name} exists on this machine`);
+  const { node, group } = matches[0];
+  return { node, target: node.item.space ?? { name, machine, group: group.tasks ? null : group.name, withoutSpace: true } };
+}
+
+function requestProject(name, notes) {
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
+  const group = groups.find(item => !item.tasks && projectLabel(item.name) === projectLabel(name));
+  const note = notes.find(item => item.type === "project-index" && projectLabel(item.file) === projectLabel(name));
+  if (!group && !note) throw new Error(`Unknown project: ${name}`);
+  return group?.name ?? note.file;
+}
+
+async function executeRequest(request, notes, dirs, alive, permit) {
+  const { kind, name, machine } = request;
+  if (kind === undefined || kind === "delete") return deleteWorkstream(name, machine, notes);
+  if (kind === "project") return deleteProject(name, dirs, notes, permit);
+  if (kind === "new") {
+    if (!machines().some(item => (item.name ?? null) === machine && item.layout === "ready")) throw new Error("The machine layout is not ready");
+    const key = knownKey(machine, name), now = Date.now();
+    for (const [pending, expires] of pendingCreations) if (expires <= now) pendingCreations.delete(pending);
+    if (spaces().some(item => item.name === name && (item.machine ?? null) === machine) || knownWorkstreams()[key] || pendingCreations.has(key)) throw new Error(`A workstream named ${name} already exists on this machine`);
+    ensureActive(alive);
+    pendingCreations.set(key, now + 60000);
+    try { await createWorkstream(name, null, alive, { machine, folder: request.folder, focus: request.focus }); }
+    catch (error) { pendingCreations.delete(key); throw error; }
+    return { ok: true, name, machine };
+  }
+  const { node, target } = requestTarget(name, machine, notes);
+  if (kind === "open") {
+    requireSpace(target, notes);
+    if (target.withoutSpace || !target.tabs?.length) throw new Error(`Workstream has no tabs: ${name}`);
+    run("space.select", { id: target.id });
+    run("tab.select", { id: target.tabs[0].id });
+    return { ok: true, name, machine };
+  }
+  if (kind === "mark-done") {
+    requireOnline((function members(root) { return [root.item, ...root.children.flatMap(members)]; })(node), "mark done");
+    const ids = new Set(subtreeSpaces(node).map(space => space.id));
+    const terminalByAddress = new Map(terminals().map(terminal => [terminal.address, terminal]));
+    const addresses = agents().filter(agent => ids.has(agent.space) && !terminalByAddress.get(agent.address)?.parent).map(agent => agent.address);
+    markAgentsDone(addresses);
+    return { ok: true, name, machine };
+  }
+  const destination = request.project ? requestProject(request.project, notes) : null;
+  await renameWorkstream(target, kind === "move" ? name : request.newName, dirs, alive, notes, destination, true, null, permit);
+  return { ok: true, name: kind === "move" ? name : request.newName, machine, ...(destination ? { project: destination } : {}) };
+}
+
 export async function processDeleteRequests(dir, notes = [], now = Date.now(), dirs = [], registryReady = () => true, onDeferred = () => {}) {
   const started = Date.now(), current = () => now + Date.now() - started;
   let changed = false;
@@ -473,8 +534,13 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
     if (!result) {
       if (await readTextFile(path) !== text || current() - request.at >= 10000) continue;
       try {
-        if (typeof request.name !== "string" || !request.name || !(request.machine === null || typeof request.machine === "string") || ![undefined, "project"].includes(request.kind)) throw new Error("Invalid delete request");
-        if (request.kind === "project" && !registryReady()) {
+        if (typeof request.name !== "string" || !request.name.trim() || !(request.machine === null || typeof request.machine === "string") || ![undefined, "delete", "project", "rename", "move", "new", "mark-done", "open"].includes(request.kind)
+          || (request.kind === "rename" && (typeof request.newName !== "string" || !request.newName.trim()))
+          || (request.kind === "move" && (typeof request.project !== "string" || !request.project.trim()))
+          || (request.project !== undefined && (typeof request.project !== "string" || !request.project.trim()))
+          || (request.folder !== undefined && (typeof request.folder !== "string" || !request.folder))
+          || (request.focus !== undefined && typeof request.focus !== "boolean")) throw new Error("Invalid workstream request");
+        if (!registryReady()) {
           const loading = `${dir}/${request.id}.loading.json`;
           if (await readTextFile(loading) === null) {
             try { await writeTextFile(loading, "", null); }
@@ -484,7 +550,7 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
           continue;
         }
         const currentNotes = typeof notes === "function" ? notes() : notes;
-        result = request.kind === "project" ? await deleteProject(request.name, dirs, currentNotes, async () => await readTextFile(path) === text && current() - request.at < 10000) : deleteWorkstream(request.name, request.machine, currentNotes);
+        result = await executeRequest(request, currentNotes, dirs, () => current() - request.at < 10000, async () => await readTextFile(path) === text && current() - request.at < 10000);
       } catch (error) { result = { ok: false, error: message(error) }; }
       if (!result) continue;
       const recent = Object.fromEntries(Object.entries(cached).filter(([, entry]) => current() - entry.at < 10000));
@@ -493,7 +559,7 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
     }
     try { await writeTextFile(resultPath, JSON.stringify(result), null); }
     catch (error) {
-      if (await readTextFile(resultPath) === null) notify({ title: "Workstream delete result failed", body: message(error), level: "error" });
+      if (await readTextFile(resultPath) === null) notify({ title: "Workstream request result failed", body: message(error), level: "error" });
     }
   }
   return changed;
@@ -663,9 +729,9 @@ function trackNewWorkstream(space) {
   setShared("workstreams.pendingProjects", { ...pending, [space.name]: { project: space.group, machine: space.machine ?? null, previous: spaces().map(item => item.id), expires: Date.now() + 60000 } });
 }
 
-export async function createWorkstream(name, _project, alive = active) {
+export async function createWorkstream(name, _project, alive = active, options = null) {
   ensureActive(alive);
-  run("space.new", { name, folder: home() });
+  run("space.new", options ? { name, ...(options.folder ? { folder: options.folder } : options.machine ? {} : { folder: home() }), machine: options.machine ?? "", focus: options.focus ?? false } : { name, folder: home() });
 }
 
 // A new project is a local space that is its own project, so it shows as one before it has a note.
@@ -761,12 +827,16 @@ function spacelessRenames(node, name, prefix) {
   return changes;
 }
 
-export async function renameWorkstream(space, name, dirs, alive = active, notes = [], destination = null, cascade = true, linkTo = null) {
+export async function renameWorkstream(space, name, dirs, alive = active, notes = [], destination = null, cascade = true, linkTo = null, permit = null) {
   if (name === space.name && !destination) return;
   requireSpace(space, notes);
   const { group, node } = workstreamNode(space, notes);
   if (space.withoutSpace && !node) throw new Error("The workstream no longer exists or its name changed");
+  if (permit && !await permit()) throw new Error("Workstream request expired");
   if (name === space.name && destination && node) {
+    ensureActive(alive);
+    requireRenameable(node);
+    moveKnown(node, name, destination, true, name, false);
     if (group && !space.withoutSpace && mainItem(group)?.space?.id === space.id) rememberProject(group.name, space.id);
     const members = subtreeSpaces(node);
     if (members[0]) rememberProject(destination, members[0].id);
@@ -801,6 +871,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     const changesWithNotes = node && cascade ? [...changes, ...spacelessRenames(node, name, prefix)] : changes;
     const targets = changesWithNotes.map(change => change.space), foreign = foreignNoteAliases(targets);
     const noteChanges = changesWithNotes.flatMap(change => linkedNames(change.space).map(oldName => ({ ...change, space: { ...change.space, name: oldName } })));
+    if (permit && !await permit()) throw new Error("Workstream request expired");
     const paths = new Set(await matchedNotes(dirs, [...noteChanges.map(change => change.space.name), ...(linkTo ? [name] : [])], alive));
     for (const note of prefixNotes) paths.add(note.path);
     if (linkTo) paths.add(linkTo);
@@ -826,6 +897,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
       }
       requireForeignNoteAliases(targets, foreign);
       if (node && cascade) requireRenameable(node);
+      if (permit && !await permit()) throw new Error("Workstream request expired");
       if (space.withoutSpace) requireSpace(space, notes);
       for (const change of changes) requireSpace(change.space);
       ensureActive(alive);

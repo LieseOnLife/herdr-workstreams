@@ -1,0 +1,49 @@
+#compdef herdr-workstreams
+
+_herdr_workstreams_names() {
+  local kind=$1
+  local -a names
+  names=("${(@f)$(herdr-workstreams ls --json 2>/dev/null | node -e '
+    let text = "";
+    process.stdin.on("data", chunk => text += chunk);
+    process.stdin.on("end", () => {
+      try {
+        const data = JSON.parse(text);
+        const values = process.argv[1] === "project" ? data.projects : data.workstreams;
+        console.log([...new Set(values.map(item => item.name))].join("\n"));
+      } catch {}
+    });
+  ' "$kind")}")
+  compadd -a names
+}
+
+_herdr-workstreams() {
+  local command=${words[2]}
+  if (( CURRENT == 2 )); then
+    _values 'command' here ls needs notifications tidy rename move new mark-done open delete delete-project help --help --json
+    return
+  fi
+  case $command in
+    rename)
+      _arguments '--help[Show help]' '--json[JSON output]' '--machine=[Machine]:machine:' '--project=[Project]:project:_herdr_workstreams_names project' '2:workstream:_herdr_workstreams_names workstream' '3:new name:' ;;
+    move)
+      _arguments '--help[Show help]' '--json[JSON output]' '--machine=[Machine]:machine:' '--project=[Project]:project:_herdr_workstreams_names project' '2:workstream:_herdr_workstreams_names workstream' ;;
+    delete|mark-done|open)
+      _arguments '--help[Show help]' '--json[JSON output]' '--machine=[Machine]:machine:' '2:workstream:_herdr_workstreams_names workstream' ;;
+    delete-project)
+      _arguments '--help[Show help]' '--json[JSON output]' '2:project:_herdr_workstreams_names project' ;;
+    new)
+      _arguments '--help[Show help]' '--json[JSON output]' '--machine=[Machine]:machine:' '--folder=[Starting folder]:folder:_files -/' '--focus[Focus the new workstream]' '2:name:' ;;
+    notifications)
+      _arguments '--help[Show help]' '--json[JSON output]' '--file=[Snapshot]:file:_files' '--unread[Unread only]' '--limit=[Maximum number]:number:' ;;
+    here)
+      _arguments '--help[Show help]' '--json[JSON output]' '--file=[Snapshot]:file:_files' '--machine=[Machine]:machine:' '--terminal=[Terminal]:terminal:' ;;
+    ls|needs|tidy)
+      _arguments '--help[Show help]' '--json[JSON output]' '--file=[Snapshot]:file:_files' '--machine=[Machine]:machine:' ;;
+    help)
+      _values 'command' here ls needs notifications tidy rename move new mark-done open delete delete-project ;;
+    *) _arguments '--help[Show help]' '--json[JSON output]' ;;
+  esac
+}
+
+_herdr-workstreams "$@"
