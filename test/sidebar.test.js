@@ -3192,3 +3192,40 @@ test('CLI ls lists all workstreams from a filtered sidebar snapshot', t => {
   assert.match(output, /P: sibling/);
   assert.match(output, /Task/);
 });
+
+test('snapshot carries notifications, closed workstreams and note-only empty projects', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: a', machine: null, tabs: [{ id: 't' }] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  state.shared['workstreams.notifications'] = [{ title: 'hello', body: 'body', at: 1, read: false, details: { name: 'Lead' } }];
+  view.notes = [{ path: '/empty.md', file: 'Empty', type: 'project-index', spaces: [], links: [] }];
+  renderFixture(view, state);
+  state.spaces.pop();
+  renderFixture(view, state);
+  const snapshot = JSON.parse(view.snapshot), row = snapshot.workstreams.find(item => item.name === 'P: a');
+  assert.equal(row.space, null);
+  assert.equal(row.tabs, 0);
+  assert.equal(row.hadSpace, true);
+  assert.ok(Number.isFinite(row.closedAt));
+  assert.equal(snapshot.notifications[0].details.name, 'Lead');
+  assert.ok(snapshot.projects.some(project => project.name === 'Empty'));
+});
+
+test('snapshot marks changes requested even when a draft has a different icon', () => {
+  const pr = { number: 1, title: 'Draft', state: 'OPEN', isDraft: true, reviewDecision: 'CHANGES_REQUESTED', headRefName: 'b1', baseRefName: 'main', url: 'https://github.com/a/b/pull/1' };
+  const { view, render } = pullFixture([pr]);
+  render();
+  const pull = JSON.parse(view.snapshot).workstreams.flatMap(item => item.pulls).find(item => item.number === 1);
+  assert.equal(pull.state, '✏️');
+  assert.equal(pull.needsYou, true);
+});
+
+test('snapshot keeps archived unfiled PRs waiting on you for CLI needs', t => {
+  t.mock.method(Date, 'now', () => new Date(2026, 11, 20, 12).getTime());
+  const { state, view, render } = inboxFixture();
+  view.searchPulls.set('first', searchRecord([searchPull(9, { reviewDecision: 'CHANGES_REQUESTED' })]));
+  render();
+  const pull = JSON.parse(view.snapshot).unfiledPulls[0];
+  assert.equal(pull.number, 9);
+  assert.equal(pull.needsYou, true);
+  assert.equal(state.badge, '');
+});

@@ -1558,3 +1558,83 @@ test('a delayed terminal-menu action cannot mark a newer ask done', () => {
   markAgentsDone([{ address: 't', token: ackToken(agent, terminal) }]);
   assert.equal(state.shared['workstreams.acks'].t.kind, 'done');
 });
+
+async function sendRequest(state, request) {
+  const dir = '/requests', id = `r${state.requestNumber = (state.requestNumber ?? 0) + 1}`, at = Date.now();
+  state.files.set(`${dir}/${id}.request.json`, JSON.stringify({ id, at, machine: null, ...request }));
+  state.write = async (path, text, expected) => { assert.equal(state.files.get(path) ?? null, expected); state.files.set(path, text); };
+  await processDeleteRequests(dir, [], at, []);
+  return JSON.parse(state.files.get(`${dir}/${id}.result.json`));
+}
+
+test('CLI rename cascades through a folder and move carries its whole subtree', async () => {
+  const state = fixture();
+  state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: folder: child', machine: null }, { id: 'q', name: 'Q', machine: null }];
+  state.shared['workstreams.projects'] = { q: 'Q' };
+  rememberWorkstreams(groupSpaces(state.spaces, [], state.shared['workstreams.projects']));
+  assert.equal((await sendRequest(state, { kind: 'rename', name: 'P: folder', newName: 'P: renamed' })).ok, true);
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'a', name: 'P: renamed: child' } }]);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed'])]);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed: child'])]);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed: child' };
+  assert.equal((await sendRequest(state, { kind: 'move', name: 'P: renamed', project: 'Q' })).ok, true);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed'])].project, 'Q');
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed: child'])].project, 'Q');
+  assert.equal(state.shared['workstreams.projects'].a, 'Q');
+  assert.match((await sendRequest(state, { kind: 'move', name: 'P: renamed', project: 'Missing' })).error, /Unknown project/);
+  assert.match((await sendRequest(state, { kind: 'rename', name: 'missing', newName: 'new' })).error, /Unknown workstream/);
+});
+
+test('CLI new, open and mark-done use real sidebar actions and reject unavailable targets', async () => {
+  const state = fixture(); state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null, tabs: [{ id: 't0' }] }, { id: 'a', name: 'P: root', machine: null, tabs: [{ id: 't1' }] }, { id: 'b', name: 'P: root: child', machine: null, tabs: [{ id: 't2' }] }];
+  state.agents = [{ address: 'a1', space: 'a', status: 'blocked', since: 1 }, { address: 'a2', space: 'b', status: 'done', since: 1 }, { address: 'sub', space: 'b', status: 'blocked', since: 1 }];
+  state.terminals = [{ address: 'a1' }, { address: 'a2' }, { address: 'sub', parent: 'a1' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  assert.equal((await sendRequest(state, { kind: 'mark-done', name: 'P: root' })).ok, true);
+  assert.deepEqual(Object.keys(state.shared['workstreams.acks']).sort(), ['a1', 'a2']);
+  assert.equal((await sendRequest(state, { kind: 'open', name: 'P: root' })).ok, true);
+  assert.deepEqual(state.commands.slice(-2).map(({ name, args }) => ({ name, args })), [{ name: 'space.select', args: { id: 'a' } }, { name: 'tab.select', args: { id: 't1' } }]);
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'P: created by test', folder: '/repo', focus: true })).ok, true);
+  assert.deepEqual(state.commands.at(-1).args, { name: 'P: created by test', folder: '/repo', machine: '', focus: true });
+  assert.match((await sendRequest(state, { kind: 'new', name: 'P: root' })).error, /already exists/);
+  for (const kind of ['open', 'mark-done']) assert.match((await sendRequest(state, { kind, name: 'missing' })).error, /Unknown workstream/);
+  state.spaces[1].tabs = [];
+  assert.match((await sendRequest(state, { kind: 'open', name: 'P: root' })).error, /no tabs/);
+});
+
+test('closed timestamps begin when a space disappears and survive subsequent renders', () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces.pop();
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']));
+  const closedAt = state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].closedAt;
+  assert.ok(Number.isFinite(closedAt));
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']));
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].closedAt, closedAt);
+});
+
+test('remote new uses Herdr default folder and reserves its name while the model catches up', async () => {
+  const state = fixture(); state.files.clear();
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  state.spaces = [{ id: 'a', name: 'P: remote creation test', machine: null }];
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'P: remote creation test', machine: 'ws', focus: false })).ok, true);
+  assert.deepEqual(state.commands[0].args, { name: 'P: remote creation test', machine: 'ws', focus: false });
+  assert.match((await sendRequest(state, { kind: 'new', name: 'P: remote creation test', machine: 'ws' })).error, /already exists/);
+  state.machines[1].layout = 'unavailable';
+  assert.match((await sendRequest(state, { kind: 'new', name: 'P: another', machine: 'ws' })).error, /not ready/);
+});
+
+test('withdrawn rename requests do not change notes or spaces', async () => {
+  const state = fixture(); state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  let reads = 0;
+  state.read = async path => path.endsWith('.request.json') && ++reads === 3 ? null : state.files.get(path) ?? null;
+  const result = await sendRequest(state, { kind: 'rename', name: 'P: old', newName: 'P: new' });
+  assert.match(result.error, /expired/);
+  assert.deepEqual(state.commands, []);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: old'])]);
+});
