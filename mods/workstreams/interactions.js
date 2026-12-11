@@ -43,6 +43,51 @@ export const knownWorkstreams = () => {
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
 const linkedNames = (space, saved = knownWorkstreams()) => [space.name, ...(saved[knownKey(space.machine, space.name)]?.noteNames ?? [])];
+// Before reusing a name, resolve another space's old note names to its current name.
+// Note frontmatter stores names, so doing this in the same transaction keeps both links distinct.
+const foreignNoteAliases = (targets, saved = knownWorkstreams()) => {
+  const byName = new Map(), plan = [];
+  for (const target of targets) {
+    const key = target.name;
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(target);
+  }
+  for (const [key, record] of Object.entries(saved)) for (const alias of record?.noteNames ?? []) {
+    const candidates = byName.get(alias);
+    if (alias === record.name || !candidates?.some(target => target.id && record.spaceId ? target.id !== record.spaceId || (target.machine ?? null) !== (record.machine ?? null) : knownKey(target.machine, target.name) !== key)) continue;
+    plan.push({ key, alias, name: record.name, spaceId: record.spaceId ?? null });
+  }
+  return plan;
+};
+const applyForeignNoteAliases = (text, plan) => {
+  if (!plan.length) return text;
+  const linked = parseNote("", text)?.spaces ?? [], handled = new Set();
+  for (const entry of plan) {
+    if (!linked.includes(entry.alias)) continue;
+    if (handled.has(entry.alias)) text = editSpaces(text, { add: entry.name });
+    else { text = editSpaces(text, { from: entry.alias, to: entry.name }); handled.add(entry.alias); }
+  }
+  return text;
+};
+const requireForeignNoteAliases = (targets, plan) => {
+  if (JSON.stringify(foreignNoteAliases(targets)) !== JSON.stringify(plan)) throw new Error("Note associations changed; try again");
+};
+const clearForeignNoteAliases = plan => {
+  if (!plan.length) return;
+  const saved = knownWorkstreams(), next = { ...saved }, aliases = new Map();
+  for (const entry of plan) {
+    if (!aliases.has(entry.key)) aliases.set(entry.key, new Set());
+    aliases.get(entry.key).add(entry.alias);
+  }
+  for (const [key, removed] of aliases) {
+    const record = saved[key], noteNames = record.noteNames.filter(name => !removed.has(name));
+    next[key] = { ...record };
+    if (noteNames.length) next[key].noteNames = noteNames;
+    else delete next[key].noteNames;
+  }
+  setShared("workstreams.known", next);
+};
+
 const clearLinkedNames = space => {
   const saved = knownWorkstreams(), key = knownKey(space.machine, space.name), record = saved[key];
   if (!record?.noteNames) return;
@@ -125,6 +170,18 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
       const oldRow = workstreamKey({ name: record.name, group: record.project, machine: record.machine });
       const newRow = workstreamKey({ name, group: record.project, machine: record.machine });
       rowMoves.set(oldRow, newRow);
+    }
+    const archived = shared("workstreams.archived");
+    if (archived && typeof archived === "object" && !Array.isArray(archived)) {
+      let updated = archived;
+      for (const key of moves.keys()) if (Object.prototype.hasOwnProperty.call(archived, key)) {
+        if (updated === archived) updated = { ...archived };
+        delete updated[key];
+      }
+      if (updated !== archived) {
+        for (const [key, move] of moves) if (Object.prototype.hasOwnProperty.call(archived, key)) updated[knownKey(move.record.machine, move.name)] = archived[key];
+        setShared("workstreams.archived", updated);
+      }
     }
     for (const stateKey of ["workstreams.collapsed", "workstreams.expanded", "workstreams.prsCollapsed"]) {
       const value = shared(stateKey);
@@ -714,6 +771,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   let completed = false, startedCommands = false;
   try {
     const changesWithNotes = node && cascade ? [...changes, ...spacelessRenames(node, name, prefix)] : changes;
+    const targets = changesWithNotes.map(change => change.space), foreign = foreignNoteAliases(targets);
     const noteChanges = changesWithNotes.flatMap(change => linkedNames(change.space).map(oldName => ({ ...change, space: { ...change.space, name: oldName } })));
     const paths = new Set(await matchedNotes(dirs, [...noteChanges.map(change => change.space.name), ...(linkTo ? [name] : [])], alive));
     for (const note of prefixNotes) paths.add(note.path);
@@ -722,8 +780,8 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     await transaction(alive, async journal => {
       for (const path of paths) {
         await updateNote(path, text => {
-          let updated = text;
-          const note = parseNote(path, text, true);
+          let updated = applyForeignNoteAliases(text, foreign);
+          const note = parseNote(path, updated, true);
           for (const change of [...noteChanges].reverse()) {
             if (linkTo && change.space.id === space.id && (space.id || change.space.name === space.name)) continue;
             if (note?.spaces.includes(change.space.name)) updated = editSpaces(updated, { from: change.space.name, to: change.name });
@@ -738,6 +796,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
         }, journal, alive);
         ensureActive(alive);
       }
+      requireForeignNoteAliases(targets, foreign);
       if (node && cascade) requireRenameable(node);
       if (space.withoutSpace) requireSpace(space, notes);
       for (const change of changes) requireSpace(change.space);
@@ -772,6 +831,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
         throw error;
       }
     });
+    clearForeignNoteAliases(foreign);
     if (node) request.oldKeys = moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix);
     completed = true;
   } finally {
@@ -788,36 +848,42 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
 
 export async function linkWorkstream(space, selected, dirs, alive = active, notes = []) {
   requireSpace(space, notes);
-  const names = linkedNames(space), paths = await matchedNotes(dirs, names, alive);
+  const names = linkedNames(space), targets = [space], foreign = foreignNoteAliases(targets), paths = await matchedNotes(dirs, names, alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
     for (const path of new Set([...paths, selected])) {
       await updateNote(path, text => {
+        text = applyForeignNoteAliases(text, foreign);
         for (const name of names) if (path !== selected || name !== space.name) text = editSpaces(text, { remove: name });
         return path === selected ? editSpaces(text, { add: space.name }) : text;
       }, journal, alive);
       ensureActive(alive);
     }
+    requireForeignNoteAliases(targets, foreign);
     requireSpace(space, notes);
     ensureActive(alive);
   });
+  clearForeignNoteAliases(foreign);
   clearLinkedNames(space);
 }
 
 export async function unlinkWorkstream(space, dirs, alive = active, notes = []) {
   requireSpace(space, notes);
-  const names = linkedNames(space), paths = await matchedNotes(dirs, names, alive);
+  const names = linkedNames(space), targets = [space], foreign = foreignNoteAliases(targets), paths = await matchedNotes(dirs, names, alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
     for (const path of paths) {
       await updateNote(path, text => {
+        text = applyForeignNoteAliases(text, foreign);
         for (const name of names) text = editSpaces(text, { remove: name });
         return text;
       }, journal, alive);
     }
+    requireForeignNoteAliases(targets, foreign);
     requireSpace(space, notes);
     ensureActive(alive);
   });
+  clearForeignNoteAliases(foreign);
   clearLinkedNames(space);
 }
 
