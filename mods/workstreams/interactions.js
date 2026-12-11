@@ -101,10 +101,12 @@ export const archivedWorkstreams = () => {
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
 export const archivedProjectKey = name => knownKey("\u0000project", projectLabel(name));
-export const archivedItemKey = (item, known = knownWorkstreams(), archived = archivedWorkstreams()) => {
-  const name = knownKey(item.space?.machine ?? item.machine ?? null, workstreamName(item));
-  const live = item.space?.id && `space:${item.space.id}`, remembered = known[name]?.archiveId && `space:${known[name].archiveId}`;
-  return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (archived[name] && name) || live || name;
+export const archivedItemKey = (item, known = knownWorkstreams(), archived = archivedWorkstreams(), byId = null) => {
+  const machine = item.space?.machine ?? item.machine ?? null, name = knownKey(machine, workstreamName(item)), id = item.space?.id;
+  const owner = id && (byId ? byId.get(knownKey(machine, id)) : Object.values(known).find(record => record?.spaceId === id && (record.machine ?? null) === machine));
+  const identity = owner ? knownKey(machine, owner.name) : name, record = owner ?? known[name];
+  const live = id && `space:${id}`, remembered = record?.archiveId && `space:${record.archiveId}`;
+  return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (archived[identity] && identity) || live || identity;
 };
 
 export function setArchived(key, archive, taskMachine = undefined) {

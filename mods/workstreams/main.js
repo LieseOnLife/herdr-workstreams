@@ -1668,6 +1668,10 @@ export default class Workstreams extends View {
     const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
     this.projectSpaces = new Map(orderedGroups.filter(group => !group.tasks).map(group => [projectLabel(group.name), mainItem(group)?.space ?? null]));
     const archived = archivedWorkstreams(), archiveItems = new Map(), archiveRoots = [], archiveProjects = new Set();
+    const archiveOwners = new Map();
+    if (Object.keys(archived).length) for (const record of Object.values(remembered)) {
+      if (record?.spaceId && typeof record.name === "string") archiveOwners.set(knownKey(record.machine, record.spaceId), record);
+    }
     for (const group of orderedGroups) {
       const projectKey = archivedProjectKey(group.name), projectArchived = !group.tasks && Boolean(archived[projectKey]);
       if (projectArchived) {
@@ -1676,7 +1680,7 @@ export default class Workstreams extends View {
       }
       for (const entry of orders.get(group)) {
         const inherited = entry.parent && archiveItems.get(entry.parent.item);
-        const itemKey = archivedItemKey(entry.item, remembered, archived);
+        const itemKey = archivedItemKey(entry.item, remembered, archived, archiveOwners);
         const key = projectArchived ? projectKey : inherited || (archived[itemKey] ? itemKey : null);
         if (!key) continue;
         archiveItems.set(entry.item, key);
@@ -1695,7 +1699,7 @@ export default class Workstreams extends View {
     for (const group of deletionGroups) {
       if (group.tasks) continue;
       const entries = orders.get(group) ?? treeOrder(group, unfolded), projectArchived = Boolean(archived[archivedProjectKey(group.name)]);
-      for (const { item, parent } of entries) if (projectArchived || (parent && archivedDeleteNodes.has(parent.item)) || archived[archivedItemKey(item, remembered, archived)]) archivedDeleteNodes.add(item);
+      for (const { item, parent } of entries) if (projectArchived || (parent && archivedDeleteNodes.has(parent.item)) || archived[archivedItemKey(item, remembered, archived, archiveOwners)]) archivedDeleteNodes.add(item);
       for (let index = entries.length - 1; index >= 0; index--) {
         const { item, parent } = entries[index], machine = item.space?.machine ?? item.machine ?? null;
         const identity = knownKey(machine, workstreamName(item)), layout = layoutByMachine.get(machine);

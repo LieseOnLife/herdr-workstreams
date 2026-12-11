@@ -3551,6 +3551,36 @@ test('archived workstream remains archived after external rename, closure and re
   assert.equal(JSON.parse(view.snapshot).workstreams.find(row => row.name === 'P: renamed').archived, true, 'a second archive survives closure too');
 });
 
+test('an external rename into an archived closed name preserves both archive identities', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: old', machine: null, tabs: [] }, { id: 'b', name: 'P: used', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  const context = { notify() {}, stop_propagation() {} }, render = () => renderFixture(view, state);
+  let root = render();
+  findElement(root, 'space-b').handlers.right({}, context);
+  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  render();
+  state.spaces = state.spaces.filter(space => space.id !== 'b');
+  render();
+  state.spaces.find(space => space.id === 'a').name = 'P: used';
+  root = render();
+  let rows = JSON.parse(view.snapshot).workstreams.filter(row => row.name === 'P: used');
+  assert.equal(rows.find(row => row.space === 'a').archived, false);
+  assert.equal(rows.find(row => row.space === null).archived, true);
+  findElement(root, 'space-a').handlers.right({}, context);
+  assert.equal(state.overlays.at(-1).props.archived, false);
+  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  root = render();
+  findElement(root, 'archive-group').handlers.on_click({}, cx);
+  root = render();
+  findElement(root, 'space-a').handlers.right({}, context);
+  assert.equal(state.overlays.at(-1).props.archived, true);
+  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  render();
+  rows = JSON.parse(view.snapshot).workstreams.filter(row => row.name === 'P: used');
+  assert.equal(rows.find(row => row.space === 'a').archived, false);
+  assert.equal(rows.find(row => row.space === null).archived, true);
+});
+
 test('search-revealed descendants remain reachable by sidebar navigation', () => {
   const { state, view, render } = statusFilterFixture();
   state.shared['workstreams.collapsed'] = ['space:parent'];
