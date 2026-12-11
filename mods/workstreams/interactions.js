@@ -42,21 +42,111 @@ export const knownWorkstreams = () => {
   const stored = shared("workstreams.known");
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
+const linkedNames = (space, saved = knownWorkstreams()) => [space.name, ...(saved[knownKey(space.machine, space.name)]?.noteNames ?? [])];
+const clearLinkedNames = space => {
+  const saved = knownWorkstreams(), key = knownKey(space.machine, space.name), record = saved[key];
+  if (!record?.noteNames) return;
+  const { noteNames: _, ...rest } = record;
+  setShared("workstreams.known", { ...saved, [key]: rest });
+};
+
 
 export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
 
 // Called once per sidebar snapshot, including derived nodes. Tasks are deliberately ephemeral.
 export function rememberWorkstreams(groups, blocked = new Set(), registryReady = true) {
-  const saved = knownWorkstreams(), suppressed = taskRoots(), seen = new Set(), live = new Map();
-  const ready = new Set(machines().filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
-  const listed = new Set(spaces().map(space => space.machine ?? null));
-  for (const group of groups) if (!group.tasks) for (const item of group.items) {
-    const key = knownKey(item.space.machine, item.space.name);
-    if (!live.has(key)) live.set(key, item.space.id);
+  const saved = knownWorkstreams(), suppressed = taskRoots(), seen = new Set(), live = new Map(), byId = new Map();
+  const all = spaces(), layouts = machines(), ready = new Set(layouts.filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
+  const listed = new Set(all.map(space => space.machine ?? null));
+  const localReady = ready.has(null) || !layouts.some(layout => layout.name == null);
+  for (const group of groups) for (const { space } of group.items) {
+    const machine = space.machine ?? null, key = knownKey(machine, space.name);
+    if (!live.has(key)) live.set(key, space.id);
+    if (machine === null ? localReady : ready.has(machine)) byId.set(knownKey(machine, space.id), space);
   }
+
+  // Find all direct moves first, then match spaceless descendants by their nearest renamed prefix.
+  const moves = new Map(), byProject = new Map();
+  for (const [key, record] of Object.entries(saved)) {
+    const space = typeof record?.name === "string" && typeof record.project === "string" && record.spaceId && byId.get(knownKey(record.machine, record.spaceId));
+    if (space && space.name !== record.name && !blocked.has(key) && !blocked.has(knownKey(record.machine, space.name))) {
+      const move = { record, name: space.name };
+      moves.set(key, move);
+      const projectKey = JSON.stringify([projectLabel(record.project), projectLabel(record.name)]);
+      byProject.set(projectKey, byProject.has(projectKey) ? null : { key, move });
+    }
+  }
+  for (const [key, record] of Object.entries(saved)) {
+    if (typeof record?.name !== "string" || typeof record.project !== "string" || moves.has(key) || blocked.has(key) || (record.spaceId && (byId.has(knownKey(record.machine, record.spaceId)) || !ready.has(record.machine ?? null) || (record.machine != null && !listed.has(record.machine))))) continue;
+    const separators = /:\s+/g;
+    let separator, parent;
+    while ((separator = separators.exec(record.name))) {
+      const prefix = record.name.slice(0, separator.index), sameKey = knownKey(record.machine, prefix);
+      const local = moves.get(sameKey), other = byProject.get(JSON.stringify([projectLabel(record.project), projectLabel(prefix)]));
+      const candidate = local && projectLabel(local.record.project) === projectLabel(record.project) ? { key: sameKey, move: local } : other;
+      const same = saved[sameKey];
+      if (candidate && (!same || candidate.key === sameKey || (!same.spaceId && !same.hadSpace))) parent = { ...candidate, index: separator.index };
+    }
+    if (parent) {
+      const name = parent.move.name + record.name.slice(parent.index);
+      if (!blocked.has(knownKey(record.machine, name))) moves.set(key, { record, name, parent: parent.key });
+    }
+  }
+  // A real destination cannot represent two identities. Propagate conflicts through moves in linear time.
+  const dependents = new Map(), destinations = new Map(), conflicts = [], deferred = new Set();
+  const depend = (key, child) => { if (!dependents.has(key)) dependents.set(key, []); dependents.get(key).push(child); };
+  for (const [key, move] of moves) {
+    const destination = knownKey(move.record.machine, move.name), occupied = saved[destination];
+    if (move.parent) depend(move.parent, key);
+    if (moves.has(destination)) depend(destination, key);
+    else if (occupied?.spaceId || occupied?.hadSpace) conflicts.push(key);
+    if (destinations.has(destination)) conflicts.push(key, destinations.get(destination));
+    else destinations.set(destination, key);
+  }
+  for (let index = 0; index < conflicts.length; index++) {
+    const key = conflicts[index], move = moves.get(key);
+    if (!move) continue;
+    moves.delete(key);
+    deferred.add(key);
+    deferred.add(knownKey(move.record.machine, move.name));
+    conflicts.push(...(dependents.get(key) ?? []));
+  }
+
   let next = saved, nextSuppressed = suppressed;
+  const rowMoves = new Map();
+  if (moves.size) {
+    next = { ...saved };
+    for (const key of moves.keys()) delete next[key];
+    for (const { record, name } of moves.values()) {
+      const destination = knownKey(record.machine, name);
+      const aliases = record.noteNames ?? [], matches = groups[0]?.matches;
+      const noteNames = !registryReady || matches?.has(record.name) ? [...new Set([...aliases, record.name])] : aliases;
+      next[destination] = { ...record, name, ...(noteNames.length ? { noteNames } : {}) };
+      const oldRow = workstreamKey({ name: record.name, group: record.project, machine: record.machine });
+      const newRow = workstreamKey({ name, group: record.project, machine: record.machine });
+      rowMoves.set(oldRow, newRow);
+    }
+    for (const stateKey of ["workstreams.collapsed", "workstreams.expanded", "workstreams.prsCollapsed"]) {
+      const value = shared(stateKey);
+      if (Array.isArray(value) && value.some(key => rowMoves.has(key))) setShared(stateKey, [...new Set(value.map(key => rowMoves.get(key) ?? key))]);
+    }
+    const filter = shared("workstreams.prsFilter");
+    if (filter?.workstream && rowMoves.has(filter.workstream)) setShared("workstreams.prsFilter", { ...filter, workstream: rowMoves.get(filter.workstream) });
+    const placements = shared("workstreams.prs");
+    if (placements && typeof placements === "object") {
+      let updated = placements;
+      for (const [key, placement] of Object.entries(placements)) {
+        const workstream = placement?.workstream, move = workstream && moves.get(knownKey(workstream.machine, workstream.name));
+        const target = rowMoves.get(placement?.space);
+        if (!move && !target) continue;
+        if (updated === placements) updated = { ...placements };
+        updated[key] = { ...placement, ...(target ? { space: target } : {}), ...(move ? { workstream: { ...workstream, name: move.name } } : {}) };
+      }
+      if (updated !== placements) setShared("workstreams.prs", updated);
+    }
+  }
   for (const group of groups) for (const { key } of group.mergedKnownKeys ?? []) {
-    if (blocked.has(key) || !saved[key]) continue;
+    if (blocked.has(key) || deferred.has(key) || !next[key] || next[key] !== saved[key]) continue;
     if (next === saved) next = { ...saved };
     delete next[key];
   }
@@ -70,18 +160,33 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
         if (nextSuppressed === suppressed) nextSuppressed = { ...suppressed };
         delete nextSuppressed[suppressedKey];
       }
-      if (!seen.has(key)) {
+      // The tree was built before the moves; do not recreate its old, spaceless nodes.
+      if (!seen.has(key) && (item.space || !moves.has(key))) {
         seen.add(key);
-        const existing = saved[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
+        const existing = next[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
         const hadSpace = Boolean(existing?.hadSpace || existing?.spaceId || spaceId);
-        if (!blocked.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace)) {
+        if (!blocked.has(key) && !deferred.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace)) {
           if (next === saved) next = { ...saved };
-          next[key] = { name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
+          next[key] = { ...existing, name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
+          if (!spaceId) delete next[key].spaceId;
         }
       }
       for (const child of node.children) visit(child);
     };
     for (const node of spaceTree(group)) visit(node);
+  }
+  // Only real or still-blocked records can keep a derived ancestor alive.
+  const ancestors = new Set();
+  for (const [key, record] of Object.entries(next)) if (typeof record?.name === "string" && typeof record.project === "string" && (record.hadSpace || record.spaceId || blocked.has(key))) {
+    const separators = /:\s+/g;
+    let separator;
+    while ((separator = separators.exec(record.name))) ancestors.add(JSON.stringify([projectLabel(record.project), projectLabel(record.name.slice(0, separator.index))]));
+  }
+  for (const [key, record] of Object.entries(next)) {
+    if (typeof record?.name === "string" && typeof record.project === "string" && !record.hadSpace && !record.spaceId && !blocked.has(key) && !deferred.has(key) && !ancestors.has(JSON.stringify([projectLabel(record.project), projectLabel(record.name)]))) {
+      if (next === saved) next = { ...saved };
+      delete next[key];
+    }
   }
   if (nextSuppressed !== suppressed) setShared("workstreams.taskRoots", nextSuppressed);
   if (next !== saved) setShared("workstreams.known", next);
@@ -122,8 +227,8 @@ function moveKnown(node, name, project, cascade = true, prefix = workstreamName(
     }
     if (record) {
       delete next[oldKey];
-      const { tentative, ...rest } = record;
-      changes.push({ oldKey, record: { ...rest, ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
+      const { tentative, noteNames, ...rest } = record;
+      changes.push({ oldKey, record: { ...rest, ...(noteNames && original === renamed ? { noteNames } : {}), ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
     }
     if (cascade) for (const child of current.children) visit(child);
   };
@@ -223,8 +328,9 @@ function projectSelection(name, notes) {
     return items;
   };
   const members = collect(group), aliases = (group?.mergedKnownKeys ?? []).map(entry => entry.key);
-  const others = new Set(groups.filter(item => item !== group).flatMap(item => collect(item).map(workstreamName)));
-  return { members, aliases, note, names: [...new Set(members.map(workstreamName))].filter(item => !others.has(item)) };
+  const namesFor = item => linkedNames({ name: workstreamName(item), machine: item.space?.machine ?? item.machine }, saved);
+  const others = new Set(groups.filter(item => item !== group).flatMap(item => collect(item).flatMap(namesFor)));
+  return { members, aliases, note, names: [...new Set(members.flatMap(namesFor))].filter(item => !others.has(item)) };
 }
 
 export async function deleteProject(name, dirs, notes = [], permit = null) {
@@ -552,13 +658,13 @@ function spacelessRenames(node, name, prefix) {
   const visit = current => {
     if (!current.item.space) {
       const original = workstreamName(current.item);
-      if (current === node) changes.push({ space: { name: original }, name });
+      if (current === node) changes.push({ space: { name: original, machine: current.item.machine }, name });
       else {
         const separators = /:\s+/g;
         let separator;
         while ((separator = separators.exec(original))) {
           if (prefixes.has(projectLabel(original.slice(0, separator.index)))) {
-            changes.push({ space: { name: original }, name: name + original.slice(separator.index) });
+            changes.push({ space: { name: original, machine: current.item.machine }, name: name + original.slice(separator.index) });
             break;
           }
         }
@@ -607,7 +713,8 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   setShared("workstreams.renaming", { ...pending, [requestKey]: request });
   let completed = false, startedCommands = false;
   try {
-    const noteChanges = node && cascade ? [...changes, ...spacelessRenames(node, name, prefix)] : changes;
+    const changesWithNotes = node && cascade ? [...changes, ...spacelessRenames(node, name, prefix)] : changes;
+    const noteChanges = changesWithNotes.flatMap(change => linkedNames(change.space).map(oldName => ({ ...change, space: { ...change.space, name: oldName } })));
     const paths = new Set(await matchedNotes(dirs, [...noteChanges.map(change => change.space.name), ...(linkTo ? [name] : [])], alive));
     for (const note of prefixNotes) paths.add(note.path);
     if (linkTo) paths.add(linkTo);
@@ -622,7 +729,7 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
             if (note?.spaces.includes(change.space.name)) updated = editSpaces(updated, { from: change.space.name, to: change.name });
           }
           if (linkTo) {
-            updated = editSpaces(updated, { remove: space.name });
+            for (const oldName of linkedNames(space)) updated = editSpaces(updated, { remove: oldName });
             updated = editSpaces(updated, path === linkTo ? { add: name } : { remove: name });
           }
           const expected = prefixNotes.find(item => item.path === path);
@@ -681,30 +788,37 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
 
 export async function linkWorkstream(space, selected, dirs, alive = active, notes = []) {
   requireSpace(space, notes);
-  const paths = await matchedNotes(dirs, [space.name], alive);
+  const names = linkedNames(space), paths = await matchedNotes(dirs, names, alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
-    for (const path of paths) if (path !== selected) {
-      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { remove: space.name }) : text, journal, alive);
+    for (const path of new Set([...paths, selected])) {
+      await updateNote(path, text => {
+        for (const name of names) if (path !== selected || name !== space.name) text = editSpaces(text, { remove: name });
+        return path === selected ? editSpaces(text, { add: space.name }) : text;
+      }, journal, alive);
       ensureActive(alive);
     }
-    await updateNote(selected, text => editSpaces(text, { add: space.name }), journal, alive);
     requireSpace(space, notes);
     ensureActive(alive);
   });
+  clearLinkedNames(space);
 }
 
 export async function unlinkWorkstream(space, dirs, alive = active, notes = []) {
   requireSpace(space, notes);
-  const paths = await matchedNotes(dirs, [space.name], alive);
+  const names = linkedNames(space), paths = await matchedNotes(dirs, names, alive);
   ensureActive(alive);
   await transaction(alive, async journal => {
     for (const path of paths) {
-      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { remove: space.name }) : text, journal, alive);
+      await updateNote(path, text => {
+        for (const name of names) text = editSpaces(text, { remove: name });
+        return text;
+      }, journal, alive);
     }
     requireSpace(space, notes);
     ensureActive(alive);
   });
+  clearLinkedNames(space);
 }
 
 export async function renameAndLinkWorkstream(space, name, selected, dirs, alive = active, notes = []) {
