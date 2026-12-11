@@ -223,6 +223,7 @@ export default class Workstreams extends View {
       if (Date.now() - this.deleteAt >= 2000) this.startDeleteRequests(cx);
       this.flushSnapshot(cx);
       this.flushPrEvents();
+      this.pruneArchivedTasks();
       for (const request of this.promoting.values()) if (request.expires <= Date.now()) { cx.notify(); break; }
       if (visible && this.registryDue && Date.now() >= this.registryDue) this.scanRegistry(cx);
     });
@@ -667,6 +668,26 @@ export default class Workstreams extends View {
     });
   }
 
+  // Loose tasks are not remembered after their space closes; keep offline tasks until their machine returns.
+  pruneArchivedTasks() {
+    const archived = archivedWorkstreams(), tasks = Object.entries(archived).filter(([key, value]) => key.startsWith("space:") && value?.task);
+    if (!tasks.length) return;
+    const all = spaces(), live = new Set(all.map(space => space.id)), listed = new Set(all.map(space => space.machine ?? null));
+    const remembered = new Set();
+    for (const record of Object.values(knownWorkstreams())) {
+      if (record?.spaceId) remembered.add(record.spaceId);
+      if (record?.archiveId) remembered.add(record.archiveId);
+    }
+    const layouts = machines(), ready = new Set(layouts.filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
+    if (!layouts.some(machine => machine.name == null)) ready.add(null);
+    let next = archived;
+    for (const [key, value] of tasks) if (!live.has(key.slice(6)) && !remembered.has(key.slice(6)) && ready.has(value.machine ?? null) && (value.machine == null || listed.has(value.machine))) {
+      if (next === archived) next = { ...archived };
+      delete next[key];
+    }
+    if (next !== archived) setShared("workstreams.archived", next);
+  }
+
   // Observations are assembled during rendering, but persisted and announced by the timer.
   flushPrEvents() {
     const observations = this.prObservations;
@@ -674,24 +695,39 @@ export default class Workstreams extends View {
     this.prObservations = null;
     const saved = shared("workstreams.prEvents"), stored = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
     let next = stored;
-    const announcements = [];
     for (const [key, observation] of observations) {
-      const previous = stored[key], current = { ...(previous ?? {}), ...observation.state };
+      const previous = stored[key], current = { ...(previous ?? {}), ...observation.state }, events = [];
       if (previous) {
-        const events = [];
-        if (current.threads != null && previous.threads != null && current.threads > previous.threads) events.push(`${current.threads} review ${current.threads === 1 ? "thread" : "threads"} to answer`);
-        if (current.red && previous.red === false) events.push("Checks failed");
-        if (current.approved && previous.approved === false) events.push("Approved");
-        if (current.merged && previous.merged === false) events.push("Merged");
-        for (const event of events) announcements.push({ title: `${observation.repo} #${observation.number}: ${event}`, body: observation.title ?? "", level: "info", action: observation.action });
+        const add = (type, text, detail = null) => events.push({ type, detail, notification: { title: `${observation.repo} #${observation.number}: ${text}`, body: observation.title ?? "", level: "info", action: observation.action } });
+        if (current.threads != null && previous.threads != null && current.threads > previous.threads) add("threads", `${current.threads} review ${current.threads === 1 ? "thread" : "threads"} to answer`, current.threads);
+        if (Array.isArray(observation.state.failing)) {
+          const prior = new Set(previous.failing ?? []);
+          const failing = previous.failing || previous.red === false ? current.failing.filter(name => !prior.has(name)) : [];
+          if (failing.length) add("checks", "Checks failed", failing);
+        }
+        if (current.approved && previous.approved === false) add("approved", "Approved");
+        if (current.merged && previous.merged === false) add("merged", "Merged");
       }
       if (JSON.stringify(current) !== JSON.stringify(previous)) {
         if (next === stored) next = { ...stored };
         next[key] = current;
       }
+      if (this.nudging?.has(key) && events.length) {
+        this.pendingPrEvents ??= new Map();
+        this.pendingPrEvents.set(key, [...(this.pendingPrEvents.get(key) ?? []), ...events]);
+      } else this.announcePrEvents(key, events);
     }
     if (next !== stored) setShared("workstreams.prEvents", next);
-    for (const announcement of announcements) notify(announcement);
+  }
+
+  announcePrEvents(key, events) {
+    const nudge = this.announcedNudges?.get(key);
+    this.announcedNudges?.delete(key);
+    for (const event of events) {
+      if (event.type === "threads" && event.detail === nudge?.threads) continue;
+      if (event.type === "checks" && event.detail.every(name => nudge?.failing.has(name))) continue;
+      notify(event.notification);
+    }
   }
 
   // Studio's owner wake: when an open PR of mine gets a newly failed check, more review threads to
@@ -745,12 +781,17 @@ export default class Workstreams extends View {
             if (result.code !== 0) return;
             const latest = shared("workstreams.nudges");
             setShared("workstreams.nudges", { ...(latest && typeof latest === "object" && !Array.isArray(latest) ? latest : {}), [key]: { ...current, sent: [...sent, Date.now()] } });
+            this.announcedNudges ??= new Map();
+            const previousFailures = new Set(previous?.failing ?? []);
+            this.announcedNudges.set(key, { threads: current.threads > (previous?.threads ?? 0) ? current.threads : null, failing: new Set(current.failing.filter(name => !previousFailures.has(name))) });
             notify({ title: `Told ${stripTitleTag(agent.label)} about #${pr.number}`, body: fresh.join("; "), level: "info", action: { name: "agent.focus", args: { terminal: agent.address } } });
           } catch { /* The core is unreachable: try again after NUDGE_RETRY. */ }
           finally {
             // A send can wait on a person's draft for a minute; back off from when it ended.
             this.nudgeTried.set(key, Date.now());
             this.nudging.delete(key);
+            const pending = this.pendingPrEvents?.get(key);
+            if (pending) { this.pendingPrEvents.delete(key); this.announcePrEvents(key, pending); }
             cx.notify();
           }
         });
@@ -1182,7 +1223,7 @@ export default class Workstreams extends View {
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
   // Clicking a folded row's title opens it; leaving it changes nothing.
-  spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0, dimmed = false, doneHint = false) {
+  spaceRow(entry, group, project, state, t, foldable = entry.children.length > 0, dimmed = false) {
     const { item, depth, closed } = entry, space = workstreamTarget(item);
     const top = depth === 0, key = top && !group.tasks ? projectLabel(group.name) : workstreamKey(item);
     const label = top ? (group.tasks ? space.name : group.name) : item.label;
@@ -1206,9 +1247,6 @@ export default class Workstreams extends View {
           .text_size(10.5).font_bold().text_color("#ffffff").child([...label][0]?.toUpperCase() ?? "?"));
       })
       .child(div().flex_1().min_w(0).truncate().child(emoji ? label.slice(emoji.length).trimStart() : label))
-      .when(doneHint, el => el.child(div().id(`archive-done-${rowId(item)}`).flex_none().text_size(12).cursor_pointer()
-        .tooltip("All PRs merged — archive?").on_mouse_down("left", (_event, cx) => cx.stop_propagation())
-        .on_click((_event, cx) => { cx.stop_propagation(); setArchived(archivedItemKey(item), true); cx.notify(); }).child("✅")))
       .child(this.status(t, state));
     return this.dropTarget(this.spaceControls(row, entry, group, top && !group.tasks ? project : null, label),
       { key: workstreamKey(item), space, entry, group: group.tasks ? space.name : group.name, project, top: top ? this.topBlock(group, space) : null });
@@ -1316,12 +1354,11 @@ export default class Workstreams extends View {
             const merged = pr.state === "MERGED" || Boolean(pr.mergedAt), state = { merged };
             if (!merged && pr.state === "OPEN") {
               if (listed.has(pr.number) ? Object.hasOwn(data?.threads ?? {}, pr.number) : cached?.threads != null) state.threads = count;
-              if (Object.hasOwn(pr, "statusCheckRollup")) state.red = Boolean(pullProblems(pr, 0)?.failing.length);
+              if (Object.hasOwn(pr, "statusCheckRollup")) state.failing = pullProblems(pr, 0)?.failing ?? [];
               if (Object.hasOwn(pr, "reviewDecision")) state.approved = pr.reviewDecision === "APPROVED";
             }
-            const target = item?.space;
-            const action = target ? { name: "space.select", args: { id: target.id } }
-              : { name: "space.new", args: { name: item?.name ?? project?.name, machine: item?.machine ?? "" } };
+            const target = item?.space ?? (!item?.name && project ? this.projectSpaces?.get(projectLabel(project.name)) : null);
+            const action = { name: "workstreams.open-pr-target", args: { id: target?.id ?? null, name: target?.name ?? item?.name ?? project?.name, machine: target?.machine ?? item?.machine ?? null } };
             this.prObservations.set(pull, { repo: info.repo, number: pr.number, title: pr.title, action, state });
           }
         }
@@ -1628,6 +1665,7 @@ export default class Workstreams extends View {
     }
     const orderedGroups = sortGroups(groups.flatMap(group => group.tasks ? group.items.map(item => ({ ...group, items: [item] })) : [group]), ss);
     const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
+    this.projectSpaces = new Map(orderedGroups.filter(group => !group.tasks).map(group => [projectLabel(group.name), mainItem(group)?.space ?? null]));
     const archived = archivedWorkstreams(), archiveItems = new Map(), archiveRoots = [], archiveProjects = new Set();
     for (const group of orderedGroups) {
       const projectKey = archivedProjectKey(group.name), projectArchived = !group.tasks && Boolean(archived[projectKey]);
@@ -1637,7 +1675,8 @@ export default class Workstreams extends View {
       }
       for (const entry of orders.get(group)) {
         const inherited = entry.parent && archiveItems.get(entry.parent.item);
-        const key = projectArchived ? projectKey : inherited || (archived[archivedItemKey(entry.item)] ? archivedItemKey(entry.item) : null);
+        const itemKey = archivedItemKey(entry.item, remembered, archived);
+        const key = projectArchived ? projectKey : inherited || (archived[itemKey] ? itemKey : null);
         if (!key) continue;
         archiveItems.set(entry.item, key);
         if (!inherited && (!projectArchived || entry.depth === 0)) archiveRoots.push({ group, entry });
@@ -1768,6 +1807,7 @@ export default class Workstreams extends View {
       // See PRs: a project filter keeps the whole group; a space filter keeps that space and what's nested under it.
       const groupShown = !filter || (Boolean(filter.project) && !group.tasks && projectLabel(group.name) === projectLabel(filter.project));
       let listed = false, filterDepth = null;
+      const hintData = new Map(), hintRows = new Map(), hintChildren = new Map();
       if (project && !main) {
         // Projects draws no PRs but still owns the badge and nudges, so every row refreshes.
         const closed = folded.has(projectLabel(group.name)), fresh = visible;
@@ -1814,6 +1854,7 @@ export default class Workstreams extends View {
         if (after === workstreamKey(item) && !hidden && rowShown) pending = depth;
         const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed && rowShown, !prsTab && !rail && !hidden && !closed && rowShown, depth, tickets);
         const members = bySpace.get(item.space?.id) ?? [], shells = shellsBySpace.get(item.space?.id) ?? [];
+        if (!prsTab && !rail) hintData.set(item, { pulls: pulls.length + projectPulls.length, merged: pulls.every(pr => pr.state === "✅") && projectPulls.every(pr => pr.state === "✅"), busy: item.offline || members.some(agent => ["working", "blocked", "urgent"].includes(agent.status)) });
         const rowStatus = project && depth === 0 ? groupStatuses.get(group)
           : !item.space || !item.space.tabs?.length || (closed && entry.children.length) ? rollups.get(item)?.subtree ?? null : rollups.get(item)?.own ?? null;
         snapshot.workstreams.push({
@@ -1829,7 +1870,7 @@ export default class Workstreams extends View {
           shells: shells.map(pane => ({ address: pane.terminal, label: pane.name || terminalByAddress.get(pane.terminal)?.name || pane.title || pane.terminal })),
           pulls, tickets,
         });
-        if (item.space) order.push({ id: item.space.id, hidden: hidden || (!prsTab && !rowShown) });
+        if (item.space) order.push({ id: item.space.id, hidden: (hidden && (prsTab || !query)) || (!prsTab && !rowShown) });
         if (prsTab) {
           // Herdr's agent order is the Projects order, whichever tab is showing.
           if (!hidden) displayed.push(...members.map(agent => agent.address));
@@ -1892,9 +1933,9 @@ export default class Workstreams extends View {
         }
         const solo = members.length === 1 ? members[0] : null;
         const foldable = entry.children.length > 0 || members.length > 1 || shells.length > 0 || tickets.length > 0;
-        const doneHint = !item.offline && pulls.length > 0 && pulls.every(pr => pr.state === "✅")
-          && !members.some(agent => ["working", "blocked", "urgent"].includes(agent.status));
-        rows.push(this.spaceRow(entry, group, project, state, t, foldable, filterActive && !statusMatches.get(item), doneHint));
+        const row = this.spaceRow(entry, group, project, state, t, foldable, filterActive && !statusMatches.get(item));
+        hintRows.set(item, row);
+        rows.push(row);
         const terminalRow = (row, address) => {
           rows.push(row);
           visibleDropTargets.add(`terminal:${address}`);
@@ -1939,6 +1980,19 @@ export default class Workstreams extends View {
         }
         if (more) rows.push(moreRow());
         rows.push(...ticketRows);
+      }
+      // Each hint covers exactly the subtree that archiving this row would hide.
+      if (!prsTab && !rail) for (let index = entries.length - 1; index >= 0; index--) {
+        const entry = entries[index], item = entry.item, own = hintData.get(item), child = hintChildren.get(item);
+        const summary = { pulls: own.pulls + (child?.pulls ?? 0), merged: own.merged && (child?.merged ?? true), busy: own.busy || Boolean(child?.busy) };
+        const row = hintRows.get(item);
+        if (row && summary.pulls && summary.merged && !summary.busy) row.child(div().id(`archive-done-${rowId(item)}`).flex_none().text_size(12).cursor_pointer()
+          .tooltip("All PRs merged — archive?").on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+          .on_click((_event, cx) => { cx.stop_propagation(); setArchived(archivedItemKey(item), true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined); cx.notify(); }).child("✅"));
+        if (entry.parent) {
+          const previous = hintChildren.get(entry.parent.item);
+          hintChildren.set(entry.parent.item, { pulls: (previous?.pulls ?? 0) + summary.pulls, merged: (previous?.merged ?? true) && summary.merged, busy: Boolean(previous?.busy || summary.busy) });
+        }
       }
       flush();
       if (prsTab && listed) {

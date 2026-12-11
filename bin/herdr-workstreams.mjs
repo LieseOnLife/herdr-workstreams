@@ -147,12 +147,12 @@ export function needs(snapshot, machine) {
     seen.add(key); pulls.push({ ...pr, workstream, project, machine: host });
   };
   for (const item of snapshot.workstreams) {
-    if (machine !== undefined && item.machine !== machine) continue;
+    if (item.archived || (machine !== undefined && item.machine !== machine)) continue;
     for (const agent of item.agents) if (["urgent", "blocked", "checked"].includes(agent.status)) agents.push({ name: agent.label, workstream: item.name, machine: item.machine, status: agent.status, glance: agent.glance, address: agent.address });
     for (const pr of item.pulls) addPull(pr, item.name, item.project, item.machine);
   }
   if (machine === undefined) {
-    for (const project of snapshot.projects) for (const pr of project.pulls) addPull(pr, null, project.name, null);
+    for (const project of snapshot.projects) if (!project.archived) for (const pr of project.pulls) addPull(pr, null, project.name, null);
     for (const pr of snapshot.unfiledPulls ?? []) addPull(pr, null, null, null);
   }
   return { agents, pulls };

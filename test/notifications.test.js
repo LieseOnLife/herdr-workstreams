@@ -34,6 +34,7 @@ const modules = {
     export const props = () => s().props, checking = () => false;
     export const shared = key => s().shared[key], setShared = (key, value) => { s().shared[key] = value; };
     export const run = (name, args) => s().commands.push({name, args});
+    export const notify = value => s().notifications.push(value);
     export const closeOverlay = id => s().closed.push(id);
     export const theme = () => ({ blocked: 'pink', working: 'orange', done: 'green', accent: 'blue', muted: 'muted', dim: 'dim', background: 'background', foreground: 'foreground', hover: 'hover', selected: 'selected', popover: 'popover' });
     export const layout = () => s().layout, window = () => s().window;
@@ -56,7 +57,7 @@ function fixture() {
   delete globalThis[Symbol.for('workstreams.toast.session')];
   globalThis.window = { viewport_size: () => ({ width: 1200, height: 800 }) };
   const state = globalThis.__notificationsTest = {
-    props: {}, shared: {}, commands: [], closed: [], overlays: [], every: [], zoom: 1, agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
+    props: {}, shared: {}, commands: [], notifications: [], closed: [], overlays: [], every: [], zoom: 1, agents: [], panes: [], spaces: [], terminals: [], failOpen: true, window: { visible: true, active: true },
     layout: { id: 'panel', children: [{ id: 'panel-body', type: 'stack', active: 'notifications', children: [{ id: 'files' }, { id: 'notifications' }] }] },
   };
   const tasks = [];
@@ -730,4 +731,27 @@ test('Unread groups its filtered history once and reuses it on renders', t => {
   view.render(cx);
   assert.equal(grouped, 500);
   assert.equal(list.renderRows({ start: 1, end: 7 }).length, 6);
+});
+
+test('PR toast and history resolve renamed or reopened spaces when clicked and never create replacements', () => {
+  const { state, cx } = fixture();
+  const action = { name: 'workstreams.open-pr-target', args: { id: 'old', name: 'P: task', machine: null } };
+  state.spaces = [{ id: 'old', name: 'P: renamed', machine: null }];
+  const view = toast(state, { action });
+  view.render(cx).handlers.on_click();
+  assert.deepEqual(state.commands.pop(), { name: 'space.select', args: { id: 'old' } });
+  state.spaces = [{ id: 'new', name: 'P: task', machine: null }];
+  const history = panel(state, cx);
+  history.select(`notification:${state.shared[KEY][0].id}`);
+  assert.deepEqual(state.commands.pop(), { name: 'space.select', args: { id: 'new' } });
+  state.spaces = [];
+  history.select(`notification:${state.shared[KEY][0].id}`);
+  assert.equal(state.commands.length, 0);
+  assert.match(state.notifications.at(-1).title, /no longer available/);
+  state.props = { overlay: 'toast-1', action };
+  const count = state.notifications.length;
+  view.render(cx).handlers.on_click();
+  assert.equal(state.commands.length, 0);
+  assert.equal(state.notifications.length, count + 1);
+  assert.match(state.notifications.at(-1).title, /no longer available/);
 });

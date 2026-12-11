@@ -229,8 +229,8 @@ test('needs, notifications and tidy use snapshot data without changing it', () =
     { ...base, name: 'P: merged', space: null, hadSpace: true, pulls: [{ repo: 'a/b', number: 2, state: '✅' }] },
     { ...base, name: 'P: remote', space: null, machine: 'ws', hadSpace: false },
     { ...base, name: 'P: offline', space: null, machine: 'ws', offline: true, hadSpace: true, closedAt: 1 },
-    { ...base, name: 'P: archived', space: null, archived: true, hadSpace: true, closedAt: 1 },
-  ], projects: [{ name: 'P', pulls: [], tickets: [] }, { name: 'Empty', pulls: [], tickets: [] }, { name: 'Archived', pulls: [], tickets: [], archived: true }],
+    { ...base, name: 'P: archived', space: null, archived: true, hadSpace: true, closedAt: 1, agents: [{ address: 'hidden', label: 'Hidden', status: 'blocked' }], pulls: [{ repo: 'a/b', number: 4, needsYou: true }] },
+  ], projects: [{ name: 'P', pulls: [], tickets: [] }, { name: 'Empty', pulls: [], tickets: [] }, { name: 'Archived', pulls: [{ repo: 'a/b', number: 5, needsYou: true }], tickets: [], archived: true }],
   notifications: [{ title: 'old', body: 'one', details: null, at: 1, read: false }, { title: 'new', body: 'two', details: { name: 'Lead' }, at: 2, read: false }, { title: 'read', body: '', details: null, at: 3, read: true }],
   unfiledPulls: [{ repo: 'a/b', number: 3, state: '✍️', url: 'https://github.com/a/b/pull/3', needsYou: true }] };
   writeFileSync(path, JSON.stringify(data));

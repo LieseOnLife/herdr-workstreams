@@ -101,11 +101,15 @@ export const archivedWorkstreams = () => {
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
 export const archivedProjectKey = name => knownKey("\u0000project", projectLabel(name));
-export const archivedItemKey = item => knownKey(item.space?.machine ?? item.machine ?? null, workstreamName(item));
+export const archivedItemKey = (item, known = knownWorkstreams(), archived = archivedWorkstreams()) => {
+  const name = knownKey(item.space?.machine ?? item.machine ?? null, workstreamName(item));
+  const live = item.space?.id && `space:${item.space.id}`, remembered = known[name]?.archiveId && `space:${known[name].archiveId}`;
+  return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (archived[name] && name) || live || name;
+};
 
-export function setArchived(key, archive) {
+export function setArchived(key, archive, taskMachine = undefined) {
   const saved = archivedWorkstreams(), next = { ...saved };
-  if (archive) next[key] = true; else delete next[key];
+  if (archive) next[key] = taskMachine === undefined ? true : { task: true, machine: taskMachine }; else delete next[key];
   setShared("workstreams.archived", next);
 }
 
@@ -113,7 +117,7 @@ export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
 
 // Called once per sidebar snapshot, including derived nodes. Tasks are deliberately ephemeral.
 export function rememberWorkstreams(groups, blocked = new Set(), registryReady = true) {
-  const saved = knownWorkstreams(), suppressed = taskRoots(), seen = new Set(), live = new Map(), byId = new Map();
+  const saved = knownWorkstreams(), suppressed = taskRoots(), archived = archivedWorkstreams(), seen = new Set(), live = new Map(), byId = new Map();
   const all = spaces(), layouts = machines(), ready = new Set(layouts.filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
   const listed = new Set(all.map(space => space.machine ?? null));
   const localReady = ready.has(null) || !layouts.some(layout => layout.name == null);
@@ -238,8 +242,10 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
         const closedAt = !spaceId && hadSpace ? existing?.closedAt ?? Date.now() : undefined;
         if (!blocked.has(key) && !deferred.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace || existing.closedAt !== closedAt)) {
           if (next === saved) next = { ...saved };
-          const { spaceId: _spaceId, closedAt: _closedAt, ...rest } = existing ?? {};
-          next[key] = { ...rest, name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...(closedAt !== undefined ? { closedAt } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
+          const { spaceId: _spaceId, closedAt: _closedAt, archiveId: _archiveId, ...rest } = existing ?? {};
+          const archiveId = (existing?.archiveId && archived[`space:${existing.archiveId}`] ? existing.archiveId : undefined)
+            ?? (existing?.spaceId && archived[`space:${existing.spaceId}`] ? existing.spaceId : undefined);
+          next[key] = { ...rest, name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(archiveId ? { archiveId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...(closedAt !== undefined ? { closedAt } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
         }
       }
       for (const child of node.children) visit(child);
@@ -376,7 +382,12 @@ function forgetMembers(members, aliases, saved = knownWorkstreams()) {
   for (const item of members) delete next[knownKey(item.space?.machine ?? item.machine, workstreamName(item))];
   const archived = archivedWorkstreams(), remaining = { ...archived };
   for (const key of aliases) delete remaining[key];
-  for (const item of members) delete remaining[archivedItemKey(item)];
+  for (const item of members) {
+    const key = knownKey(item.space?.machine ?? item.machine, workstreamName(item));
+    delete remaining[key];
+    if (item.space?.id) delete remaining[`space:${item.space.id}`];
+    if (saved[key]?.archiveId) delete remaining[`space:${saved[key].archiveId}`];
+  }
   if (Object.keys(remaining).length !== Object.keys(archived).length) setShared("workstreams.archived", remaining);
   setShared("workstreams.known", next);
 }
@@ -1271,7 +1282,7 @@ export class WorkstreamDialog {
 
   choose(action, cx) {
     if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
-    if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived); this.close(); return; }
+    if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined); this.close(); return; }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }
