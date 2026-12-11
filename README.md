@@ -62,7 +62,7 @@ Herdr only marks an agent as waiting while a question form is open. Agents that 
 - starts with `❓`: its last reply ended on a question or listed asks for you, e.g. `❓ Should guest checkout keep the old flow?` or `❓ 2 asks: …`
 - starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
-Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
+Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small [publishers](publishers/README.md) for OMP, pi, Claude Code and Codex. Other agents show Herdr's own status.
 
 A glance that starts with `🚨` or `❗`, or says `needs you now` (e.g. `🚨 urgent: prod creds expire in 10 min`), is **needs you now**: red, above needs you in every rollup, and it posts its own toast once per line, which opens the agent when clicked.
 
@@ -132,6 +132,8 @@ herdr-app check ~/.config/herdr-app/mods/agent-link
 ```
 
 The installer copies the seven mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
+
+Run `./install.sh --publishers` to also link the optional agent glance publishers, or add `--dry-run` to preview without writing. An identical existing copy becomes a link; different files and links are left alone. See [publisher setup](publishers/README.md) for each agent and its hook settings.
 
 To use them, clone Herdr's `main` layout (0.1.19 or later) and make these edits:
 - replace the `spaces` and `agents` blocks in `sidebar-lists` with one block whose content is `{ "mod": "workstreams" }`
