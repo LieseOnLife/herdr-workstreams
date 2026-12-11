@@ -3401,7 +3401,8 @@ test('snapshot carries notifications, closed workstreams and note-only empty pro
   assert.equal(row.hadSpace, true);
   assert.ok(Number.isFinite(row.closedAt));
   assert.equal(snapshot.notifications[0].details.name, 'Lead');
-  assert.ok(snapshot.projects.some(project => project.name === 'Empty'));
+  assert.ok(snapshot.projects.some(project => project.name === 'Empty' && project.shown === false));
+  assert.ok(!tidy(snapshot).some(item => item.name === 'Empty'), 'tidy skips vault projects the sidebar does not show');
 });
 
 test('tidy excludes a closed parent with live remote or archived descendants', () => {

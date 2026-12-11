@@ -172,7 +172,7 @@ export function tidy(snapshot, machine, now = Date.now()) {
     else if (item.tabs === 0 && item.pulls.length && item.pulls.every(pr => pr.state === "✅" || pr.state === "×")) reason = "No tabs and all PRs are merged or closed";
     if (reason && item.project) result.push({ name: item.name, machine: item.machine, reason, command: `herdr-workstreams delete ${shellQuote(item.name)}${item.machine ? ` --machine ${shellQuote(item.machine)}` : ""}` });
   }
-  if (machine === undefined) for (const project of snapshot.projects) if (!project.archived && !occupied.has(project.name) && !project.pulls.length && !project.hasLinkedPulls) result.push({ name: project.name, reason: "Empty project", command: `herdr-workstreams delete-project ${shellQuote(project.name)}` });
+  if (machine === undefined) for (const project of snapshot.projects) if (project.shown !== false && !project.archived && !occupied.has(project.name) && !project.pulls.length && !project.hasLinkedPulls) result.push({ name: project.name, reason: "Empty project", command: `herdr-workstreams delete-project ${shellQuote(project.name)}` });
   return result;
 }
 

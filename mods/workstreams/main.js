@@ -2098,7 +2098,8 @@ export default class Workstreams extends View {
     if (this.registryReady) {
       const projectNames = new Set(snapshot.projects.map(project => projectLabel(project.name)));
       for (const note of this.notes) if (note.type === "project-index" && !projectNames.has(projectLabel(note.file))) {
-        snapshot.projects.push({ name: note.file, note: note.path, pulls: [], tickets: [], hasLinkedPulls: Boolean(linkedPulls(note).length), archived: Boolean(archived[archivedProjectKey(note.file)]) });
+        // Not drawn in the sidebar: listed so delete-project can reach note-only projects.
+        snapshot.projects.push({ name: note.file, note: note.path, pulls: [], tickets: [], hasLinkedPulls: Boolean(linkedPulls(note).length), archived: Boolean(archived[archivedProjectKey(note.file)]), shown: false });
         projectNames.add(projectLabel(note.file));
       }
     }
