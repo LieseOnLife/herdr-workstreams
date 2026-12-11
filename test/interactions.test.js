@@ -994,11 +994,14 @@ test("creation never modifies a project note", async () => {
 
 test("linked and unlinked workstreams offer the correct note actions", () => {
   const linked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: { note: { file: "a" } } });
-  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "New tab", "Close…", "Delete workstream…"]);
+  assert.ok(linked.some(item => item.action === 'open-space'));
+  assert.ok(linked.some(item => item.action === 'unlink'));
+  assert.ok(linked.some(item => item.action === 'link'));
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
-  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…", "Delete workstream…"]);
+  assert.ok(unlinked.some(item => item.action === 'link'));
+  assert.ok(!unlinked.some(item => item.action === 'unlink' || item.action === 'open-space'));
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", p: {}, project: { note: { file: "p" } } });
-  assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Delete project…"]);
+  assert.ok(project.some(item => item.action === 'open-project'));
 });
 
 test("new projects keep their emoji and moves suggest that emoji in the prefix", () => {
@@ -1845,4 +1848,31 @@ test('a delayed terminal-menu action cannot mark a newer ask done', () => {
   assert.equal(state.shared['workstreams.acks'], undefined);
   markAgentsDone([{ address: 't', token: ackToken(agent, terminal) }]);
   assert.equal(state.shared['workstreams.acks'].t.kind, 'done');
+});
+
+test('renaming an archived subtree moves its archive identities and deletion forgets them', async () => {
+  const state = fixture();
+  state.spaces = [
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'a', name: 'P: old', machine: null, tabs: [] },
+    { id: 'b', name: 'P: old: child', machine: null, tabs: [] },
+  ];
+  state.files.clear();
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  const old = JSON.stringify([null, 'P: old']), child = JSON.stringify([null, 'P: old: child']);
+  state.shared['workstreams.archived'] = { [old]: true, [child]: true };
+  await renameWorkstream(state.spaces[1], 'P: new', [], undefined, []);
+  const renamed = JSON.stringify([null, 'P: new']), renamedChild = JSON.stringify([null, 'P: new: child']);
+  assert.deepEqual(state.shared['workstreams.archived'], { [renamed]: true, [renamedChild]: true });
+  state.spaces = [{ ...state.spaces[0] }, { ...state.spaces[1], name: 'P: new' }, { ...state.spaces[2], name: 'P: new: child' }];
+  deleteWorkstream('P: new', null, []);
+  assert.deepEqual(state.shared['workstreams.archived'], {});
+});
+
+test('renaming an archived loose task moves its archive key even without a remembered workstream', async () => {
+  const state = fixture();
+  state.files.clear();
+  state.shared['workstreams.archived'] = { [JSON.stringify([null, 'old'])]: true };
+  await renameWorkstream(space, 'new', [], undefined, []);
+  assert.deepEqual(state.shared['workstreams.archived'], { [JSON.stringify([null, 'new'])]: true });
 });

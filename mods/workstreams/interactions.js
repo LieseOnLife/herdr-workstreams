@@ -96,6 +96,19 @@ const clearLinkedNames = space => {
 };
 
 
+export const archivedWorkstreams = () => {
+  const stored = shared("workstreams.archived");
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+};
+export const archivedProjectKey = name => knownKey("\u0000project", projectLabel(name));
+export const archivedItemKey = item => knownKey(item.space?.machine ?? item.machine ?? null, workstreamName(item));
+
+export function setArchived(key, archive) {
+  const saved = archivedWorkstreams(), next = { ...saved };
+  if (archive) next[key] = true; else delete next[key];
+  setShared("workstreams.archived", next);
+}
+
 export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
 
 // Called once per sidebar snapshot, including derived nodes. Tasks are deliberately ephemeral.
@@ -271,7 +284,7 @@ export function reconcileTentative(groups) {
 
 function moveKnown(node, name, project, cascade = true, prefix = workstreamName(node.item), apply = true) {
   const saved = knownWorkstreams(), next = { ...saved };
-  const changes = [], prefixes = new Set([prefix, workstreamName(node.item)].map(projectLabel));
+  const changes = [], archiveChanges = [], prefixes = new Set([prefix, workstreamName(node.item)].map(projectLabel));
   const visit = current => {
     const original = workstreamName(current.item), machine = current.item.space?.machine ?? current.item.machine ?? null;
     const oldKey = knownKey(machine, original), record = saved[oldKey];
@@ -282,6 +295,7 @@ function moveKnown(node, name, project, cascade = true, prefix = workstreamName(
       let separator;
       while ((separator = separators.exec(original))) if (prefixes.has(projectLabel(original.slice(0, separator.index)))) { renamed = name + original.slice(separator.index); break; }
     }
+    if (renamed !== original) archiveChanges.push({ oldKey, newKey: knownKey(machine, renamed) });
     if (record) {
       delete next[oldKey];
       const { tentative, noteNames, ...rest } = record;
@@ -295,7 +309,16 @@ function moveKnown(node, name, project, cascade = true, prefix = workstreamName(
     if (next[key]) throw new Error(`A workstream named ${change.record.name} already exists on this machine`);
     next[key] = change.record;
   }
-  if (apply && changes.length) setShared("workstreams.known", next);
+  if (apply) {
+    if (changes.length) setShared("workstreams.known", next);
+    const archived = archivedWorkstreams(), selected = archiveChanges.filter(change => archived[change.oldKey]);
+    if (selected.length) {
+      const moved = { ...archived };
+      for (const change of selected) delete moved[change.oldKey];
+      for (const change of selected) moved[change.newKey] = true;
+      setShared("workstreams.archived", moved);
+    }
+  }
   return changes.map(change => change.oldKey);
 }
 
@@ -350,6 +373,10 @@ function forgetMembers(members, aliases, saved = knownWorkstreams()) {
   const next = { ...saved };
   for (const key of aliases) delete next[key];
   for (const item of members) delete next[knownKey(item.space?.machine ?? item.machine, workstreamName(item))];
+  const archived = archivedWorkstreams(), remaining = { ...archived };
+  for (const key of aliases) delete remaining[key];
+  for (const item of members) delete remaining[archivedItemKey(item)];
+  if (Object.keys(remaining).length !== Object.keys(archived).length) setShared("workstreams.archived", remaining);
   setShared("workstreams.known", next);
 }
 
@@ -422,6 +449,7 @@ export async function deleteProject(name, dirs, notes = [], permit = null) {
   const placements = shared("workstreams.prs") ?? {}, label = projectLabel(name);
   const remaining = Object.fromEntries(Object.entries(placements).filter(([, item]) => typeof item?.project !== "string" || projectLabel(item.project) !== label));
   if (Object.keys(remaining).length !== Object.keys(placements).length) setShared("workstreams.prs", remaining);
+  if (archivedWorkstreams()[archivedProjectKey(name)]) setArchived(archivedProjectKey(name), false);
   return result;
 }
 
@@ -833,6 +861,14 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     });
     clearForeignNoteAliases(foreign);
     if (node) request.oldKeys = moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix);
+    if (main && !destination && !group.projectNote) {
+      const archived = archivedWorkstreams(), oldKey = archivedProjectKey(group.name), newKey = archivedProjectKey(name);
+      if (archived[oldKey] && oldKey !== newKey) {
+        const next = { ...archived, [newKey]: true };
+        delete next[oldKey];
+        setShared("workstreams.archived", next);
+      }
+    }
     completed = true;
   } finally {
     const current = shared("workstreams.renaming") ?? {};
@@ -1005,6 +1041,7 @@ export class WorkstreamDialog {
       ...(this.project.note
         ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
         : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }]),
+      { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" },
       { label: "Delete project…", action: "delete-project" },
     ];
     // Every space row gets the same menu; only a main row adds its project's note actions.
@@ -1023,6 +1060,7 @@ export class WorkstreamDialog {
         { label: "Unlink note", action: "unlink" },
       ] : [{ label: "Link to Obsidian note…", action: "link" }]),
       { label: "New tab", action: "new-tab" },
+      { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" },
       ...(!this.p.space?.withoutSpace ? [{ label: "Close…", action: "close" }] : []),
       ...(!this.p.isTask ? [{ label: "Delete workstream…", action: "delete" }] : []),
       ...(this.project && this.p.projectHeader ? [{ label: "Delete project…", action: "delete-project" }] : []),
@@ -1161,6 +1199,7 @@ export class WorkstreamDialog {
 
   choose(action, cx) {
     if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
+    if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived); this.close(); return; }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }
