@@ -17,6 +17,8 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 
 A workstream stays in the sidebar until you explicitly delete it, even after its last tab closes, its last child is deleted, or its machine goes offline. A workstream with no tabs can be folded or unfolded; right-click and choose **New tab** to open one there. An offline workstream shows `offline` until its machine is available again. Loose tasks without a project are not remembered. Moving a workstream to Tasks makes its space a loose task and forgets that workstream; its nested workstreams remain in their project. To move one without a space to Tasks, open a tab there first.
 
+Right-click a workstream or project and choose **Archive** to move it to the folded Archive group at the bottom of Projects. Its tabs keep running and its agents no longer count in the status chips. Right-click an archived row and choose **Unarchive** to put it back; you can still delete it there. A workstream with at least one PR, all merged, and no working or needs-you agents shows **✅**: click it to archive that workstream.
+
 **The PRs tab**, next to **Projects** at the top, is where pull requests live: each project, then each workstream, then one row per PR with its icon, stack position (`8.2`, or the PR number), title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). A workstream's PRs are its stack, found from its branches and its linked note. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96; click a count to see its PRs. Weekends don't count toward their age. Click a row to open the PR on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 
 Click a project, workstream or No workstream header to fold it; a folded header still shows its open PRs and `✍️ N` for the ones waiting on you. The PRs tab folds on its own, apart from Projects. Right-click a header for its space's menu, which starts with **Go to project** (or workstream, or task). The sidebar remembers which tab you picked. The rail has no tabs and always shows Projects.
@@ -54,6 +56,8 @@ The Dock badge counts the agents that need you (now or otherwise), but not check
 ## Filter by status
 
 In Projects, click the status chips under the tabs to show matching workstreams; select several to combine them, or **All** to clear the filter. Scroll the chip row sideways if it doesn't fit. **Needs you** includes urgent asks. Counts are online agents, not workstreams. Ancestors stay visible but dim when they don't match; folded rows can match their rollup. In a matching workstream, other agents and shells hide; click **N more** to show them. Offline workstreams don't match. The selection is remembered, including in the rail, and doesn't affect the PRs tab or `herdr-workstreams ls`.
+
+The search box below the chips filters workstreams by name as you type. It combines with the selected statuses and shows matching rows' ancestors dimmed. Click **×** or press Escape to clear it. Search is not remembered between sessions and doesn't take keyboard focus until clicked.
 
 ## Knowing when an agent needs you
 
@@ -113,6 +117,8 @@ Pickers, prompts and confirmations have **Cancel**; Escape closes them too. A ru
 ## Notifications
 
 The **Notifications** button beside Files and Changes keeps your last 1000 notifications. It shows the unread count in the needs-you color; opening it marks the visible rows read. Scroll to see older notifications, click one to jump to its source, or use **Mark all read**. Notifications for agents include their name, last glance and workstream, captured when the toast arrived. Hover over a glance to read it in full. Toasts stay visible for 10 seconds longer than Herdr's usual or requested timeout. Right-click a toast to close it without removing it from the list. Identical titles and bodies received within five seconds are combined.
+
+PR notifications report new unanswered review threads, failing checks, approvals and merges. The first observation of each PR is silent; the sidebar remembers what it has seen across restarts. Click a notification to open its workstream.
 
 Use **All / Unread** to filter the list; read notifications stay visible until you change filters, reopen the panel, or a new notification arrives.
 

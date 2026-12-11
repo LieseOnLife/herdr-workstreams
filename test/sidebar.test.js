@@ -3192,3 +3192,182 @@ test('CLI ls lists all workstreams from a filtered sidebar snapshot', t => {
   assert.match(output, /P: sibling/);
   assert.match(output, /Task/);
 });
+
+function searchState(value = '') {
+  return { value: () => value, set_value(next) { value = next; } };
+}
+
+test('search combines with status chips and reveals dimmed ancestors without persisting', () => {
+  const { state, view, render } = statusFilterFixture();
+  view.searchInput = searchState('CHILD');
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  state.shared['workstreams.collapsed'] = ['space:parent'];
+  let root = render();
+  assert.ok(findElement(root, 'space-child'));
+  assert.deepEqual(findElement(root, 'space-parent').styles.opacity, [0.5]);
+  assert.equal(findElement(root, 'space-task'), null);
+  assert.equal(findElement(root, 'space-sibling'), null);
+  assert.equal(state.shared['workstreams.search'], undefined);
+  findElement(root, 'workstream-search-clear').handlers.on_click({}, cx);
+  assert.equal(view.searchInput.value(), '');
+  view.searchInput.set_value('sibling');
+  root = render();
+  assert.ok(findElement(root, 'status-empty'));
+  root.handlers.on_key_down({ key: 'escape' }, { notify() {}, stop_propagation() {} });
+  assert.equal(view.searchInput.value(), '');
+  assert.deepEqual(state.shared['workstreams.statusFilter'], ['blocked']);
+});
+
+test('archiving and unarchiving a workstream leaves tabs open and excludes its agents from counts', () => {
+  const { state, view, render } = statusFilterFixture();
+  const eventCx = { notify() {}, stop_propagation() {} };
+  let root = render();
+  findElement(root, 'space-child').handlers.right({}, eventCx);
+  let props = state.overlays.at(-1).props;
+  assert.equal(WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: props, project: props.project }).find(item => item.action === 'archive').label, 'Archive');
+  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  assert.deepEqual(state.commands, []);
+  root = render();
+  assert.ok(findElement(root, 'archive-group'));
+  assert.equal(findElement(root, 'space-child'), null);
+  assert.equal(textContent(findElement(root, 'status-filter-all')), 'All 5');
+  findElement(root, 'archive-group').handlers.on_click({}, cx);
+  root = render();
+  findElement(root, 'space-child').handlers.right({}, eventCx);
+  props = state.overlays.at(-1).props;
+  assert.equal(WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: props, project: props.project }).find(item => item.action === 'archive').label, 'Unarchive');
+  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  root = render();
+  assert.ok(findElement(root, 'space-child'));
+  assert.equal(findElement(root, 'archive-group'), null);
+  assert.equal(textContent(findElement(root, 'status-filter-all')), 'All 7');
+  assert.deepEqual(state.commands, []);
+});
+
+test('a project archive can be restored from its header', () => {
+  const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} };
+  let root = render();
+  findElement(root, 'project-name-P').handlers.right({}, eventCx);
+  let props = state.overlays.at(-1).props;
+  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  root = render();
+  assert.equal(findElement(root, 'project-name-P'), null);
+  findElement(root, 'archive-group').handlers.on_click({}, cx);
+  root = render();
+  findElement(root, 'project-name-P').handlers.right({}, eventCx);
+  props = state.overlays.at(-1).props;
+  assert.equal(props.archived, true);
+  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  root = render();
+  assert.ok(findElement(root, 'project-name-P'));
+  assert.deepEqual(state.commands, []);
+});
+
+function eventFixture() {
+  const result = inboxFixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'c', name: 'P: alpha', machine: null, tabs: [] }]);
+  result.state.shared['workstreams.tab'] = 'projects';
+  result.view.notes = [{ path: '/alpha.md', file: 'alpha', spaces: ['P: alpha'], links: ['https://github.com/a/b/pull/7'] }];
+  const pr = { number: 7, title: 'Fix', state: 'OPEN', headRefName: 'topic', baseRefName: 'main', url: 'https://github.com/a/b/pull/7', statusCheckRollup: [], reviewDecision: null };
+  result.view.repos['a/b'] = { at: Date.now(), repo: 'a/b', listFailed: false, pulls: [pr], threads: { 7: 0 } };
+  return { ...result, pr };
+}
+
+test('PR events diff successful fetches once and survive a sidebar restart', () => {
+  const { state, view, render, pr } = eventFixture();
+  render(); view.flushPrEvents();
+  assert.deepEqual(state.notifications, [], 'the initial observation is silent');
+  view.repos['a/b'].threads[7] = 2;
+  pr.statusCheckRollup = [{ name: 'test', conclusion: 'FAILURE' }];
+  pr.reviewDecision = 'APPROVED';
+  render(); view.flushPrEvents();
+  assert.equal(state.notifications.length, 3);
+  assert.match(state.notifications[0].title, /2 review threads/);
+  assert.match(state.notifications[1].title, /Checks failed/);
+  assert.match(state.notifications[2].title, /Approved/);
+  assert.deepEqual(state.notifications[0].action, { name: 'space.select', args: { id: 'c' } });
+  const saved = structuredClone(state.shared), restarted = eventFixture();
+  restarted.state.shared = saved;
+  Object.assign(restarted.pr, pr);
+  restarted.view.repos['a/b'].threads[7] = 2;
+  restarted.render(); restarted.view.flushPrEvents();
+  assert.deepEqual(restarted.state.notifications, [], 'unchanged state is silent after restart');
+  restarted.view.repos['a/b'].threads[7] = 3;
+  restarted.render(); restarted.view.flushPrEvents();
+  assert.equal(restarted.state.notifications.length, 1);
+  restarted.pr.state = 'MERGED'; restarted.pr.mergedAt = new Date().toISOString();
+  restarted.render(); restarted.view.flushPrEvents();
+  assert.equal(restarted.state.notifications.length, 2);
+  assert.match(restarted.state.notifications[1].title, /Merged/);
+  restarted.render(); restarted.view.flushPrEvents();
+  assert.equal(restarted.state.notifications.length, 2);
+});
+
+test('merged PR hint archives only after a click and disappears for active agents', () => {
+  const { state, view, render, pr } = eventFixture();
+  pr.state = 'MERGED'; pr.mergedAt = new Date().toISOString();
+  let root = render();
+  let hint = findElement(root, 'archive-done-c');
+  assert.equal(hint.styles.tooltip[0], 'All PRs merged — archive?');
+  state.agents = [{ address: 't', space: 'c', status: 'working' }];
+  root = render();
+  assert.equal(findElement(root, 'archive-done-c'), null);
+  state.agents[0].status = 'blocked';
+  root = render();
+  assert.equal(findElement(root, 'archive-done-c'), null);
+  state.agents[0].status = 'idle';
+  root = render(); hint = findElement(root, 'archive-done-c');
+  hint.handlers.on_click({}, { notify() {}, stop_propagation() {} });
+  root = render();
+  assert.equal(findElement(root, 'space-c'), null);
+  assert.ok(findElement(root, 'archive-group'));
+  assert.deepEqual(state.commands, []);
+});
+
+test('failed PR fetches do not erase the baseline or announce stale data', () => {
+  const { state, view, render, pr } = eventFixture();
+  render(); view.flushPrEvents();
+  pr.statusCheckRollup = [{ name: 'test', conclusion: 'FAILURE' }];
+  view.repos['a/b'].listFailed = true;
+  render(); view.flushPrEvents();
+  assert.deepEqual(state.notifications, []);
+  view.repos['a/b'].listFailed = false;
+  render(); view.flushPrEvents();
+  assert.equal(state.notifications.length, 1);
+  assert.match(state.notifications[0].title, /Checks failed/);
+  pr.statusCheckRollup = [];
+  render(); view.flushPrEvents();
+  pr.statusCheckRollup = [{ name: 'test', conclusion: 'FAILURE' }];
+  render(); view.flushPrEvents();
+  assert.equal(state.notifications.length, 2, 'a check that fails again is a new event');
+});
+
+test('unarchiving a project does not discard a separately archived workstream', () => {
+  const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} };
+  let root = render();
+  findElement(root, 'space-child').handlers.right({}, eventCx);
+  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  root = render();
+  findElement(root, 'project-name-P').handlers.right({}, eventCx);
+  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  root = render();
+  findElement(root, 'archive-group').handlers.on_click({}, cx);
+  root = render();
+  findElement(root, 'project-name-P').handlers.right({}, eventCx);
+  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  root = render();
+  assert.ok(findElement(root, 'project-name-P'));
+  assert.ok(findElement(root, 'space-child'), 'the child remains available in the expanded Archive group');
+  assert.equal(state.overlays.at(-1).props.archived, true);
+  assert.equal(state.shared['workstreams.archived'][JSON.stringify([null, 'P: folder: child'])], true);
+});
+
+test('the done hint requires at least one PR and every PR to be merged', () => {
+  const { view, render, pr } = eventFixture();
+  assert.equal(findElement(render(), 'archive-done-c'), null, 'an open PR is not done');
+  pr.state = 'MERGED'; pr.mergedAt = new Date().toISOString();
+  view.repos['a/b'].pulls.push({ number: 8, title: 'Still open', state: 'OPEN', headRefName: 'next', baseRefName: 'topic', url: 'https://github.com/a/b/pull/8', statusCheckRollup: [], reviewDecision: null });
+  assert.equal(findElement(render(), 'archive-done-c'), null, 'an open stack member prevents the hint');
+  view.repos['a/b'].pulls = [];
+  view.notes[0].links = [];
+  assert.equal(findElement(render(), 'archive-done-c'), null, 'no PRs is not done');
+});
