@@ -41,6 +41,8 @@ const modules = {
     export const window = () => state().window, layout = () => state().layout, layoutOptions = () => ({}), settings = () => ({ zoom: state().zoom });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
+    export const notify = notification => state().notifications.push(notification), focused = () => state().focused;
+    export const nextCommand = () => state().nextCommand();
     export const openOverlay = spec => state().overlays.push(spec), closeOverlay = id => state().closed.push(id);
   `,
 };
@@ -58,11 +60,11 @@ function fixture(tabs) {
   const state = globalThis.__tabsTest = {
     spaces: [{ id: "space", active: true, tabs }], agents: [], panes: [], terminals: [], props: {},
     window: {}, layout: null, shared: { "workspace.panels": [] }, zoom: 1,
-    commands: [], overlays: [], closed: [],
+    commands: [], overlays: [], closed: [], notifications: [], focused: null, nextCommand: () => new Promise(() => {}), spawned: [],
   };
   const tasks = [];
   const cx = {
-    notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() {} }),
+    notify() {}, stop_propagation() {}, focus_handle: () => ({ focus() {} }), spawn(task) { state.spawned.push(task(cx)); },
     timer: { every() {}, after(_ms, callback) { const task = { callback, cancel() { this.cancelled = true; } }; tasks.push(task); return task; } },
   };
   const flush = () => { while (tasks.length) { const task = tasks.shift(); if (!task.cancelled) task.callback(cx); } };
@@ -249,6 +251,53 @@ test('hidden tabs use the same acknowledgement and urgency marks as the tab bar'
   agent.status = 'idle';
   terminal.labels['workstreams.glance'] = '🚨 Needs you now';
   assert.deepEqual(marks(), ['urgent-red', 'urgent-red']);
+});
+
+test("Back shows after an agent link jump, returns there from the button or the palette, then hides", async () => {
+  const tabs = [{ id: "here", name: "here", named: true, active: false }, { id: "there", name: "there", named: true, active: true }];
+  const { state, view, cx } = fixture(tabs);
+  state.spaces[0].name = "Pooling: fallback";
+  state.panes = [{ pane: "p1", terminal: "t1", tab: "here" }, { pane: "p2", terminal: "t2", tab: "there" }];
+  assert.equal(find(view.render(cx), "back"), null);
+
+  const entry = { space: "space", tab: "here", pane: "p1", terminal: "t1", shown: null };
+  state.shared["agent-link.back"] = [entry];
+  const back = find(view.render(cx), "back");
+  assert.deepEqual(back.styles.tooltip, ["Back to Pooling: fallback"]);
+  back.handlers.on_click();
+  const restore = [
+    { name: "space.select", args: { id: "space" } }, { name: "tab.select", args: { id: "here" } },
+    { name: "pane.focus", args: { pane: "p1" } }, { name: "terminal.show", args: { pane: "p1" } },
+  ];
+  assert.deepEqual(state.commands, restore);
+  assert.deepEqual(state.shared["agent-link.back"], []);
+  assert.equal(find(view.render(cx), "back"), null);
+
+  // The palette entry sends workstreams-tabs.back to the shown copy's nextCommand loop.
+  state.commands = [];
+  state.shared["agent-link.back"] = [entry];
+  let delivered = false;
+  state.nextCommand = () => delivered ? new Promise(() => {}) : (delivered = true, Promise.resolve("back"));
+  const loop = new Tabs();
+  loop.init({}, cx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.commands, restore);
+  assert.deepEqual(state.notifications, []);
+});
+
+test("after a reload the old build's palette loop stops before it can also go back", async () => {
+  const { state, cx } = fixture([{ id: "here", name: "here", named: true, active: true }]);
+  state.panes = [{ pane: "p1", terminal: "t1", tab: "here" }];
+  const history = [{ space: "space", tab: "here", pane: "p1", terminal: "t1", shown: null }];
+  state.shared["agent-link.back"] = history;
+  // A retired build's cx throws on its next use.
+  const retired = { ...cx, notify() { throw new Error("retired"); }, spawn(task) { state.spawned.push(task(retired).catch(() => {})); } };
+  let delivered = false;
+  state.nextCommand = () => delivered ? new Promise(() => {}) : (delivered = true, Promise.resolve("back"));
+  new Tabs().init({}, retired);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.commands, []);
+  assert.equal(state.shared["agent-link.back"], history);
 });
 
 test('notifications button and unread badge appear even when the enabled panels omit it', () => {

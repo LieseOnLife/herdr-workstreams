@@ -128,14 +128,16 @@ herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
 herdr-app check ~/.config/herdr-app/mods/workstreams-pane
 herdr-app check ~/.config/herdr-app/mods/workstreams-toast
 herdr-app check ~/.config/herdr-app/mods/workstreams-notifications
+herdr-app check ~/.config/herdr-app/mods/agent-link
 ```
 
-The installer copies the six mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
+The installer copies the seven mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
 
 To use them, clone Herdr's `main` layout (0.1.19 or later) and make these edits:
 - replace the `spaces` and `agents` blocks in `sidebar-lists` with one block whose content is `{ "mod": "workstreams" }`
 - use `{ "mod": "workstreams-tabs" }` for the `tabs` block and `{ "mod": "workstreams-pane" }` for the pane header
 - set the root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action
+- add `agent-link` to the root `link_handlers` array to Cmd-click Markdown-rendered links such as `[agent (ws/t19)](herdr://agent/ws/t19)`; bare terminals refer to the source terminal's machine
 - drop the `helpers` option, which only affects Herdr's own agents list
 - add `{ "id": "notifications", "type": "block", "content": { "mod": "workstreams-notifications", "props": { "bare": true } } }` to the `panel-body` stack's `children` alongside Files and Changes
 - set the layout root's `"toast": "workstreams-toast"` to record Herdr's and mods' notifications
@@ -145,6 +147,8 @@ A sidebar around 268–300 px wide works well.
 `workstreams-tabs` is a clone of Herdr's `sheet-tabs` (0.1.21), and `workstreams-pane` is a clone of `sheet-pane` (0.1.19). Both give an agent that needs you, by the sidebar's rule, the same mark Herdr gives an agent with an open question: the pink tab dot and the **Needs you** pill; an urgent one gets a red **Needs you now** pill. The tab bar also drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it. Clones don't get Herdr's updates, so re-clone them when `sheet-tabs` or `sheet-pane` changes.
 
 When tabs overflow, the counts at either end include partly hidden tabs. Click a count to open its picker, then choose a tab to jump to it. The picker shows available icons and status marks; use the arrow keys and Enter to choose, or Escape to close it.
+
+After an agent link jumps you somewhere, a back arrow appears at the left of the tab bar. Click it (or pick **Back to where an agent link jumped from** in the command palette) to return to the space, tab and pane you were on; each click undoes one more jump, up to the last 20, and the arrow goes away when there is nothing left. If that pane moved, Back follows it; if it or its tab was closed, a toast says so. `agent-link` records each jump in the shared value `agent-link.back`, so Back needs both mods installed.
 
 ![Tab bar with hidden-tab counts and a picker listing tab icons and statuses](docs/tabs.svg)
 

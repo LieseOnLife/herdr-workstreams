@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "link_handlers": [
+    { "kind": "url", "pattern": "^herdr://agent/(?:[A-Za-z0-9._-]+/)?t[0-9a-z]+$" }
+  ]
+}
