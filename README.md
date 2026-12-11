@@ -63,7 +63,7 @@ Herdr only marks an agent as waiting while a question form is open. Agents that 
 - starts with `❓`: its last reply ended on a question or listed asks for you, e.g. `❓ Should guest checkout keep the old flow?` or `❓ 2 asks: …`
 - starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
-Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
+Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small [publishers](publishers/README.md) for OMP, pi, Claude Code and Codex. Other agents show Herdr's own status.
 
 A glance that starts with `🚨` or `❗`, or says `needs you now` (e.g. `🚨 urgent: prod creds expire in 10 min`), is **needs you now**: red, above needs you in every rollup, and it posts its own toast once per line, which opens the agent when clicked.
 
@@ -129,14 +129,18 @@ herdr-app check ~/.config/herdr-app/mods/workstreams-tabs
 herdr-app check ~/.config/herdr-app/mods/workstreams-pane
 herdr-app check ~/.config/herdr-app/mods/workstreams-toast
 herdr-app check ~/.config/herdr-app/mods/workstreams-notifications
+herdr-app check ~/.config/herdr-app/mods/agent-link
 ```
 
-The installer copies the six mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
+The installer copies the seven mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
+
+Run `./install.sh --publishers` to also link the optional agent glance publishers, or add `--dry-run` to preview without writing. An identical existing copy becomes a link; different files and links are left alone. See [publisher setup](publishers/README.md) for each agent and its hook settings.
 
 To use them, clone Herdr's `main` layout (0.1.19 or later) and make these edits:
 - replace the `spaces` and `agents` blocks in `sidebar-lists` with one block whose content is `{ "mod": "workstreams" }`
 - use `{ "mod": "workstreams-tabs" }` for the `tabs` block and `{ "mod": "workstreams-pane" }` for the pane header
 - set the root's `"terminal_menu": "workstreams-menu"` for the terminal right-click action
+- add `agent-link` to the root `link_handlers` array to Cmd-click Markdown-rendered links such as `[agent (ws/t19)](herdr://agent/ws/t19)`; bare terminals refer to the source terminal's machine
 - drop the `helpers` option, which only affects Herdr's own agents list
 - add `{ "id": "notifications", "type": "block", "content": { "mod": "workstreams-notifications", "props": { "bare": true } } }` to the `panel-body` stack's `children` alongside Files and Changes
 - set the layout root's `"toast": "workstreams-toast"` to record Herdr's and mods' notifications
@@ -146,6 +150,8 @@ A sidebar around 268–300 px wide works well.
 `workstreams-tabs` is a clone of Herdr's `sheet-tabs` (0.1.21), and `workstreams-pane` is a clone of `sheet-pane` (0.1.19). Both give an agent that needs you, by the sidebar's rule, the same mark Herdr gives an agent with an open question: the pink tab dot and the **Needs you** pill; an urgent one gets a red **Needs you now** pill. The tab bar also drops an agent title's all-caps tag (`HERDR: `), as the sidebar does, since the space already says it. Clones don't get Herdr's updates, so re-clone them when `sheet-tabs` or `sheet-pane` changes.
 
 When tabs overflow, the counts at either end include partly hidden tabs. Click a count to open its picker, then choose a tab to jump to it. The picker shows available icons and status marks; use the arrow keys and Enter to choose, or Escape to close it.
+
+After an agent link jumps you somewhere, a back arrow appears at the left of the tab bar. Click it (or pick **Back to where an agent link jumped from** in the command palette) to return to the space, tab and pane you were on; each click undoes one more jump, up to the last 20, and the arrow goes away when there is nothing left. If that pane moved, Back follows it; if it or its tab was closed, a toast says so. `agent-link` records each jump in the shared value `agent-link.back`, so Back needs both mods installed.
 
 ![Tab bar with hidden-tab counts and a picker listing tab icons and statuses](docs/tabs.svg)
 

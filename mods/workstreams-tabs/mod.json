@@ -1,6 +1,9 @@
 {
   "place": "none",
   "title": "Workstreams tabs",
+  "palette": [
+    { "title": "Back to where an agent link jumped from", "command": "workstreams-tabs.back", "words": "back previous return history agent link" }
+  ],
   "cloned_from": {
     "name": "sheet-tabs",
     "version": "0.1.21"
