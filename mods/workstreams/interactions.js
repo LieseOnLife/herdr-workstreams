@@ -42,21 +42,261 @@ export const knownWorkstreams = () => {
   const stored = shared("workstreams.known");
   return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
 };
+const linkedNames = (space, saved = knownWorkstreams()) => [space.name, ...(saved[knownKey(space.machine, space.name)]?.noteNames ?? [])];
+// Before reusing a name, resolve another space's old note names to its current name.
+// Note frontmatter stores names, so doing this in the same transaction keeps both links distinct.
+const foreignNoteAliases = (targets, saved = knownWorkstreams()) => {
+  const byName = new Map(), plan = [];
+  for (const target of targets) {
+    const key = target.name;
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(target);
+  }
+  for (const [key, record] of Object.entries(saved)) for (const alias of record?.noteNames ?? []) {
+    const candidates = byName.get(alias);
+    if (alias === record.name || !candidates?.some(target => target.id && record.spaceId ? target.id !== record.spaceId || (target.machine ?? null) !== (record.machine ?? null) : knownKey(target.machine, target.name) !== key)) continue;
+    plan.push({ key, alias, name: record.name, spaceId: record.spaceId ?? null });
+  }
+  return plan;
+};
+const noteReplacements = (foreign, changes, owners = new Map()) => {
+  const replacements = new Map();
+  for (const entry of foreign) {
+    if (!replacements.has(entry.alias)) replacements.set(entry.alias, []);
+    const names = replacements.get(entry.alias);
+    for (const name of owners.get(entry.key) ?? [entry.name]) if (!names.includes(name)) names.push(name);
+  }
+  for (const [name, next] of changes) if (!replacements.has(name)) replacements.set(name, next);
+  return replacements;
+};
+const requireForeignNoteAliases = (targets, plan) => {
+  if (JSON.stringify(foreignNoteAliases(targets)) !== JSON.stringify(plan)) throw new Error("Note associations changed; try again");
+};
+const clearForeignNoteAliases = plan => {
+  if (!plan.length) return;
+  const saved = knownWorkstreams(), next = { ...saved }, aliases = new Map();
+  for (const entry of plan) {
+    if (!aliases.has(entry.key)) aliases.set(entry.key, new Set());
+    aliases.get(entry.key).add(entry.alias);
+  }
+  for (const [key, removed] of aliases) {
+    const record = saved[key], noteNames = record.noteNames.filter(name => !removed.has(name));
+    next[key] = { ...record };
+    if (noteNames.length) next[key].noteNames = noteNames;
+    else delete next[key].noteNames;
+  }
+  setShared("workstreams.known", next);
+};
+
+const clearLinkedNames = space => {
+  const saved = knownWorkstreams(), key = knownKey(space.machine, space.name), record = saved[key];
+  if (!record?.noteNames) return;
+  const { noteNames: _, ...rest } = record;
+  setShared("workstreams.known", { ...saved, [key]: rest });
+};
+
+
+export const archivedWorkstreams = () => {
+  const stored = shared("workstreams.archived");
+  return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+};
+export const archivedProjectKey = name => knownKey("\u0000project", projectLabel(name));
+export const archivedItemKey = (item, known = knownWorkstreams(), archived = archivedWorkstreams(), byId = null) => {
+  const machine = item.space?.machine ?? item.machine ?? null, name = knownKey(machine, workstreamName(item)), id = item.space?.id;
+  const owner = id && (byId ? byId.get(knownKey(machine, id)) : Object.values(known).find(record => record?.spaceId === id && (record.machine ?? null) === machine));
+  const identity = owner ? knownKey(machine, owner.name) : name, record = owner ?? known[name];
+  const live = id && `space:${id}`, remembered = record?.archiveId && `space:${record.archiveId}`;
+  return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (archived[identity] && identity) || live || identity;
+};
+
+export function setArchived(key, archive, taskMachine = undefined) {
+  const saved = archivedWorkstreams(), next = { ...saved };
+  if (archive) next[key] = taskMachine === undefined ? true : { task: true, machine: taskMachine }; else delete next[key];
+  setShared("workstreams.archived", next);
+}
 
 export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
 
 // Called once per sidebar snapshot, including derived nodes. Tasks are deliberately ephemeral.
 export function rememberWorkstreams(groups, blocked = new Set(), registryReady = true) {
-  const saved = knownWorkstreams(), suppressed = taskRoots(), seen = new Set(), live = new Map();
-  const ready = new Set(machines().filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
-  const listed = new Set(spaces().map(space => space.machine ?? null));
-  for (const group of groups) if (!group.tasks) for (const item of group.items) {
-    const key = knownKey(item.space.machine, item.space.name);
-    if (!live.has(key)) live.set(key, item.space.id);
+  const saved = knownWorkstreams(), suppressed = taskRoots(), archived = archivedWorkstreams(), seen = new Set(), live = new Map(), byId = new Map();
+  const all = spaces(), layouts = machines(), ready = new Set(layouts.filter(machine => machine.layout === "ready").map(machine => machine.name ?? null));
+  const listed = new Set(all.map(space => space.machine ?? null));
+  const localReady = ready.has(null) || !layouts.some(layout => layout.name == null);
+  for (const group of groups) for (const { space } of group.items) {
+    const machine = space.machine ?? null, key = knownKey(machine, space.name);
+    if (!live.has(key)) live.set(key, space.id);
+    if (machine === null ? localReady : ready.has(machine)) byId.set(knownKey(machine, space.id), space);
   }
+
+  // Find all direct moves first, then match spaceless descendants by their nearest renamed prefix.
+  const moves = new Map(), byProject = new Map(), cancelled = new Set(), byIdentity = new Map();
+  for (const [key, record] of Object.entries(saved)) {
+    const id = record?.spaceId ?? record?.deferredId;
+    if (id) byIdentity.set(knownKey(record.machine, id), key);
+  }
+  for (const [key, record] of Object.entries(saved)) {
+    const id = record?.spaceId ?? record?.deferredId;
+    const space = typeof record?.name === "string" && typeof record.project === "string" && id && byId.get(knownKey(record.machine, id));
+    if (space && space.name !== record.name && !blocked.has(key) && !blocked.has(knownKey(record.machine, space.name))) {
+      const move = { record, name: space.name };
+      moves.set(key, move);
+      const projectKey = JSON.stringify([projectLabel(record.project), projectLabel(record.name)]);
+      byProject.set(projectKey, byProject.has(projectKey) ? null : { key, move });
+    }
+  }
+  // A blocked descendant must retain its destination after its parent has moved.
+  // Store it on the remembered source so deleting that source also removes the retry.
+  for (const [key, record] of Object.entries(saved)) {
+    if (!record?.deferredName || moves.has(key) || blocked.has(key) || blocked.has(knownKey(record.machine, record.deferredName))) continue;
+    const id = record.spaceId ?? record.deferredId;
+    const current = id && byId.get(knownKey(record.machine, id));
+    if (current) {
+      if (current.name === record.name) cancelled.add(key);
+      continue;
+    }
+    if (record.spaceId && (!ready.has(record.machine ?? null) || (record.machine != null && !listed.has(record.machine)))) continue;
+    let name = record.deferredName;
+    const separators = /:\s+/g;
+    let separator;
+    while ((separator = separators.exec(record.deferredName))) {
+      const prefix = record.deferredName.slice(0, separator.index), local = moves.get(knownKey(record.machine, prefix));
+      const other = byProject.get(JSON.stringify([projectLabel(record.project), projectLabel(prefix)]));
+      const parent = local && projectLabel(local.record.project) === projectLabel(record.project) ? local : other?.move;
+      if (parent) name = parent.name + record.deferredName.slice(separator.index);
+    }
+    if (!blocked.has(knownKey(record.machine, name))) moves.set(key, { record, name });
+  }
+  for (const [key, record] of Object.entries(saved)) {
+    if (typeof record?.name !== "string" || typeof record.project !== "string" || moves.has(key) || cancelled.has(key) || blocked.has(key) || (record.spaceId && (byId.has(knownKey(record.machine, record.spaceId)) || !ready.has(record.machine ?? null) || (record.machine != null && !listed.has(record.machine))))) continue;
+    const separators = /:\s+/g;
+    let separator, parent;
+    while ((separator = separators.exec(record.name))) {
+      const prefix = record.name.slice(0, separator.index), sameKey = knownKey(record.machine, prefix);
+      const local = moves.get(sameKey), other = byProject.get(JSON.stringify([projectLabel(record.project), projectLabel(prefix)]));
+      const candidate = local && projectLabel(local.record.project) === projectLabel(record.project) ? { key: sameKey, move: local } : other;
+      const same = saved[sameKey];
+      if (candidate && (!same || candidate.key === sameKey || (!same.spaceId && !same.hadSpace))) parent = { ...candidate, index: separator.index };
+    }
+    if (parent) {
+      const name = parent.move.name + record.name.slice(parent.index);
+      const id = parent.move.record.spaceId ?? parent.move.record.deferredId;
+      const parentId = parent.move.parentId ?? parent.move.record.deferredParent ?? (id && knownKey(parent.move.record.machine, id));
+      if (!blocked.has(knownKey(record.machine, name))) moves.set(key, { record, name, parent: parent.key, parentId });
+    }
+  }
+  // A deferred child follows the same parent identity, even on another machine.
+  for (const [key, move] of moves) {
+    const identity = move.record.deferredParent;
+    if (!identity) continue;
+    const parentKey = byIdentity.get(identity), parent = saved[parentKey], parentMove = moves.get(parentKey);
+    if (!parent || cancelled.has(parentKey) || (!parent.deferredName && !parentMove)) {
+      moves.delete(key);
+      cancelled.add(key);
+      continue;
+    }
+    move.parentId = identity;
+    if (!parentMove) { move.waiting = true; continue; }
+    move.parent = parentKey;
+    const separators = /:\s+/g;
+    let separator;
+    while ((separator = separators.exec(move.record.name))) if (projectLabel(move.record.name.slice(0, separator.index)) === projectLabel(parent.name)) {
+      move.name = parentMove.name + move.record.name.slice(separator.index);
+      break;
+    }
+  }
+  // A real destination cannot represent two identities. Propagate conflicts through moves in linear time.
+  const dependents = new Map(), destinations = new Map(), conflicts = [], deferred = new Set(), deferredMoves = new Map();
+  const depend = (key, child) => { if (!dependents.has(key)) dependents.set(key, []); dependents.get(key).push(child); };
+  for (const [key, move] of moves) {
+    const destination = knownKey(move.record.machine, move.name), occupied = saved[destination];
+    if (move.parent) depend(move.parent, key);
+    if (move.waiting) conflicts.push(key);
+    if (moves.has(destination)) depend(destination, key);
+    else if (occupied?.spaceId || occupied?.hadSpace) conflicts.push(key);
+    if (destinations.has(destination)) conflicts.push(key, destinations.get(destination));
+    else destinations.set(destination, key);
+  }
+  for (let index = 0; index < conflicts.length; index++) {
+    const key = conflicts[index], move = moves.get(key);
+    if (!move) continue;
+    moves.delete(key);
+    deferred.add(key);
+    deferredMoves.set(key, move);
+    deferred.add(knownKey(move.record.machine, move.name));
+    conflicts.push(...(dependents.get(key) ?? []));
+  }
+
   let next = saved, nextSuppressed = suppressed;
+  for (const key of cancelled) {
+    if (next === saved) next = { ...saved };
+    const { deferredName: _, deferredParent: _parent, deferredId: _id, ...record } = next[key];
+    next[key] = record;
+  }
+  for (const [key, move] of deferredMoves) {
+    const record = next[key], parentId = (move.waiting || (move.parent && deferredMoves.has(move.parent))) ? move.parentId : undefined;
+    const id = record.deferredId ?? (!move.parent && record.spaceId ? record.spaceId : undefined);
+    if (record.deferredName === move.name && record.deferredParent === parentId && record.deferredId === id) continue;
+    if (next === saved) next = { ...saved };
+    const { deferredParent: _parent, deferredId: _id, ...rest } = record;
+    next[key] = { ...rest, deferredName: move.name, ...(parentId ? { deferredParent: parentId } : {}), ...(id ? { deferredId: id } : {}) };
+  }
+  // A collision delays the key move, not observing that its space has closed.
+  for (const [key, record] of Object.entries(next)) {
+    const machine = record?.machine ?? null, id = record?.spaceId;
+    if (!record?.deferredName || !id || byId.has(knownKey(machine, id)) || !ready.has(machine) || (machine !== null && !listed.has(machine))) continue;
+    if (next === saved) next = { ...saved };
+    const { spaceId: _id, ...rest } = record;
+    const archiveId = record.archiveId ?? (archived[`space:${id}`] ? id : undefined);
+    next[key] = { ...rest, hadSpace: true, closedAt: record.closedAt ?? Date.now(), ...(archiveId ? { archiveId } : {}) };
+  }
+  const rowMoves = new Map();
+  if (moves.size) {
+    if (next === saved) next = { ...saved };
+    for (const [key, move] of moves) { move.record = next[key] ?? move.record; delete next[key]; }
+    for (const { record, name } of moves.values()) {
+      const destination = knownKey(record.machine, name);
+      const aliases = record.noteNames ?? [], matches = groups[0]?.matches;
+      const noteNames = !registryReady || matches?.has(record.name) ? [...new Set([...aliases, record.name])] : aliases;
+      const { deferredName: _, deferredParent: _parent, deferredId: _id, ...rest } = record;
+      next[destination] = { ...rest, name, ...(noteNames.length ? { noteNames } : {}) };
+      const oldRow = workstreamKey({ name: record.name, group: record.project, machine: record.machine });
+      const newRow = workstreamKey({ name, group: record.project, machine: record.machine });
+      rowMoves.set(oldRow, newRow);
+    }
+    const archived = shared("workstreams.archived");
+    if (archived && typeof archived === "object" && !Array.isArray(archived)) {
+      let updated = archived;
+      for (const key of moves.keys()) if (Object.prototype.hasOwnProperty.call(archived, key)) {
+        if (updated === archived) updated = { ...archived };
+        delete updated[key];
+      }
+      if (updated !== archived) {
+        for (const [key, move] of moves) if (Object.prototype.hasOwnProperty.call(archived, key)) updated[knownKey(move.record.machine, move.name)] = archived[key];
+        setShared("workstreams.archived", updated);
+      }
+    }
+    for (const stateKey of ["workstreams.collapsed", "workstreams.expanded", "workstreams.prsCollapsed"]) {
+      const value = shared(stateKey);
+      if (Array.isArray(value) && value.some(key => rowMoves.has(key))) setShared(stateKey, [...new Set(value.map(key => rowMoves.get(key) ?? key))]);
+    }
+    const filter = shared("workstreams.prsFilter");
+    if (filter?.workstream && rowMoves.has(filter.workstream)) setShared("workstreams.prsFilter", { ...filter, workstream: rowMoves.get(filter.workstream) });
+    const placements = shared("workstreams.prs");
+    if (placements && typeof placements === "object") {
+      let updated = placements;
+      for (const [key, placement] of Object.entries(placements)) {
+        const workstream = placement?.workstream, move = workstream && moves.get(knownKey(workstream.machine, workstream.name));
+        const target = rowMoves.get(placement?.space);
+        if (!move && !target) continue;
+        if (updated === placements) updated = { ...placements };
+        updated[key] = { ...placement, ...(target ? { space: target } : {}), ...(move ? { workstream: { ...workstream, name: move.name } } : {}) };
+      }
+      if (updated !== placements) setShared("workstreams.prs", updated);
+    }
+  }
   for (const group of groups) for (const { key } of group.mergedKnownKeys ?? []) {
-    if (blocked.has(key) || !saved[key]) continue;
+    if (blocked.has(key) || deferred.has(key) || !next[key] || next[key] !== saved[key]) continue;
     if (next === saved) next = { ...saved };
     delete next[key];
   }
@@ -70,18 +310,36 @@ export function rememberWorkstreams(groups, blocked = new Set(), registryReady =
         if (nextSuppressed === suppressed) nextSuppressed = { ...suppressed };
         delete nextSuppressed[suppressedKey];
       }
-      if (!seen.has(key)) {
+      // The tree was built before the moves; do not recreate its old, spaceless nodes.
+      if (!seen.has(key) && (item.space || !moves.has(key))) {
         seen.add(key);
-        const existing = saved[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
+        const existing = next[key], spaceId = live.get(key) ?? (ready.has(machine) && (machine === null || listed.has(machine)) ? undefined : existing?.spaceId);
         const hadSpace = Boolean(existing?.hadSpace || existing?.spaceId || spaceId);
-        if (!blocked.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace)) {
+        const closedAt = !spaceId && hadSpace ? existing?.closedAt ?? Date.now() : undefined;
+        if (!blocked.has(key) && !deferred.has(key) && (!existing || existing.spaceId !== spaceId || Boolean(existing.hadSpace) !== hadSpace || existing.closedAt !== closedAt)) {
           if (next === saved) next = { ...saved };
-          next[key] = { name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
+          const { spaceId: _spaceId, closedAt: _closedAt, archiveId: _archiveId, ...rest } = existing ?? {};
+          const archiveId = (existing?.archiveId && archived[`space:${existing.archiveId}`] ? existing.archiveId : undefined)
+            ?? (existing?.spaceId && archived[`space:${existing.spaceId}`] ? existing.spaceId : undefined);
+          next[key] = { ...rest, name, machine, project: existing?.project ?? group.name, ...(spaceId ? { spaceId } : {}), ...(archiveId ? { archiveId } : {}), ...(hadSpace ? { hadSpace: true } : {}), ...(closedAt !== undefined ? { closedAt } : {}), ...((!existing && !registryReady) || existing?.tentative ? { tentative: true } : {}) };
         }
       }
       for (const child of node.children) visit(child);
     };
     for (const node of spaceTree(group)) visit(node);
+  }
+  // Only real or still-blocked records can keep a derived ancestor alive.
+  const ancestors = new Set();
+  for (const [key, record] of Object.entries(next)) if (typeof record?.name === "string" && typeof record.project === "string" && (record.hadSpace || record.spaceId || blocked.has(key))) {
+    const separators = /:\s+/g;
+    let separator;
+    while ((separator = separators.exec(record.name))) ancestors.add(JSON.stringify([projectLabel(record.project), projectLabel(record.name.slice(0, separator.index))]));
+  }
+  for (const [key, record] of Object.entries(next)) {
+    if (typeof record?.name === "string" && typeof record.project === "string" && !record.hadSpace && !record.spaceId && !blocked.has(key) && !deferred.has(key) && !ancestors.has(JSON.stringify([projectLabel(record.project), projectLabel(record.name)]))) {
+      if (next === saved) next = { ...saved };
+      delete next[key];
+    }
   }
   if (nextSuppressed !== suppressed) setShared("workstreams.taskRoots", nextSuppressed);
   if (next !== saved) setShared("workstreams.known", next);
@@ -109,7 +367,7 @@ export function reconcileTentative(groups) {
 
 function moveKnown(node, name, project, cascade = true, prefix = workstreamName(node.item), apply = true) {
   const saved = knownWorkstreams(), next = { ...saved };
-  const changes = [], prefixes = new Set([prefix, workstreamName(node.item)].map(projectLabel));
+  const changes = [], archiveChanges = [], prefixes = new Set([prefix, workstreamName(node.item)].map(projectLabel));
   const visit = current => {
     const original = workstreamName(current.item), machine = current.item.space?.machine ?? current.item.machine ?? null;
     const oldKey = knownKey(machine, original), record = saved[oldKey];
@@ -120,10 +378,11 @@ function moveKnown(node, name, project, cascade = true, prefix = workstreamName(
       let separator;
       while ((separator = separators.exec(original))) if (prefixes.has(projectLabel(original.slice(0, separator.index)))) { renamed = name + original.slice(separator.index); break; }
     }
+    if (renamed !== original) archiveChanges.push({ oldKey, newKey: knownKey(machine, renamed) });
     if (record) {
       delete next[oldKey];
-      const { tentative, ...rest } = record;
-      changes.push({ oldKey, record: { ...rest, ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
+      const { tentative, noteNames, deferredName, deferredParent, deferredId, ...rest } = record;
+      changes.push({ oldKey, record: { ...rest, ...(noteNames && original === renamed ? { noteNames } : {}), ...(deferredName && original === renamed ? { deferredName, ...(deferredParent ? { deferredParent } : {}), ...(deferredId ? { deferredId } : {}) } : {}), ...(tentative && !project ? { tentative: true } : {}), name: renamed, project: project ?? record.project } });
     }
     if (cascade) for (const child of current.children) visit(child);
   };
@@ -133,7 +392,16 @@ function moveKnown(node, name, project, cascade = true, prefix = workstreamName(
     if (next[key]) throw new Error(`A workstream named ${change.record.name} already exists on this machine`);
     next[key] = change.record;
   }
-  if (apply && changes.length) setShared("workstreams.known", next);
+  if (apply) {
+    if (changes.length) setShared("workstreams.known", next);
+    const archived = archivedWorkstreams(), selected = archiveChanges.filter(change => archived[change.oldKey]);
+    if (selected.length) {
+      const moved = { ...archived };
+      for (const change of selected) delete moved[change.oldKey];
+      for (const change of selected) moved[change.newKey] = true;
+      setShared("workstreams.archived", moved);
+    }
+  }
   return changes.map(change => change.oldKey);
 }
 
@@ -156,7 +424,7 @@ function deleteSelection(name, machine, notes = []) {
   };
   for (const target of targets) visit(target);
   const identities = new Set(members.map(item => knownKey(item.space?.machine ?? item.machine, workstreamName(item))));
-  const aliases = groups.flatMap(group => (group.mergedKnownKeys ?? []).filter(entry => identities.has(entry.owner)).map(entry => entry.key));
+  const aliases = groups.flatMap(group => [...(group.mergedKnownKeys ?? []), ...(group.hiddenRenameAliases ?? [])].filter(entry => identities.has(entry.owner)).map(entry => entry.key));
   return { members, aliases };
 }
 const offlineSuffix = " is offline; delete it once it's back";
@@ -188,6 +456,15 @@ function forgetMembers(members, aliases, saved = knownWorkstreams()) {
   const next = { ...saved };
   for (const key of aliases) delete next[key];
   for (const item of members) delete next[knownKey(item.space?.machine ?? item.machine, workstreamName(item))];
+  const archived = archivedWorkstreams(), remaining = { ...archived };
+  for (const key of aliases) delete remaining[key];
+  for (const item of members) {
+    const key = knownKey(item.space?.machine ?? item.machine, workstreamName(item));
+    delete remaining[key];
+    if (item.space?.id) delete remaining[`space:${item.space.id}`];
+    if (saved[key]?.archiveId) delete remaining[`space:${saved[key].archiveId}`];
+  }
+  if (Object.keys(remaining).length !== Object.keys(archived).length) setShared("workstreams.archived", remaining);
   setShared("workstreams.known", next);
 }
 
@@ -222,9 +499,10 @@ function projectSelection(name, notes) {
     for (const node of group ? spaceTree(group) : []) visit(node);
     return items;
   };
-  const members = collect(group), aliases = (group?.mergedKnownKeys ?? []).map(entry => entry.key);
-  const others = new Set(groups.filter(item => item !== group).flatMap(item => collect(item).map(workstreamName)));
-  return { members, aliases, note, names: [...new Set(members.map(workstreamName))].filter(item => !others.has(item)) };
+  const members = collect(group), aliases = [...(group?.mergedKnownKeys ?? []), ...(group?.hiddenRenameAliases ?? [])].map(entry => entry.key);
+  const namesFor = item => linkedNames({ name: workstreamName(item), machine: item.space?.machine ?? item.machine }, saved);
+  const others = new Set(groups.filter(item => item !== group).flatMap(item => collect(item).flatMap(namesFor)));
+  return { members, aliases, note, names: [...new Set(members.flatMap(namesFor))].filter(item => !others.has(item)) };
 }
 
 export async function deleteProject(name, dirs, notes = [], permit = null) {
@@ -259,9 +537,72 @@ export async function deleteProject(name, dirs, notes = [], permit = null) {
   const placements = shared("workstreams.prs") ?? {}, label = projectLabel(name);
   const remaining = Object.fromEntries(Object.entries(placements).filter(([, item]) => typeof item?.project !== "string" || projectLabel(item.project) !== label));
   if (Object.keys(remaining).length !== Object.keys(placements).length) setShared("workstreams.prs", remaining);
+  if (archivedWorkstreams()[archivedProjectKey(name)]) setArchived(archivedProjectKey(name), false);
   return result;
 }
 
+
+const pendingCreations = new Map();
+
+function requestTarget(name, machine, notes) {
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
+  const matches = [];
+  const visit = (node, group) => {
+    if (workstreamName(node.item) === name && (node.item.space?.machine ?? node.item.machine ?? null) === machine) matches.push({ node, group });
+    for (const child of node.children) visit(child, group);
+  };
+  for (const group of groups) for (const node of spaceTree(group)) visit(node, group);
+  if (!matches.length) throw new Error(`Unknown workstream: ${name}`);
+  if (matches.length > 1) throw new Error(`More than one workstream named ${name} exists on this machine`);
+  const { node, group } = matches[0];
+  return { node, target: node.item.space ?? { name, machine, group: group.tasks ? null : group.name, withoutSpace: true } };
+}
+
+function requestProject(name, notes) {
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
+  const group = groups.find(item => !item.tasks && projectLabel(item.name) === projectLabel(name));
+  const note = notes.find(item => item.type === "project-index" && projectLabel(item.file) === projectLabel(name));
+  if (!group && !note) throw new Error(`Unknown project: ${name}`);
+  return group?.name ?? note.file;
+}
+
+async function executeRequest(request, notes, dirs, alive, permit) {
+  const { kind, name, machine } = request;
+  if (kind === undefined || kind === "delete") return deleteWorkstream(name, machine, notes);
+  if (kind === "project") return deleteProject(name, dirs, notes, permit);
+  if (kind === "new") {
+    if (!machines().some(item => (item.name ?? null) === machine && item.layout === "ready")) throw new Error("The machine layout is not ready");
+    const key = knownKey(machine, name), now = Date.now();
+    for (const [pending, expires] of pendingCreations) if (expires <= now) pendingCreations.delete(pending);
+    const pendingProjects = shared("workstreams.pendingProjects") ?? {};
+    const reserved = Object.entries(pendingProjects).some(([pendingName, pending]) => pending?.expires > now && (pending.machine ?? null) === machine && (pending.name ?? pendingName) === name);
+    if (spaces().some(item => item.name === name && (item.machine ?? null) === machine) || knownWorkstreams()[key] || pendingCreations.has(key) || reserved) throw new Error(`A workstream named ${name} already exists on this machine`);
+    ensureActive(alive);
+    pendingCreations.set(key, now + 60000);
+    try { await createWorkstream(name, null, alive, { machine, folder: request.folder, focus: request.focus }); }
+    catch (error) { pendingCreations.delete(key); throw error; }
+    return { ok: true, name, machine };
+  }
+  const { node, target } = requestTarget(name, machine, notes);
+  if (kind === "open") {
+    requireSpace(target, notes);
+    if (target.withoutSpace || !target.tabs?.length) throw new Error(`Workstream has no tabs: ${name}`);
+    run("space.select", { id: target.id });
+    run("tab.select", { id: target.tabs[0].id });
+    return { ok: true, name, machine };
+  }
+  if (kind === "mark-done") {
+    requireOnline((function members(root) { return [root.item, ...root.children.flatMap(members)]; })(node), "mark done");
+    const ids = new Set(subtreeSpaces(node).map(space => space.id));
+    const terminalByAddress = new Map(terminals().map(terminal => [terminal.address, terminal]));
+    const addresses = agents().filter(agent => ids.has(agent.space) && !terminalByAddress.get(agent.address)?.parent).map(agent => agent.address);
+    markAgentsDone(addresses);
+    return { ok: true, name, machine };
+  }
+  const destination = request.project ? requestProject(request.project, notes) : null;
+  await renameWorkstream(target, kind === "move" ? name : request.newName, dirs, alive, notes, destination, true, null, permit);
+  return { ok: true, name: kind === "move" ? name : request.newName, machine, ...(destination ? { project: destination } : {}) };
+}
 
 export async function processDeleteRequests(dir, notes = [], now = Date.now(), dirs = [], registryReady = () => true, onDeferred = () => {}) {
   const started = Date.now(), current = () => now + Date.now() - started;
@@ -282,8 +623,13 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
     if (!result) {
       if (await readTextFile(path) !== text || current() - request.at >= 10000) continue;
       try {
-        if (typeof request.name !== "string" || !request.name || !(request.machine === null || typeof request.machine === "string") || ![undefined, "project"].includes(request.kind)) throw new Error("Invalid delete request");
-        if (request.kind === "project" && !registryReady()) {
+        if (typeof request.name !== "string" || !request.name.trim() || !(request.machine === null || typeof request.machine === "string") || ![undefined, "delete", "project", "rename", "move", "new", "mark-done", "open"].includes(request.kind)
+          || (request.kind === "rename" && (typeof request.newName !== "string" || !request.newName.trim()))
+          || (request.kind === "move" && (typeof request.project !== "string" || !request.project.trim()))
+          || (request.project !== undefined && (typeof request.project !== "string" || !request.project.trim()))
+          || (request.folder !== undefined && (typeof request.folder !== "string" || !request.folder))
+          || (request.focus !== undefined && typeof request.focus !== "boolean")) throw new Error("Invalid workstream request");
+        if (!registryReady()) {
           const loading = `${dir}/${request.id}.loading.json`;
           if (await readTextFile(loading) === null) {
             try { await writeTextFile(loading, "", null); }
@@ -293,7 +639,7 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
           continue;
         }
         const currentNotes = typeof notes === "function" ? notes() : notes;
-        result = request.kind === "project" ? await deleteProject(request.name, dirs, currentNotes, async () => await readTextFile(path) === text && current() - request.at < 10000) : deleteWorkstream(request.name, request.machine, currentNotes);
+        result = await executeRequest(request, currentNotes, dirs, () => current() - request.at < 10000, async () => await readTextFile(path) === text && current() - request.at < 10000);
       } catch (error) { result = { ok: false, error: message(error) }; }
       if (!result) continue;
       const recent = Object.fromEntries(Object.entries(cached).filter(([, entry]) => current() - entry.at < 10000));
@@ -302,7 +648,7 @@ export async function processDeleteRequests(dir, notes = [], now = Date.now(), d
     }
     try { await writeTextFile(resultPath, JSON.stringify(result), null); }
     catch (error) {
-      if (await readTextFile(resultPath) === null) notify({ title: "Workstream delete result failed", body: message(error), level: "error" });
+      if (await readTextFile(resultPath) === null) notify({ title: "Workstream request result failed", body: message(error), level: "error" });
     }
   }
   return changed;
@@ -472,9 +818,9 @@ function trackNewWorkstream(space) {
   setShared("workstreams.pendingProjects", { ...pending, [space.name]: { project: space.group, machine: space.machine ?? null, previous: spaces().map(item => item.id), expires: Date.now() + 60000 } });
 }
 
-export async function createWorkstream(name, _project, alive = active) {
+export async function createWorkstream(name, _project, alive = active, options = null) {
   ensureActive(alive);
-  run("space.new", { name, folder: home() });
+  run("space.new", options ? { name, ...(options.folder ? { folder: options.folder } : options.machine ? {} : { folder: home() }), machine: options.machine ?? "", focus: options.focus ?? false } : { name, folder: home() });
 }
 
 // A new project is a local space that is its own project, so it shows as one before it has a note.
@@ -552,13 +898,13 @@ function spacelessRenames(node, name, prefix) {
   const visit = current => {
     if (!current.item.space) {
       const original = workstreamName(current.item);
-      if (current === node) changes.push({ space: { name: original }, name });
+      if (current === node) changes.push({ space: { name: original, machine: current.item.machine }, name });
       else {
         const separators = /:\s+/g;
         let separator;
         while ((separator = separators.exec(original))) {
           if (prefixes.has(projectLabel(original.slice(0, separator.index)))) {
-            changes.push({ space: { name: original }, name: name + original.slice(separator.index) });
+            changes.push({ space: { name: original, machine: current.item.machine }, name: name + original.slice(separator.index) });
             break;
           }
         }
@@ -570,12 +916,16 @@ function spacelessRenames(node, name, prefix) {
   return changes;
 }
 
-export async function renameWorkstream(space, name, dirs, alive = active, notes = [], destination = null, cascade = true, linkTo = null) {
+export async function renameWorkstream(space, name, dirs, alive = active, notes = [], destination = null, cascade = true, linkTo = null, permit = null) {
   if (name === space.name && !destination) return;
   requireSpace(space, notes);
   const { group, node } = workstreamNode(space, notes);
   if (space.withoutSpace && !node) throw new Error("The workstream no longer exists or its name changed");
+  if (permit && !await permit()) throw new Error("Workstream request expired");
   if (name === space.name && destination && node) {
+    ensureActive(alive);
+    requireRenameable(node);
+    moveKnown(node, name, destination, true, name, false);
     if (group && !space.withoutSpace && mainItem(group)?.space?.id === space.id) rememberProject(group.name, space.id);
     const members = subtreeSpaces(node);
     if (members[0]) rememberProject(destination, members[0].id);
@@ -607,7 +957,14 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
   setShared("workstreams.renaming", { ...pending, [requestKey]: request });
   let completed = false, startedCommands = false;
   try {
-    const noteChanges = node && cascade ? [...changes, ...spacelessRenames(node, name, prefix)] : changes;
+    const changesWithNotes = node && cascade ? [...changes, ...spacelessRenames(node, name, prefix)] : changes;
+    const targets = changesWithNotes.map(change => change.space), foreign = foreignNoteAliases(targets);
+    const noteChanges = changesWithNotes.flatMap(change => linkedNames(change.space).map(oldName => ({ ...change, space: { ...change.space, name: oldName } })));
+    const changesByName = noteChanges.map(change => [change.space.name, linkTo && change.space.id === space.id && (space.id || change.space.name === space.name) ? [] : [change.name]]);
+    const owners = new Map(changesWithNotes.map(change => [knownKey(change.space.machine, change.space.name), linkTo && change.space.id === space.id && (space.id || change.space.name === space.name) ? [] : [change.name]]));
+    const replacements = noteReplacements(foreign, linkTo ? [...changesByName, [name, []]] : changesByName, owners);
+    const selectedReplacements = linkTo ? noteReplacements(foreign, changesByName, owners) : replacements;
+    if (permit && !await permit()) throw new Error("Workstream request expired");
     const paths = new Set(await matchedNotes(dirs, [...noteChanges.map(change => change.space.name), ...(linkTo ? [name] : [])], alive));
     for (const note of prefixNotes) paths.add(note.path);
     if (linkTo) paths.add(linkTo);
@@ -615,23 +972,17 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
     await transaction(alive, async journal => {
       for (const path of paths) {
         await updateNote(path, text => {
-          let updated = text;
+          let updated = editSpaces(text, { replacements: path === linkTo ? selectedReplacements : replacements, ...(linkTo && path === linkTo ? { add: name } : {}) });
           const note = parseNote(path, text, true);
-          for (const change of [...noteChanges].reverse()) {
-            if (linkTo && change.space.id === space.id && (space.id || change.space.name === space.name)) continue;
-            if (note?.spaces.includes(change.space.name)) updated = editSpaces(updated, { from: change.space.name, to: change.name });
-          }
-          if (linkTo) {
-            updated = editSpaces(updated, { remove: space.name });
-            updated = editSpaces(updated, path === linkTo ? { add: name } : { remove: name });
-          }
           const expected = prefixNotes.find(item => item.path === path);
           if (expected && note?.type === "project-index" && note.prefix === expected.prefix) updated = editPrefix(updated, name);
           return updated;
         }, journal, alive);
         ensureActive(alive);
       }
+      requireForeignNoteAliases(targets, foreign);
       if (node && cascade) requireRenameable(node);
+      if (permit && !await permit()) throw new Error("Workstream request expired");
       if (space.withoutSpace) requireSpace(space, notes);
       for (const change of changes) requireSpace(change.space);
       ensureActive(alive);
@@ -665,7 +1016,16 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
         throw error;
       }
     });
+    clearForeignNoteAliases(foreign);
     if (node) request.oldKeys = moveKnown(node, name, destination ?? (main && !group.projectNote ? name : null), cascade, prefix);
+    if (main && !destination && !group.projectNote) {
+      const archived = archivedWorkstreams(), oldKey = archivedProjectKey(group.name), newKey = archivedProjectKey(name);
+      if (archived[oldKey] && oldKey !== newKey) {
+        const next = { ...archived, [newKey]: true };
+        delete next[oldKey];
+        setShared("workstreams.archived", next);
+      }
+    }
     completed = true;
   } finally {
     const current = shared("workstreams.renaming") ?? {};
@@ -681,30 +1041,40 @@ export async function renameWorkstream(space, name, dirs, alive = active, notes 
 
 export async function linkWorkstream(space, selected, dirs, alive = active, notes = []) {
   requireSpace(space, notes);
-  const paths = await matchedNotes(dirs, [space.name], alive);
+  const names = linkedNames(space), targets = [space], foreign = foreignNoteAliases(targets), paths = await matchedNotes(dirs, names, alive);
+  const replacements = noteReplacements(foreign, names.map(name => [name, []]));
+  const selectedReplacements = noteReplacements(foreign, names.filter(name => name !== space.name).map(name => [name, []]));
   ensureActive(alive);
   await transaction(alive, async journal => {
-    for (const path of paths) if (path !== selected) {
-      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { remove: space.name }) : text, journal, alive);
+    for (const path of new Set([...paths, selected])) {
+      await updateNote(path, text => {
+        return editSpaces(text, { replacements: path === selected ? selectedReplacements : replacements, ...(path === selected ? { add: space.name } : {}) });
+      }, journal, alive);
       ensureActive(alive);
     }
-    await updateNote(selected, text => editSpaces(text, { add: space.name }), journal, alive);
+    requireForeignNoteAliases(targets, foreign);
     requireSpace(space, notes);
     ensureActive(alive);
   });
+  clearForeignNoteAliases(foreign);
+  clearLinkedNames(space);
 }
 
 export async function unlinkWorkstream(space, dirs, alive = active, notes = []) {
   requireSpace(space, notes);
-  const paths = await matchedNotes(dirs, [space.name], alive);
+  const names = linkedNames(space), targets = [space], foreign = foreignNoteAliases(targets), paths = await matchedNotes(dirs, names, alive);
+  const replacements = noteReplacements(foreign, names.map(name => [name, []]));
   ensureActive(alive);
   await transaction(alive, async journal => {
     for (const path of paths) {
-      await updateNote(path, text => parseNote(path, text)?.spaces.includes(space.name) ? editSpaces(text, { remove: space.name }) : text, journal, alive);
+      await updateNote(path, text => editSpaces(text, { replacements }), journal, alive);
     }
+    requireForeignNoteAliases(targets, foreign);
     requireSpace(space, notes);
     ensureActive(alive);
   });
+  clearForeignNoteAliases(foreign);
+  clearLinkedNames(space);
 }
 
 export async function renameAndLinkWorkstream(space, name, selected, dirs, alive = active, notes = []) {
@@ -825,6 +1195,7 @@ export class WorkstreamDialog {
       ...(this.project.note
         ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
         : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }]),
+      { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" },
       { label: "Delete project…", action: "delete-project" },
     ];
     // Every space row gets the same menu; only a main row adds its project's note actions.
@@ -843,6 +1214,7 @@ export class WorkstreamDialog {
         { label: "Unlink note", action: "unlink" },
       ] : [{ label: "Link to Obsidian note…", action: "link" }]),
       { label: "New tab", action: "new-tab" },
+      { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" },
       ...(!this.p.space?.withoutSpace ? [{ label: "Close…", action: "close" }] : []),
       ...(!this.p.isTask ? [{ label: "Delete workstream…", action: "delete" }] : []),
       ...(this.project && this.p.projectHeader ? [{ label: "Delete project…", action: "delete-project" }] : []),
@@ -981,6 +1353,7 @@ export class WorkstreamDialog {
 
   choose(action, cx) {
     if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
+    if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined); this.close(); return; }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }

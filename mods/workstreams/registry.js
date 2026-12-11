@@ -131,7 +131,7 @@ function inlineClosed(value) {
   return false;
 }
 
-export function editSpaces(text, { add, remove, from, to } = {}) {
+export function editSpaces(text, { add, remove, from, to, replacements } = {}) {
   const fm = frontmatter(text), field = fieldRange(fm, "herdr_spaces");
   if (field) {
     const [value] = commentOf(field.value);
@@ -144,7 +144,8 @@ export function editSpaces(text, { add, remove, from, to } = {}) {
       throw new Error("Cannot edit multiline herdr_spaces");
   }
   const current = parseNote("note.md", fm.text)?.spaces ?? [];
-  let next = current.filter(name => name !== remove).map(name => name === from ? to : name);
+  const replace = name => replacements?.has(name) ? replacements.get(name) : name === remove ? [] : [name === from ? to : name];
+  let next = current.flatMap(replace);
   if (add && !next.includes(add)) next.push(add);
   next = [...new Set(next)];
   if (JSON.stringify(current) === JSON.stringify(next)) return text;
@@ -159,10 +160,10 @@ export function editSpaces(text, { add, remove, from, to } = {}) {
     const kept = new Set();
     block = block.replace(/^([ \t]*-[ \t]+)([^\r\n]*)(\r?\n|$)/gm, (raw, indent, body, ending) => {
       const [item, comment] = commentOf(body);
-      const old = scalar(item), name = old === from ? to : old;
-      if (!next.includes(name) || kept.has(name)) return comment ? indent.replace(/-[ \t]+$/, "") + comment.trimStart() + ending : "";
-      kept.add(name);
-      return name === old ? raw : `${indent}${JSON.stringify(name)}${comment}${ending}`;
+      const old = scalar(item), names = replace(old).filter(name => next.includes(name) && !kept.has(name));
+      for (const name of names) kept.add(name);
+      if (!names.length) return comment ? indent.replace(/-[ \t]+$/, "") + comment.trimStart() + ending : "";
+      return names.map((name, index) => name === old && index === 0 ? raw : `${indent}${JSON.stringify(name)}${index === 0 ? comment : ""}${ending}`).join("");
     });
     for (const name of next) if (!kept.has(name)) block += line(name);
   }
@@ -240,6 +241,19 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
     const prefix = projectLabel(note.file);
     if (prefix && !prefixes.has(prefix)) prefixes.set(prefix, note.file);
   }
+  // External renames retain the old frontmatter names until the link is edited.
+  const aliases = new Map(), aliasNotes = new Map();
+  for (const record of Object.values(known)) {
+    const key = knownKey(record?.machine, record?.name);
+    for (const name of record?.noteNames ?? []) {
+      aliases.set(knownKey(record.machine, name), key);
+      if (!aliasNotes.has(key) && matches.has(name)) aliasNotes.set(key, matches.get(name));
+    }
+  }
+  const noteFor = (name, machine) => {
+    const key = knownKey(machine, name), owner = aliases.get(key);
+    return ((!owner || owner === key) && matches.get(name)) || aliasNotes.get(key) || null;
+  };
   for (const space of spaces) {
     const prefix = space.name.match(/^(.+?):\s+(.+)$/)?.[1];
     if (prefix && !prefixes.has(projectLabel(prefix))) prefixes.set(projectLabel(prefix), prefix);
@@ -249,7 +263,7 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
   }
   const groups = new Map();
   for (const space of spaces) {
-    const note = matches.get(space.name);
+    const note = noteFor(space.name, space.machine);
     const split = space.name.match(/^(.+?):\s+(.+)$/);
     const noteProject = note?.type === "project-index" ? note.file : projectTarget(note?.project);
     const overridden = Object.prototype.hasOwnProperty.call(overrides, space.id);
@@ -284,9 +298,25 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
     tasks.items.sort((a, b) => indices.get(a.space.id) - indices.get(b.space.id));
     result.push(tasks);
   }
+  // When a live rename collides with a real remembered row, keep both identities but
+  // show the live space at its actual name, not again at its deferred old key.
+  const liveById = new Map(spaces.map(space => [knownKey(space.machine, space.id), space]));
+  const hiddenRenames = new Set(), hiddenAliases = new Map(), collisions = new Set();
+  for (const [key, saved] of Object.entries(known)) {
+    const space = saved?.spaceId && liveById.get(knownKey(saved.machine, saved.spaceId));
+    if (!space || space.name === saved.name) continue;
+    const destination = knownKey(saved.machine, space.name), occupied = known[destination];
+    if (!occupied?.hadSpace && !occupied?.spaceId) continue;
+    const other = occupied.spaceId && liveById.get(knownKey(occupied.machine, occupied.spaceId));
+    if (other && other.name !== occupied.name) continue;
+    hiddenRenames.add(key);
+    collisions.add(destination);
+    if (!hiddenAliases.has(destination)) hiddenAliases.set(destination, []);
+    hiddenAliases.get(destination).push({ key, owner: destination });
+  }
   const byProject = new Map(result.filter(group => !group.tasks).map(group => [projectLabel(group.name), group]));
-  for (const saved of Object.values(known)) {
-    if (!saved || typeof saved.name !== "string" || typeof saved.project !== "string") continue;
+  for (const [identity, saved] of Object.entries(known)) {
+    if (hiddenRenames.has(identity) || !saved || typeof saved.name !== "string" || typeof saved.project !== "string") continue;
     const key = projectLabel(saved.project);
     let group = byProject.get(key);
     if (!group) {
@@ -299,6 +329,9 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
   }
   const taskRoots = new Set([...Object.keys(suppressed), ...tasks.items.filter(item => overrides[item.space.id] === null).map(item => knownKey(item.space.machine, projectLabel(item.space.name)))]);
   for (const group of result) if (!group.tasks) {
+    group.collidingKnownKeys = collisions;
+    group.hiddenRenameAliases = group.items.flatMap(item => hiddenAliases.get(knownKey(item.space.machine, item.space.name)) ?? []);
+    group.noteFor = noteFor;
     group.taskRoots = taskRoots;
     const preferred = new Map(), live = new Set();
     const consider = (name, machine, isLive, isReal = false) => {
@@ -319,7 +352,7 @@ export function groupSpaces(spaces, notes, overrides = {}, promoted = {}, known 
         return false;
       }
       if (!group.rememberedMain && [group.prefix, group.name].some(name => name && projectLabel(name) === projectLabel(saved.name))) {
-        group.rememberedMain = { space: null, name: saved.name, group: group.name, label: saved.name, note: group.matches?.get(saved.name) ?? null, machine: saved.machine ?? null };
+        group.rememberedMain = { space: null, name: saved.name, group: group.name, label: saved.name, note: noteFor(saved.name, saved.machine), machine: saved.machine ?? null };
       }
       return true;
     });
@@ -415,10 +448,10 @@ export function spaceTree(group, record = null) {
   }
   for (const saved of group.known ?? []) {
     const key = nodeKey(saved.machine, saved.name), identity = knownKey(saved.machine, saved.name);
-    if (exact.has(identity)) continue;
+    if (exact.has(identity) && !group.collidingKnownKeys?.has(identity)) continue;
     exact.add(identity);
     const item = group.rememberedMain && knownKey(group.rememberedMain.machine, group.rememberedMain.name) === identity
-      ? group.rememberedMain : { space: null, name: saved.name, group: group.name, label: saved.name, note: group.matches?.get(saved.name) ?? null, machine: saved.machine ?? null };
+      ? group.rememberedMain : { space: null, name: saved.name, group: group.name, label: saved.name, note: group.noteFor ? group.noteFor(saved.name, saved.machine) : group.matches?.get(saved.name) ?? null, machine: saved.machine ?? null };
     const node = { item, children: [], position: ordered.length };
     if (!nodes.has(key)) nodes.set(key, node);
     ordered.push(node);
@@ -430,7 +463,7 @@ export function spaceTree(group, record = null) {
     while ((separator = separators.exec(name))) {
       const ancestor = name.slice(0, separator.index), key = nodeKey(machine, ancestor);
       if (preferred.has(projectLabel(ancestor)) || group.taskRoots?.has(key) || !/:\s+/.test(ancestor) || [group.prefix, group.name].some(project => project && projectLabel(project) === projectLabel(ancestor))) continue;
-      const item = { space: null, name: ancestor, group: group.name, label: ancestor, note: group.matches?.get(ancestor) ?? null, machine };
+      const item = { space: null, name: ancestor, group: group.name, label: ancestor, note: group.noteFor ? group.noteFor(ancestor, machine) : group.matches?.get(ancestor) ?? null, machine };
       const node = { item, children: [], position: index };
       nodes.set(key, node);
       prefer(node);

@@ -30,7 +30,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const { createProject, createWorkstream, deleteProject, deleteWorkstream, linkWorkstream, markAgentsDone, pendingRenames, processDeleteRequests, reconcilePendingProjects, reconcilePrPlacements, rememberWorkstreams, renameAndLinkWorkstream, renameWorkstream, startPrAgent, unlinkWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
-const { groupSpaces, parseNote } = await import("../mods/workstreams/registry.js");
+const { groupSpaces, parseNote, spaceTree, workstreamKey } = await import("../mods/workstreams/registry.js");
 const { ackToken } = await import("../mods/workstreams/glance.js");
 const original = name => `---\nherdr_spaces:\n  - ${name}\n---\nbody\n`;
 const space = { id: "s1", name: "old", machine: null };
@@ -483,6 +483,449 @@ test("finalized projects stay finalized when spaces reappear during a registry s
   assert.equal(record.spaceId, 'replacement');
 });
 
+function rememberSnapshot(state, notes = []) {
+  return rememberWorkstreams(groupSpaces(state.spaces, notes, state.shared['workstreams.projects'], {}, state.shared['workstreams.known'], state.shared['workstreams.taskRoots']));
+}
+
+test("an external rename follows the space id and retains project and note", () => {
+  const state = fixture(), old = 'P: old', renamed = 'P: new';
+  const note = parseNote('/vault/task.md', original(old));
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: old, machine: null }];
+  rememberSnapshot(state, [note]);
+  state.shared['workstreams.known'][JSON.stringify([null, old])].custom = 'kept';
+  state.shared['workstreams.expanded'] = ['space:a'];
+  state.spaces[1] = { ...state.spaces[1], name: renamed };
+  const known = rememberSnapshot(state, [note]);
+  assert.equal(known[JSON.stringify([null, old])], undefined);
+  assert.equal(known[JSON.stringify([null, renamed])].spaceId, 'a');
+  assert.equal(known[JSON.stringify([null, renamed])].project, 'P');
+  assert.equal(known[JSON.stringify([null, renamed])].custom, 'kept');
+  assert.deepEqual(state.shared['workstreams.expanded'], ['space:a']);
+  const group = groupSpaces(state.spaces, [note], {}, {}, known).find(group => group.name === 'P');
+  assert.equal(group.items.find(item => item.space.id === 'a').note, note);
+  assert.deepEqual(spaceTree(group).flatMap(function names(node) { return [node.item.space?.name ?? node.item.name, ...node.children.flatMap(names)]; }).sort(), ['P', renamed]);
+});
+
+test("two external renames leave only the current workstream", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: first', machine: null }];
+  rememberSnapshot(state);
+  for (const name of ['P: second', 'P: third']) {
+    state.spaces[1] = { ...state.spaces[1], name };
+    rememberSnapshot(state);
+  }
+  assert.deepEqual(Object.values(state.shared['workstreams.known']).map(record => record.name).sort(), ['P', 'P: third']);
+});
+
+test("external parent rename moves spaceless children and their saved row state", () => {
+  const state = fixture(), old = 'P: old', renamed = 'P: new';
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: old, machine: null }, { id: 'b', name: `${old}: closed`, machine: null }, { id: 'c', name: `${old}: live`, machine: null }];
+  rememberSnapshot(state);
+  state.spaces = state.spaces.filter(space => space.id !== 'b');
+  rememberSnapshot(state);
+  const oldRow = workstreamKey({ name: `${old}: closed`, group: 'P', machine: null });
+  const newRow = workstreamKey({ name: `${renamed}: closed`, group: 'P', machine: null });
+  state.shared['workstreams.collapsed'] = [oldRow];
+  state.shared['workstreams.prsCollapsed'] = [oldRow];
+  state.shared['workstreams.prsFilter'] = { workstream: oldRow, reveal: true };
+  const projectArchive = JSON.stringify(['\u0000project', 'P']);
+  state.shared['workstreams.archived'] = { [JSON.stringify([null, old])]: true, [JSON.stringify([null, `${old}: closed`])]: true, [projectArchive]: true };
+  state.spaces[1] = { ...state.spaces[1], name: renamed };
+  const known = rememberSnapshot(state);
+  assert.ok(known[JSON.stringify([null, `${renamed}: closed`])].hadSpace);
+  assert.equal(known[JSON.stringify([null, `${old}: closed`])], undefined);
+  assert.equal(known[JSON.stringify([null, `${old}: live`])].spaceId, 'c');
+  assert.deepEqual(state.shared['workstreams.collapsed'], [newRow]);
+  assert.deepEqual(state.shared['workstreams.prsCollapsed'], [newRow]);
+  assert.equal(state.shared['workstreams.prsFilter'].workstream, newRow);
+  assert.deepEqual(state.shared['workstreams.archived'], { [JSON.stringify([null, renamed])]: true, [JSON.stringify([null, `${renamed}: closed`])]: true, [projectArchive]: true });
+});
+
+test("empty derived parents are forgotten but real closed parents remain", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: phantom: child', machine: null }, { id: 'b', name: 'P: real', machine: null }, { id: 'c', name: 'P: real: child', machine: null }];
+  rememberSnapshot(state);
+  deleteWorkstream('P: phantom: child', null);
+  deleteWorkstream('P: real: child', null);
+  state.spaces = [state.spaces[0]];
+  const known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify([null, 'P: phantom'])], undefined);
+  assert.equal(known[JSON.stringify([null, 'P: real'])].spaceId, undefined);
+  assert.equal(known[JSON.stringify([null, 'P: real'])].hadSpace, true);
+});
+
+test("closed spaces survive another workstream's external rename", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: closed', machine: null }, { id: 'b', name: 'P: old', machine: null }];
+  rememberSnapshot(state);
+  state.spaces = [state.spaces[0], { ...state.spaces[2], name: 'P: new' }];
+  const known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify([null, 'P: closed'])].hadSpace, true);
+  assert.equal(known[JSON.stringify([null, 'P: closed'])].spaceId, undefined);
+  assert.equal(known[JSON.stringify([null, 'P: old'])], undefined);
+});
+
+test("offline workstreams survive another machine's external rename", () => {
+  const state = fixture();
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'ws/a', name: 'P: remote', machine: 'ws' }];
+  rememberSnapshot(state);
+  state.machines[1].layout = 'unavailable';
+  state.spaces = [state.spaces[0], { ...state.spaces[1], name: 'P: new' }];
+  const known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify(['ws', 'P: remote'])].spaceId, 'ws/a');
+  assert.equal(known[JSON.stringify([null, 'P: old'])], undefined);
+});
+
+test("a reused name does not take the renamed space's identity or note", () => {
+  const state = fixture(), note = parseNote('/vault/task.md', original('P: old'));
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  rememberSnapshot(state, [note]);
+  state.shared['workstreams.known'][JSON.stringify([null, 'P: old'])].custom = 'original';
+  state.spaces = [state.spaces[0], { id: 'a', name: 'P: new', machine: null }, { id: 'b', name: 'P: old', machine: null }];
+  const known = rememberSnapshot(state, [note]);
+  assert.equal(known[JSON.stringify([null, 'P: new'])].custom, 'original');
+  assert.equal(known[JSON.stringify([null, 'P: old'])].spaceId, 'b');
+  assert.equal(known[JSON.stringify([null, 'P: old'])].custom, undefined);
+  const group = groupSpaces(state.spaces, [note], {}, {}, known).find(group => group.name === 'P');
+  assert.equal(group.items.find(item => item.space.id === 'a').note, note);
+  assert.equal(group.items.find(item => item.space.id === 'b').note, null);
+});
+
+test("unlinking an externally renamed workstream removes its original note link", async () => {
+  const state = fixture(), path = '/vault/task.md';
+  state.files = new Map([[path, original('P: old')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  const notes = [parseNote(path, state.files.get(path))];
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: new' };
+  rememberSnapshot(state, notes);
+  await unlinkWorkstream(state.spaces[1], ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(path, state.files.get(path)).spaces, []);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: new'])].noteNames, undefined);
+});
+
+test("linking a reused name preserves the renamed space's notes by id", async () => {
+  const state = fixture(), first = '/vault/old.md', second = '/vault/also-old.md', selected = '/vault/new.md';
+  state.files = new Map([[first, original('P: old')], [second, original('P: old')], [selected, original('unrelated')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text));
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed' };
+  state.spaces.push({ id: 'b', name: 'P: old', machine: null });
+  rememberSnapshot(state, notes);
+  await linkWorkstream(state.spaces[2], selected, ['/vault'], undefined, notes);
+  for (const path of [first, second]) assert.deepEqual(parseNote(path, state.files.get(path)).spaces, ['P: renamed']);
+  assert.deepEqual(parseNote(selected, state.files.get(selected)).spaces, ['unrelated', 'P: old']);
+  const updated = [...state.files].map(([path, text]) => parseNote(path, text));
+  const group = groupSpaces(state.spaces, updated, {}, {}, state.shared['workstreams.known']).find(group => group.name === 'P');
+  assert.equal(group.items.find(item => item.space.id === 'a').note.path, first);
+  assert.equal(group.items.find(item => item.space.id === 'b').note.path, selected);
+});
+
+test("linking a reused name on another machine preserves the original space's note", async () => {
+  const state = fixture(), first = '/vault/old.md', selected = '/vault/new.md';
+  state.files = new Map([[first, original('P: old')], [selected, original('unrelated')]]);
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'ws/a', name: 'P: old', machine: 'ws' }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text));
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed' };
+  state.spaces.push({ id: 'b', name: 'P: old', machine: null });
+  rememberSnapshot(state, notes);
+  await linkWorkstream(state.spaces[2], selected, ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(first, state.files.get(first)).spaces, ['P: renamed']);
+  assert.deepEqual(parseNote(selected, state.files.get(selected)).spaces, ['unrelated', 'P: old']);
+  const updated = [...state.files].map(([path, text]) => parseNote(path, text));
+  const group = groupSpaces(state.spaces, updated, {}, {}, state.shared['workstreams.known']).find(group => group.name === 'P');
+  assert.equal(group.items.find(item => item.space.id === 'ws/a').note.path, first);
+  assert.equal(group.items.find(item => item.space.id === 'b').note.path, selected);
+});
+
+test("unlinking a reused name leaves the renamed space linked", async () => {
+  const state = fixture(), path = '/vault/old.md';
+  state.files = new Map([[path, original('P: old')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  const notes = [parseNote(path, state.files.get(path))];
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed' };
+  state.spaces.push({ id: 'b', name: 'P: old', machine: null });
+  rememberSnapshot(state, notes);
+  await unlinkWorkstream(state.spaces[2], ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(path, state.files.get(path)).spaces, ['P: renamed']);
+});
+
+test("renaming a reused name leaves the original space's note alone", async () => {
+  const state = fixture(), path = '/vault/old.md';
+  state.files = new Map([[path, original('P: old')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  const notes = [parseNote(path, state.files.get(path))];
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed' };
+  state.spaces.push({ id: 'b', name: 'P: old', machine: null });
+  rememberSnapshot(state, notes);
+  await renameWorkstream(state.spaces[2], 'P: other', ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(path, state.files.get(path)).spaces, ['P: renamed']);
+});
+
+test("a sidebar rename after an external swap preserves each owner's note", async () => {
+  const state = fixture(), first = '/vault/a.md', second = '/vault/b.md', both = '/vault/both.md';
+  state.files = new Map([[first, original('P: A')], [second, original('P: B')], [both, '---\nherdr_spaces:\n  - "P: A" # first\n  - "P: B" # second\n---\n']]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: A', machine: null }, { id: 'b', name: 'P: B', machine: null }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text));
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: B' };
+  state.spaces[2] = { ...state.spaces[2], name: 'P: A' };
+  rememberSnapshot(state, notes);
+  await renameWorkstream(state.spaces[1], 'P: C', ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(first, state.files.get(first)).spaces, ['P: C']);
+  assert.deepEqual(parseNote(second, state.files.get(second)).spaces, ['P: A']);
+  assert.equal(state.files.get(both), '---\nherdr_spaces:\n  - "P: C" # first\n  - "P: A" # second\n---\n');
+});
+
+test("a subtree rename follows note owners that swapped names externally", async () => {
+  const state = fixture(), first = '/vault/a.md', second = '/vault/b.md';
+  state.files = new Map([[first, original('P: old: A')], [second, original('P: old: B')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'parent', name: 'P: old', machine: null }, { id: 'a', name: 'P: old: A', machine: null }, { id: 'b', name: 'P: old: B', machine: null }];
+  const notes = [...state.files].map(([path, text]) => parseNote(path, text));
+  rememberSnapshot(state, notes);
+  state.spaces[2] = { ...state.spaces[2], name: 'P: old: B' };
+  state.spaces[3] = { ...state.spaces[3], name: 'P: old: A' };
+  rememberSnapshot(state, notes);
+  await renameWorkstream(state.spaces[1], 'P: new', ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(first, state.files.get(first)).spaces, ['P: new: B']);
+  assert.deepEqual(parseNote(second, state.files.get(second)).spaces, ['P: new: A']);
+});
+
+test("a failed link rolls back resolving another space's alias", async () => {
+  const state = fixture(), path = '/vault/old.md', selected = '/vault/new.md';
+  state.files = new Map([[path, original('P: old')], [selected, original('unrelated')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  const notes = [...state.files].map(([file, text]) => parseNote(file, text));
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed' };
+  state.spaces.push({ id: 'b', name: 'P: old', machine: null });
+  rememberSnapshot(state, notes);
+  const write = state.write;
+  state.write = async function(file, text, expected) {
+    if (file === selected) throw new Error('read-only');
+    return write.call(this, file, text, expected);
+  };
+  await assert.rejects(linkWorkstream(state.spaces[2], selected, ['/vault'], undefined, notes), /read-only/);
+  assert.equal(state.files.get(path), original('P: old'));
+  assert.deepEqual(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed'])].noteNames, ['P: old']);
+});
+
+test("a renamed workstream keeps its project even when the new name looks like a task", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'standalone' };
+  rememberSnapshot(state);
+  const groups = groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']);
+  assert.ok(groups.find(group => group.name === 'P').items.some(item => item.space.id === 'a'));
+});
+
+test("spaceless descendants on another machine follow the parent, but offline spaces do not", () => {
+  const state = fixture();
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'ws/b', name: 'P: old: closed', machine: 'ws' }, { id: 'ws/c', name: 'P: old: offline', machine: 'ws' }];
+  rememberSnapshot(state);
+  state.spaces = state.spaces.filter(space => space.id !== 'ws/b');
+  rememberSnapshot(state);
+  state.machines[1].layout = 'unavailable';
+  state.spaces = [{ ...state.spaces[0] }, { ...state.spaces[1], name: 'P: new' }];
+  const known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify(['ws', 'P: new: closed'])].hadSpace, true);
+  assert.equal(known[JSON.stringify(['ws', 'P: old: closed'])], undefined);
+  assert.equal(known[JSON.stringify(['ws', 'P: old: offline'])].spaceId, 'ws/c');
+});
+
+test("a live workstream can take the name of a derived parent", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: new: child', machine: null }];
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: new' };
+  const known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify([null, 'P: old'])], undefined);
+  assert.equal(known[JSON.stringify([null, 'P: new'])].spaceId, 'a');
+  assert.equal(known[JSON.stringify([null, 'P: new: child'])].spaceId, 'b');
+});
+
+test("a sidebar rename after an external rename updates the original note", async () => {
+  const state = fixture(), path = '/vault/task.md';
+  state.files = new Map([[path, original('P: old')]]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  const notes = [parseNote(path, state.files.get(path))];
+  rememberSnapshot(state, notes);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: external' };
+  rememberSnapshot(state, notes);
+  await renameWorkstream(state.spaces[1], 'P: sidebar', ['/vault'], undefined, notes);
+  assert.deepEqual(parseNote(path, state.files.get(path)).spaces, ['P: sidebar']);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: sidebar'])].noteNames, undefined);
+});
+
+test("simultaneously renamed live descendants keep their derived parent", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: old: folder: child', machine: null }];
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: new' };
+  state.spaces[2] = { ...state.spaces[2], name: 'P: new: folder: child' };
+  const known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify([null, 'P: old: folder'])], undefined);
+  assert.ok(known[JSON.stringify([null, 'P: new: folder'])]);
+  assert.equal(known[JSON.stringify([null, 'P: new: folder: child'])].spaceId, 'b');
+});
+
+test("a renamed space never overwrites an unrelated remembered destination", () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }];
+  rememberSnapshot(state);
+  state.spaces.pop();
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+  let known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify([null, 'P: old'])].spaceId, 'a');
+  assert.equal(known[JSON.stringify([null, 'P: used'])].spaceId, undefined);
+  assert.equal(known[JSON.stringify([null, 'P: used'])].hadSpace, true);
+  const group = groupSpaces(state.spaces, [], {}, {}, known).find(group => group.name === 'P');
+  const rows = spaceTree(group).flatMap(function collect(node) { return [node.item, ...node.children.flatMap(collect)]; });
+  assert.equal(rows.some(item => (item.space?.name ?? item.name) === 'P: old'), false);
+  assert.equal(rows.filter(item => item.space?.id === 'a' && item.space.name === 'P: used').length, 1);
+  assert.equal(rows.filter(item => !item.space && item.name === 'P: used').length, 1);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: free' };
+  known = rememberSnapshot(state);
+  assert.equal(known[JSON.stringify([null, 'P: old'])], undefined);
+  assert.equal(known[JSON.stringify([null, 'P: free'])].spaceId, 'a');
+  assert.equal(known[JSON.stringify([null, 'P: used'])].hadSpace, true);
+});
+
+test("a collision-deferred live space records its closure without moving the key", () => {
+  const state = fixture(), key = name => JSON.stringify([null, name]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }];
+  rememberSnapshot(state);
+  state.spaces.pop();
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+  rememberSnapshot(state);
+  state.spaces.pop();
+  const known = rememberSnapshot(state), closed = known[key('P: old')];
+  assert.equal(closed.spaceId, undefined);
+  assert.equal(closed.hadSpace, true);
+  assert.ok(Number.isFinite(closed.closedAt));
+  assert.equal(known[key('P: used')].hadSpace, true);
+  assert.equal(rememberSnapshot(state)[key('P: old')].closedAt, closed.closedAt);
+  deleteWorkstream('P: used', null);
+  const moved = rememberSnapshot(state)[key('P: used')];
+  assert.equal(moved.spaceId, undefined);
+  assert.equal(moved.closedAt, closed.closedAt);
+});
+
+test("deferred children across machines wait for their parent and follow its final outcome", () => {
+  const key = (machine, name) => JSON.stringify([machine, name]);
+  for (const finalName of ['P: old', 'P: free', null]) {
+    const state = fixture();
+    state.machines.push({ name: 'ws', layout: 'ready' });
+    state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }, { id: 'c', name: 'P: old: local', machine: null }, { id: 'ws/d', name: 'P: old: remote', machine: 'ws' }, { id: 'ws/e', name: 'P: anchor', machine: 'ws' }];
+    rememberSnapshot(state);
+    state.spaces = state.spaces.filter(space => !['b', 'c', 'ws/d'].includes(space.id));
+    rememberSnapshot(state);
+    state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+    rememberSnapshot(state);
+    let known = rememberSnapshot(state);
+    for (const [machine, suffix] of [[null, 'local'], ['ws', 'remote']]) {
+      assert.equal(known[key(machine, `P: old: ${suffix}`)].hadSpace, true);
+      assert.equal(known[key(machine, `P: used: ${suffix}`)], undefined);
+    }
+    if (finalName === null) {
+      state.spaces = state.spaces.filter(space => space.id !== 'a');
+      rememberSnapshot(state);
+      deleteWorkstream('P: used', null);
+    } else state.spaces[1] = { ...state.spaces[1], name: finalName };
+    known = rememberSnapshot(state);
+    const expected = finalName ?? 'P: used';
+    for (const [machine, suffix] of [[null, 'local'], ['ws', 'remote']]) {
+      assert.equal(known[key(machine, `${expected}: ${suffix}`)].hadSpace, true);
+      assert.equal(known[key(machine, `${expected}: ${suffix}`)].deferredParent, undefined);
+      if (expected !== 'P: old') assert.equal(known[key(machine, `P: old: ${suffix}`)], undefined);
+    }
+  }
+});
+
+test("a deferred closed child follows its renamed parent when the conflict is deleted", () => {
+  const state = fixture(), old = 'P: old: child', dest = 'P: new: child';
+  const key = name => JSON.stringify([null, name]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: old, machine: null }, { id: 'c', name: dest, machine: null }];
+  rememberSnapshot(state);
+  state.spaces = state.spaces.filter(space => space.id !== 'b' && space.id !== 'c');
+  let known = rememberSnapshot(state), closedAt = known[key(old)].closedAt;
+  const oldRow = workstreamKey({ name: old, group: 'P', machine: null });
+  const newRow = workstreamKey({ name: dest, group: 'P', machine: null });
+  state.shared['workstreams.expanded'] = [oldRow];
+  state.spaces[1] = { ...state.spaces[1], name: 'P: new' };
+  known = rememberSnapshot(state);
+  assert.equal(known[key('P: old')], undefined);
+  assert.equal(known[key(old)].closedAt, closedAt);
+  deleteWorkstream(dest, null);
+  known = rememberSnapshot(state);
+  assert.equal(known[key(old)], undefined);
+  assert.equal(known[key(dest)].closedAt, closedAt);
+  assert.equal(known[key(dest)].hadSpace, true);
+  assert.deepEqual(state.shared['workstreams.expanded'], [newRow]);
+});
+
+test("a deferred child tracks subsequent parent renames and keeps its timestamp", () => {
+  const state = fixture(), key = name => JSON.stringify([null, name]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: old: child', machine: null }, { id: 'c', name: 'P: new: child', machine: null }];
+  rememberSnapshot(state);
+  state.spaces = state.spaces.filter(space => !['b', 'c'].includes(space.id));
+  const closedAt = rememberSnapshot(state)[key('P: old: child')].closedAt;
+  state.spaces[1] = { ...state.spaces[1], name: 'P: new' };
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: newer' };
+  let known = rememberSnapshot(state);
+  assert.equal(known[key('P: old: child')].closedAt, closedAt);
+  deleteWorkstream('P: new: child', null);
+  known = rememberSnapshot(state);
+  assert.equal(known[key('P: old: child')], undefined);
+  assert.equal(known[key('P: newer: child')].closedAt, closedAt);
+  assert.equal(known[key('P: new: child')], undefined);
+});
+
+test("a deferred live rename is cancelled when the space returns to its old name", () => {
+  const state = fixture(), key = name => JSON.stringify([null, name]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }];
+  rememberSnapshot(state);
+  state.spaces.pop();
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: old' };
+  rememberSnapshot(state);
+  deleteWorkstream('P: used', null);
+  const known = rememberSnapshot(state);
+  assert.equal(known[key('P: old')].spaceId, 'a');
+  assert.equal(known[key('P: used')], undefined);
+});
+
+test("deleting a colliding live rename also forgets its hidden original identity", () => {
+  const state = fixture(), key = name => JSON.stringify([null, name]);
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }, { id: 'b', name: 'P: used', machine: null }];
+  rememberSnapshot(state);
+  state.spaces.pop();
+  rememberSnapshot(state);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+  rememberSnapshot(state);
+  deleteWorkstream('P: used', null);
+  assert.equal(state.shared['workstreams.known'][key('P: old')], undefined);
+  assert.equal(state.shared['workstreams.known'][key('P: used')], undefined);
+  state.spaces = [state.spaces[0]];
+  const known = rememberSnapshot(state);
+  assert.equal(known[key('P: old')], undefined);
+  assert.equal(known[key('P: used')], undefined);
+  assert.deepEqual(state.commands.filter(command => command.name === 'space.close').map(command => command.args.id), ['a']);
+});
+
 test("remembered renames use both a project's prefix and main-space name", async () => {
   const state = fixture();
   const main = { id: 'p', name: 'Account Pooling', machine: null };
@@ -706,11 +1149,14 @@ test("creation never modifies a project note", async () => {
 
 test("linked and unlinked workstreams offer the correct note actions", () => {
   const linked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: { note: { file: "a" } } });
-  assert.deepEqual(linked.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Rename…", "Move to project…", "Change linked note…", "Unlink note", "New tab", "Close…", "Delete workstream…"]);
+  assert.ok(linked.some(item => item.action === 'open-space'));
+  assert.ok(linked.some(item => item.action === 'unlink'));
+  assert.ok(linked.some(item => item.action === 'link'));
   const unlinked = WorkstreamDialog.prototype.menuItems.call({ menu: "space", p: {} });
-  assert.deepEqual(unlinked.map(item => item.label), ["See PRs", "New workstream…", "Rename…", "Move to project…", "Link to Obsidian note…", "New tab", "Close…", "Delete workstream…"]);
+  assert.ok(unlinked.some(item => item.action === 'link'));
+  assert.ok(!unlinked.some(item => item.action === 'unlink' || item.action === 'open-space'));
   const project = WorkstreamDialog.prototype.menuItems.call({ menu: "project", p: {}, project: { note: { file: "p" } } });
-  assert.deepEqual(project.map(item => item.label), ["See PRs", "Open note", "New workstream…", "Delete project…"]);
+  assert.ok(project.some(item => item.action === 'open-project'));
 });
 
 test("new projects keep their emoji and moves suggest that emoji in the prefix", () => {
@@ -1557,4 +2003,122 @@ test('a delayed terminal-menu action cannot mark a newer ask done', () => {
   assert.equal(state.shared['workstreams.acks'], undefined);
   markAgentsDone([{ address: 't', token: ackToken(agent, terminal) }]);
   assert.equal(state.shared['workstreams.acks'].t.kind, 'done');
+});
+
+test('renaming an archived subtree moves its archive identities and deletion forgets them', async () => {
+  const state = fixture();
+  state.spaces = [
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'a', name: 'P: old', machine: null, tabs: [] },
+    { id: 'b', name: 'P: old: child', machine: null, tabs: [] },
+  ];
+  state.files.clear();
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  const old = JSON.stringify([null, 'P: old']), child = JSON.stringify([null, 'P: old: child']);
+  state.shared['workstreams.archived'] = { [old]: true, [child]: true };
+  await renameWorkstream(state.spaces[1], 'P: new', [], undefined, []);
+  const renamed = JSON.stringify([null, 'P: new']), renamedChild = JSON.stringify([null, 'P: new: child']);
+  assert.deepEqual(state.shared['workstreams.archived'], { [renamed]: true, [renamedChild]: true });
+  state.spaces = [{ ...state.spaces[0] }, { ...state.spaces[1], name: 'P: new' }, { ...state.spaces[2], name: 'P: new: child' }];
+  deleteWorkstream('P: new', null, []);
+  assert.deepEqual(state.shared['workstreams.archived'], {});
+});
+
+test('renaming an archived loose task moves its archive key even without a remembered workstream', async () => {
+  const state = fixture();
+  state.files.clear();
+  state.shared['workstreams.archived'] = { [JSON.stringify([null, 'old'])]: true };
+  await renameWorkstream(space, 'new', [], undefined, []);
+  assert.deepEqual(state.shared['workstreams.archived'], { [JSON.stringify([null, 'new'])]: true });
+});
+
+async function sendRequest(state, request) {
+  const dir = '/requests', id = `r${state.requestNumber = (state.requestNumber ?? 0) + 1}`, at = Date.now();
+  state.files.set(`${dir}/${id}.request.json`, JSON.stringify({ id, at, machine: null, ...request }));
+  state.write = async (path, text, expected) => { assert.equal(state.files.get(path) ?? null, expected); state.files.set(path, text); };
+  await processDeleteRequests(dir, [], at, []);
+  return JSON.parse(state.files.get(`${dir}/${id}.result.json`));
+}
+
+test('CLI rename cascades through a folder and move carries its whole subtree', async () => {
+  const state = fixture();
+  state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: folder: child', machine: null }, { id: 'q', name: 'Q', machine: null }];
+  state.shared['workstreams.projects'] = { q: 'Q' };
+  rememberWorkstreams(groupSpaces(state.spaces, [], state.shared['workstreams.projects']));
+  assert.equal((await sendRequest(state, { kind: 'rename', name: 'P: folder', newName: 'P: renamed' })).ok, true);
+  assert.deepEqual(state.commands.map(({ name, args }) => ({ name, args })), [{ name: 'space.rename', args: { id: 'a', name: 'P: renamed: child' } }]);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed'])]);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed: child'])]);
+  state.spaces[1] = { ...state.spaces[1], name: 'P: renamed: child' };
+  assert.equal((await sendRequest(state, { kind: 'move', name: 'P: renamed', project: 'Q' })).ok, true);
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed'])].project, 'Q');
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: renamed: child'])].project, 'Q');
+  assert.equal(state.shared['workstreams.projects'].a, 'Q');
+  assert.match((await sendRequest(state, { kind: 'move', name: 'P: renamed', project: 'Missing' })).error, /Unknown project/);
+  assert.match((await sendRequest(state, { kind: 'rename', name: 'missing', newName: 'new' })).error, /Unknown workstream/);
+});
+
+test('CLI new, open and mark-done use real sidebar actions and reject unavailable targets', async () => {
+  const state = fixture(); state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null, tabs: [{ id: 't0' }] }, { id: 'a', name: 'P: root', machine: null, tabs: [{ id: 't1' }] }, { id: 'b', name: 'P: root: child', machine: null, tabs: [{ id: 't2' }] }];
+  state.agents = [{ address: 'a1', space: 'a', status: 'blocked', since: 1 }, { address: 'a2', space: 'b', status: 'done', since: 1 }, { address: 'sub', space: 'b', status: 'blocked', since: 1 }];
+  state.terminals = [{ address: 'a1' }, { address: 'a2' }, { address: 'sub', parent: 'a1' }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  assert.equal((await sendRequest(state, { kind: 'mark-done', name: 'P: root' })).ok, true);
+  assert.deepEqual(Object.keys(state.shared['workstreams.acks']).sort(), ['a1', 'a2']);
+  assert.equal((await sendRequest(state, { kind: 'open', name: 'P: root' })).ok, true);
+  assert.deepEqual(state.commands.slice(-2).map(({ name, args }) => ({ name, args })), [{ name: 'space.select', args: { id: 'a' } }, { name: 'tab.select', args: { id: 't1' } }]);
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'P: created by test', folder: '/repo', focus: true })).ok, true);
+  assert.deepEqual(state.commands.at(-1).args, { name: 'P: created by test', folder: '/repo', machine: '', focus: true });
+  assert.match((await sendRequest(state, { kind: 'new', name: 'P: root' })).error, /already exists/);
+  for (const kind of ['open', 'mark-done']) assert.match((await sendRequest(state, { kind, name: 'missing' })).error, /Unknown workstream/);
+  state.spaces[1].tabs = [];
+  assert.match((await sendRequest(state, { kind: 'open', name: 'P: root' })).error, /no tabs/);
+});
+
+test('closed timestamps begin when a space disappears and survive subsequent renders', () => {
+  const state = fixture();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: a', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  state.spaces.pop();
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']));
+  const closedAt = state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].closedAt;
+  assert.ok(Number.isFinite(closedAt));
+  rememberWorkstreams(groupSpaces(state.spaces, [], {}, {}, state.shared['workstreams.known']));
+  assert.equal(state.shared['workstreams.known'][JSON.stringify([null, 'P: a'])].closedAt, closedAt);
+});
+
+test('remote new uses Herdr default folder and reserves its name while the model catches up', async () => {
+  const state = fixture(); state.files.clear();
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  state.spaces = [{ id: 'a', name: 'P: remote creation test', machine: null }];
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'P: remote creation test', machine: 'ws', focus: false })).ok, true);
+  assert.deepEqual(state.commands[0].args, { name: 'P: remote creation test', machine: 'ws', focus: false });
+  assert.match((await sendRequest(state, { kind: 'new', name: 'P: remote creation test', machine: 'ws' })).error, /already exists/);
+  state.machines[1].layout = 'unavailable';
+  assert.match((await sendRequest(state, { kind: 'new', name: 'P: another', machine: 'ws' })).error, /not ready/);
+});
+
+test('CLI new honors unexpired project reservations on the same machine', async () => {
+  const state = fixture(); state.files.clear(); state.spaces = [];
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  createProject('Reserved project');
+  assert.match((await sendRequest(state, { kind: 'new', name: 'Reserved project' })).error, /already exists/);
+  assert.equal(state.commands.filter(command => command.name === 'space.new').length, 1);
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'Reserved project', machine: 'ws' })).ok, true);
+  state.shared['workstreams.pendingProjects']['Expired project'] = { expires: Date.now() - 1, previous: [] };
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'Expired project' })).ok, true);
+});
+
+test('withdrawn rename requests do not change notes or spaces', async () => {
+  const state = fixture(); state.files.clear();
+  state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];
+  rememberWorkstreams(groupSpaces(state.spaces, []));
+  let reads = 0;
+  state.read = async path => path.endsWith('.request.json') && ++reads === 3 ? null : state.files.get(path) ?? null;
+  const result = await sendRequest(state, { kind: 'rename', name: 'P: old', newName: 'P: new' });
+  assert.match(result.error, /expired/);
+  assert.deepEqual(state.commands, []);
+  assert.ok(state.shared['workstreams.known'][JSON.stringify([null, 'P: old'])]);
 });

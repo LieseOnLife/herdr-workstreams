@@ -1,12 +1,21 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { props, theme, shared, setShared, run, layout, window, checking } from "herdr";
+import { props, theme, shared, setShared, run, notify, spaces, layout, window, checking } from "herdr";
 
 const HISTORY = "workstreams.notifications";
 const FILTER = "workstreams.notifications.filter";
 const OPENED = "workstreams.notifications.opened";
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 const DAY_HEIGHT = 26, ROW_HEIGHT = 76;
+
+function openAction(action) {
+  if (action.name !== "workstreams.open-pr-target") { run(action.name, action.args ?? {}); return; }
+  const { id, name, machine } = action.args ?? {}, available = spaces();
+  const target = available.find(space => space.id === id && (space.machine ?? null) === (machine ?? null))
+    ?? available.find(space => space.name === name && (space.machine ?? null) === (machine ?? null));
+  if (target) run("space.select", { id: target.id });
+  else notify({ title: "Workstream no longer available", body: name ?? "", level: "info" });
+}
 
 const titleFor = n => n.details?.name
   ? n.title.replace(/^oh-my-pi(?= (?:finished|needs you)\b)/i, n.details.name)
@@ -163,7 +172,7 @@ export default class Notifications extends View {
     const item = (shared(HISTORY) ?? []).find(n => `notification:${n.id}` === key);
     if (!item) return;
     this.mark(new Set([item.id]));
-    if (item.action?.name) run(item.action.name, item.action.args ?? {});
+    if (item.action?.name) openAction(item.action);
   }
 
   render(cx) {

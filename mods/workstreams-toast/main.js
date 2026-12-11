@@ -1,7 +1,7 @@
 // Herdr's toast presentation, with a persistent shared notification history.
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, openOverlay, run, theme, shared, setShared, checking, agents, panes, spaces, terminals, settings } from "herdr";
+import { props, closeOverlay, openOverlay, run, notify, theme, shared, setShared, checking, agents, panes, spaces, terminals, settings } from "herdr";
 
 const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
 const HISTORY = "workstreams.notifications";
@@ -10,6 +10,15 @@ const OVERLAY_RETENTION = 14 * 24 * 60 * 60 * 1000;
 const OPEN = "workstreams.toasts.open";
 const QUEUE = "workstreams.toasts.queue";
 const WIDTH = 340, HEIGHT = 72, INSET = 16, GAP = 8;
+
+function openAction(action) {
+  if (action.name !== "workstreams.open-pr-target") { run(action.name, action.args ?? {}); return; }
+  const { id, name, machine } = action.args ?? {}, available = spaces();
+  const target = available.find(space => space.id === id && (space.machine ?? null) === (machine ?? null))
+    ?? available.find(space => space.name === name && (space.machine ?? null) === (machine ?? null));
+  if (target) run("space.select", { id: target.id });
+  else notify({ title: "Workstream no longer available", body: name ?? "", level: "info" });
+}
 
 // Matches the labels used by the workstreams sidebar and tab bar.
 const stripTag = s => s.replace(/^((?:π|[^\p{L}\p{N}])*)\p{Lu}[\p{Lu}\p{N}_-]{1,15}:\s+(?=\S)/u, "$1");
@@ -287,7 +296,7 @@ export default class Toast extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.dismiss(); })
       .on_click(() => {
-        if (p.action?.name) run(p.action.name, p.action.args ?? {});
+        if (p.action?.name) openAction(p.action);
         this.dismiss();
       })
       .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))

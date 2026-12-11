@@ -16,6 +16,9 @@ One sidebar in the [Herdr app](https://herdr.dev) for everything in flight: proj
 - **Ticket chips** sit under a workstream's agents: the Jira ticket in the note's `link` (and any Jira URL in `herdr_links`) with its status, and `📋 5/12` for the note's OpenSpec change, counting the checkboxes in its `tasks.md`. Click one to open the ticket or the file.
 
 A workstream stays in the sidebar until you explicitly delete it, even after its last tab closes, its last child is deleted, or its machine goes offline. A workstream with no tabs can be folded or unfolded; right-click and choose **New tab** to open one there. An offline workstream shows `offline` until its machine is available again. Loose tasks without a project are not remembered. Moving a workstream to Tasks makes its space a loose task and forgets that workstream; its nested workstreams remain in their project. To move one without a space to Tasks, open a tab there first.
+Renames made outside the sidebar are followed too.
+
+Right-click a workstream or project and choose **Archive** to move it to the folded Archive group at the bottom of Projects. Its tabs keep running and its agents no longer count in the status chips. Right-click an archived row and choose **Unarchive** to put it back; you can still delete it there. A workstream with at least one PR, all merged, and no working or needs-you agents shows **✅**: click it to archive that workstream.
 
 **The PRs tab**, next to **Projects** at the top, is where pull requests live: each project, then each workstream, then one row per PR with its icon, stack position (`8.2`, or the PR number), title, and who it's waiting on (`you`, `review`, `CI`, `draft`, `approved`, `PR below`). A workstream's PRs are its stack, found from its branches and its linked note. Merged and closed PRs fold into a `✅ N` count after 24 working hours, then into the `🗄 N` archive after 96; click a count to see its PRs. Weekends don't count toward their age. Click a row to open the PR on GitHub; the **GitHub** button (or `⌘G`) opens the Herdr GitHub popup.
 
@@ -55,6 +58,8 @@ The Dock badge counts the agents that need you (now or otherwise), but not check
 
 In Projects, click the status chips under the tabs to show matching workstreams; select several to combine them, or **All** to clear the filter. Scroll the chip row sideways if it doesn't fit. **Needs you** includes urgent asks. Counts are online agents, not workstreams. Ancestors stay visible but dim when they don't match; folded rows can match their rollup. In a matching workstream, other agents and shells hide; click **N more** to show them. Offline workstreams don't match. The selection is remembered, including in the rail, and doesn't affect the PRs tab or `herdr-workstreams ls`.
 
+The search box below the chips filters workstreams by name as you type. It combines with the selected statuses and shows matching rows' ancestors dimmed. Click **×** or press Escape to clear it. Search is not remembered between sessions and doesn't take keyboard focus until clicked.
+
 ## Knowing when an agent needs you
 
 Herdr only marks an agent as waiting while a question form is open. Agents that ask in the text of a reply look done. So the sidebar also shows **needs you** when an agent's glance:
@@ -62,7 +67,7 @@ Herdr only marks an agent as waiting while a question form is open. Agents that 
 - starts with `❓`: its last reply ended on a question or listed asks for you, e.g. `❓ Should guest checkout keep the old flow?` or `❓ 2 asks: …`
 - starts with `🅿️`, or contains `needs you: N` where N is above 0, e.g. `🅿️ parked: pr3 waits on 1Password · needs you: 2`
 
-Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small publishers for OMP, pi, Claude Code and Codex, kept in [ai_config](https://github.com/LieseOnLife/ai_config). Other agents show Herdr's own status.
+Focusing an agent's pane in the active Herdr window marks its current ask **checked**. A new glance or agent turn makes it **needs you** again. Right-click an agent, terminal, workstream or project and choose **Mark done** to mark the current ask or completion idle until its next glance or turn; on a workstream or project it applies to eligible agents under it. The glance comes from small [publishers](publishers/README.md) for OMP, pi, Claude Code and Codex. Other agents show Herdr's own status.
 
 A glance that starts with `🚨` or `❗`, or says `needs you now` (e.g. `🚨 urgent: prod creds expire in 10 min`), is **needs you now**: red, above needs you in every rollup, and it posts its own toast once per line, which opens the agent when clicked.
 
@@ -81,18 +86,37 @@ It only types into an agent that's done or idle: never into a running turn, and 
 The sidebar writes what it shows to `${HERDR_APP_HOME:-~/.config/herdr-app}/workstreams-state.json`, and `herdr-workstreams` reads it, so an agent can see where it sits without being told:
 
 ```sh
-herdr-workstreams          # this terminal's workstream, project, PRs, tickets, and its sibling workstreams' agents
-herdr-workstreams ls       # every workstream by project
-herdr-workstreams ls --json # either here or ls as JSON
-herdr-workstreams --terminal t7 --file /path/to/workstreams-state.json # another terminal or snapshot
-herdr-workstreams delete 'Website: Checkout redesign'             # select the root on the local machine
-herdr-workstreams delete 'Website: Checkout redesign' --machine ws # select the root on a remote machine
-herdr-workstreams delete-project 'Website'                         # delete the whole project
+herdr-workstreams                         # this terminal's workstream and siblings
+herdr-workstreams ls --json               # every workstream by project
+herdr-workstreams needs                   # agents and PRs waiting on you
+herdr-workstreams notifications --unread --limit 20
+herdr-workstreams tidy                    # suggestions only; never deletes anything
+herdr-workstreams rename 'Website: Old' 'Website: New' --project 'Website'
+herdr-workstreams move 'Website: New' --project 'Another project'
+herdr-workstreams new 'Website: Search' --machine ws --folder /home/bits/dd/site
+herdr-workstreams mark-done 'Website: Search' --machine ws
+herdr-workstreams open 'Website: Search' --machine ws
+herdr-workstreams delete 'Website: Search' --machine ws
+herdr-workstreams delete-project 'Website'
+herdr-workstreams help rename
 ```
 
-It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts. Subagents aren't in the sidebar, so they get an error that says to ask their parent. The file is the sidebar's last render, so it goes stale while the Herdr window is hidden.
+It finds the terminal from `$HC_TERMINAL_ID`, which Herdr sets in every terminal it starts; `--terminal t7` selects another. Subagents aren't in the sidebar, so they get an error that says to ask their parent. Read commands use the sidebar's last render, which goes stale while the Herdr window is hidden; `--file` selects another snapshot. All commands accept `--json`. `needs` includes checked agents and PRs waiting on you; `notifications` does not mark entries read.
 
-`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines; `--machine` selects the root and defaults to the local machine. `delete-project` deletes every workstream in the named project, closes their tabs, and unlinks the project and deleted workstreams from their notes without deleting the notes. Both return a JSON result; an unknown workstream or project is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Herdr must be running with the workstreams mod loaded. These commands are for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
+Named workstream commands select the local machine by default; use `--machine` to select another. Rename cascades through descendants and updates linked notes; `--project` moves the subtree as well. Move changes the subtree's project without changing its names. New refuses an existing name, starts in the local home or Herdr's default remote folder unless `--folder` is given, and keeps focus where it is unless `--focus` is given. Mark done covers eligible agents in the selected workstream and its descendants. Open selects its first tab.
+
+`tidy` suggests explicit delete commands for spaceless workstreams with only closed PRs, rows without a space for at least 14 days, ghost rows, and empty projects. It never deletes. The 14-day clock starts when the sidebar observes the space close, including the first observation after this update. A workstream isn't suggested if deleting it would affect a live, offline, or archived row, including descendants on other machines. Read results use the last sidebar snapshot, so inspect each suggestion before running it.
+
+`delete` closes tabs and forgets the selected workstream and everything shown under it, across machines. `delete-project` deletes every workstream in the named project, closes their tabs, and unlinks the project and deleted workstreams from their notes without deleting the notes. Both return a JSON result; an unknown workstream or project is an error. If any affected machine is offline, deletion is refused until it returns, unless it has no remembered spaces to close. Mutating commands require Herdr running with the workstreams mod loaded. These commands are for Saje and orchestrator agents; swarm leads delete only when she asks, and subagents ask their lead.
+
+For zsh completion, add the clone's `completions` directory to `fpath` **before** `compinit` in `~/.zshrc` (replace the path with your clone):
+
+```zsh
+fpath=(~/repos/herdr-workstreams/completions $fpath)
+autoload -Uz compinit && compinit
+```
+
+Completion reads workstream and project names from `herdr-workstreams ls --json`.
 
 ## Reorder and nest
 
@@ -114,6 +138,8 @@ Pickers, prompts and confirmations have **Cancel**; Escape closes them too. A ru
 
 The **Notifications** button beside Files and Changes keeps your last 1000 notifications. It shows the unread count in the needs-you color; opening it marks the visible rows read. Scroll to see older notifications, click one to jump to its source, or use **Mark all read**. Notifications for agents include their name, last glance and workstream, captured when the toast arrived. Hover over a glance to read it in full. Toasts stay visible for 10 seconds longer than Herdr's usual or requested timeout. Right-click a toast to close it without removing it from the list. Identical titles and bodies received within five seconds are combined.
 
+PR notifications report new unanswered review threads, failing checks, approvals and merges. The first observation of each PR is silent; the sidebar remembers what it has seen across restarts. Click a notification to open its workstream.
+
 Use **All / Unread** to filter the list; read notifications stay visible until you change filters, reopen the panel, or a new notification arrives.
 
 History and read state live in Herdr's persisted shared state: it is the documented state available to all mods, updates the badge and panel live, and survives restarts without coordinating separate file writes.
@@ -132,6 +158,8 @@ herdr-app check ~/.config/herdr-app/mods/agent-link
 ```
 
 The installer copies the seven mods into `${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods` and links `herdr-workstreams` into `${HERDR_WORKSTREAMS_BIN:-$HOME/.local/bin}`. Herdr loads a symlinked folder, but did not live-reload changes in its target on macOS. Rerun the installer to update the managed copies; it refuses to replace a different existing folder or link, and leaves any other `herdr-workstreams` alone. The installer does not modify layouts or key bindings.
+
+Run `./install.sh --publishers` to also link the optional agent glance publishers, or add `--dry-run` to preview without writing. An identical existing copy becomes a link; different files and links are left alone. See [publisher setup](publishers/README.md) for each agent and its hook settings.
 
 To use them, clone Herdr's `main` layout (0.1.19 or later) and make these edits:
 - replace the `spaces` and `agents` blocks in `sidebar-lists` with one block whose content is `{ "mod": "workstreams" }`
