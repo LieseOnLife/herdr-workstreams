@@ -165,7 +165,7 @@ export function tidy(snapshot, machine, now = Date.now()) {
     if (item.project) occupied.add(item.project);
   }
   for (const item of snapshot.workstreams) {
-    if ((machine !== undefined && item.machine !== machine) || item.offline || item.archived) continue;
+    if ((machine !== undefined && item.machine !== machine) || item.offline || item.archived || item.deleteSafe !== true) continue;
     let reason;
     if (item.space === null && item.hadSpace === false && !children.has(JSON.stringify([item.project, item.name]))) reason = "Never had a space and has no descendants";
     else if (!item.space && item.hadSpace && Number.isFinite(item.closedAt) && now - item.closedAt >= 14 * 86400000) reason = "No space for at least 14 days";
@@ -181,10 +181,11 @@ export function main(argv, env, out = console.log, err = console.error) {
   const values = new Set(["--machine", "--project", "--folder", "--terminal", "--file", "--limit"]), flags = new Set(["--json", "--focus", "--unread", "--help", "-h"]);
   const options = {}, positional = [];
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (values.has(arg)) {
-      if (!argv[i + 1] || argv[i + 1].startsWith("--") || Object.hasOwn(options, arg)) { err(USAGE); return 2; }
-      options[arg] = argv[++i];
+    const arg = argv[i], equals = arg.indexOf("="), option = equals < 0 ? arg : arg.slice(0, equals);
+    if (values.has(option)) {
+      const value = equals < 0 ? argv[++i] : arg.slice(equals + 1);
+      if (!value || value.startsWith("--") || Object.hasOwn(options, option)) { err(USAGE); return 2; }
+      options[option] = value;
     } else if (flags.has(arg)) options[arg] = true;
     else if (arg.startsWith("-")) { err(`Unknown argument: ${arg}\n${USAGE}`); return 2; }
     else positional.push(arg);

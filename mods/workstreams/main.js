@@ -1362,9 +1362,9 @@ export default class Workstreams extends View {
             this.prObservations.set(pull, { repo: info.repo, number: pr.number, title: pr.title, action, state });
           }
         }
-        if ((!inbox || !unfiledStale(pr)) && pr.state !== "MERGED" && pr.state !== "CLOSED" && (count || pr.reviewDecision === "CHANGES_REQUESTED"))
-          needsYou.add(`${key}#${pr.number}`);
-        sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count, needsYou: pr.state !== "MERGED" && pr.state !== "CLOSED" && Boolean(count || pr.reviewDecision === "CHANGES_REQUESTED") });
+        const waiting = (!inbox || !unfiledStale(pr)) && pr.state !== "MERGED" && pr.state !== "CLOSED" && Boolean(count || pr.reviewDecision === "CHANGES_REQUESTED");
+        if (waiting) needsYou.add(`${key}#${pr.number}`);
+        sink.push({ repo: info.repo, number: pr.number, title: pr.title, url: pr.url, branch: pr.headRefName ?? null, state: pullIcon(pr, count), threads: count, needsYou: waiting });
       }
       if (draw && pulls.length) {
         const scope = inbox ? "no-workstream" : targetSpace ?? `project-${project.name}`, rowKey = `${scope}-${key}`;
@@ -1604,9 +1604,10 @@ export default class Workstreams extends View {
       if (entries.length !== Object.keys(overrides).length) setShared("workstreams.projects", Object.fromEntries(entries));
     }
     if (!checking() && this.registryReady) this.reconcileRegistry(ss, overrides);
-    const groups = groupSpaces(ss, this.notes, overrides, promotedProjects(), knownWorkstreams(), taskRoots());
+    const priorKnown = knownWorkstreams();
+    const groups = groupSpaces(ss, this.notes, overrides, promotedProjects(), priorKnown, taskRoots());
     const blockedNames = new Set(Object.values(pendingRenames(allSpaces)).flatMap(request => request.oldKeys ?? []));
-    const remembered = checking() ? knownWorkstreams() : rememberWorkstreams(groups, blockedNames, this.registryReady);
+    const remembered = checking() ? priorKnown : rememberWorkstreams(groups, blockedNames, this.registryReady);
     for (const group of groups) {
       const visit = node => {
         const item = node.item, machine = item.space?.machine ?? item.machine ?? null;
@@ -1680,6 +1681,30 @@ export default class Workstreams extends View {
         if (!key) continue;
         archiveItems.set(entry.item, key);
         if (!inherited && (!projectArchived || entry.depth === 0)) archiveRoots.push({ group, entry });
+      }
+    }
+    // Deletion sees closing spaces and freshly reconciled records, even if the sidebar does not.
+    const deletionGroups = deleting.size || remembered !== priorKnown
+      ? groupSpaces(allSpaces.filter(space => !unavailable.has(space.machine ?? null)), this.notes, overrides, promotedProjects(), remembered, taskRoots()) : groups;
+    const unsafeAliases = new Set(), unsafeDeletes = new Set(), deletionTargets = new Set(), unsafeNodes = new Set(), archivedDeleteNodes = new Set();
+    for (const group of deletionGroups === groups ? groups : [...groups, ...deletionGroups]) for (const alias of [...(group.mergedKnownKeys ?? []), ...(group.hiddenRenameAliases ?? [])]) {
+      const record = remembered[alias.key];
+      if (archived[alias.key] || (record?.archiveId && archived[`space:${record.archiveId}`]) || record?.spaceId) unsafeAliases.add(alias.owner);
+    }
+    const listedForDeletion = new Set(allSpaces.map(space => space.machine ?? null)), unfolded = new Set();
+    for (const group of deletionGroups) {
+      if (group.tasks) continue;
+      const entries = orders.get(group) ?? treeOrder(group, unfolded), projectArchived = Boolean(archived[archivedProjectKey(group.name)]);
+      for (const { item, parent } of entries) if (projectArchived || (parent && archivedDeleteNodes.has(parent.item)) || archived[archivedItemKey(item, remembered, archived)]) archivedDeleteNodes.add(item);
+      for (let index = entries.length - 1; index >= 0; index--) {
+        const { item, parent } = entries[index], machine = item.space?.machine ?? item.machine ?? null;
+        const identity = knownKey(machine, workstreamName(item)), layout = layoutByMachine.get(machine);
+        if (remembered[identity]) deletionTargets.add(identity);
+        const offline = layout === "unavailable" || layout === "loading" || (machine !== null && (layout !== "ready" || !listedForDeletion.has(machine)));
+        if (item.space || offline || archivedDeleteNodes.has(item) || unsafeAliases.has(identity) || unsafeNodes.has(item)) {
+          unsafeDeletes.add(identity);
+          if (parent) unsafeNodes.add(parent.item);
+        }
       }
     }
     const archivedSpaces = new Set([...archiveItems.keys()].map(item => item.space?.id).filter(Boolean));
@@ -1863,6 +1888,7 @@ export default class Workstreams extends View {
           offline: Boolean(item.offline), archived: archiveItems.has(item), status: rowStatus, note: item.note?.path ?? null,
           tabs: item.space?.tabs?.length ?? 0, hadSpace: Boolean(remembered[knownKey(item.space?.machine ?? item.machine, workstreamName(item))]?.hadSpace),
           closedAt: remembered[knownKey(item.space?.machine ?? item.machine, workstreamName(item))]?.closedAt ?? null,
+          deleteSafe: !group.tasks && deletionTargets.has(knownKey(item.space?.machine ?? item.machine, workstreamName(item))) && !unsafeDeletes.has(knownKey(item.space?.machine ?? item.machine, workstreamName(item))),
           agents: members.map(agent => {
             const terminal = terminalByAddress.get(agent.address);
             return { address: agent.address, label: this.agentLabel(agent, terminal), status: agent.status, glance: publishedGlance(terminal) ?? this.glances?.[agent.address]?.line ?? "" };

@@ -544,7 +544,9 @@ async function executeRequest(request, notes, dirs, alive, permit) {
     if (!machines().some(item => (item.name ?? null) === machine && item.layout === "ready")) throw new Error("The machine layout is not ready");
     const key = knownKey(machine, name), now = Date.now();
     for (const [pending, expires] of pendingCreations) if (expires <= now) pendingCreations.delete(pending);
-    if (spaces().some(item => item.name === name && (item.machine ?? null) === machine) || knownWorkstreams()[key] || pendingCreations.has(key)) throw new Error(`A workstream named ${name} already exists on this machine`);
+    const pendingProjects = shared("workstreams.pendingProjects") ?? {};
+    const reserved = Object.entries(pendingProjects).some(([pendingName, pending]) => pending?.expires > now && (pending.machine ?? null) === machine && (pending.name ?? pendingName) === name);
+    if (spaces().some(item => item.name === name && (item.machine ?? null) === machine) || knownWorkstreams()[key] || pendingCreations.has(key) || reserved) throw new Error(`A workstream named ${name} already exists on this machine`);
     ensureActive(alive);
     pendingCreations.set(key, now + 60000);
     try { await createWorkstream(name, null, alive, { machine, folder: request.folder, focus: request.focus }); }

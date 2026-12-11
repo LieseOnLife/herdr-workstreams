@@ -2048,6 +2048,17 @@ test('remote new uses Herdr default folder and reserves its name while the model
   assert.match((await sendRequest(state, { kind: 'new', name: 'P: another', machine: 'ws' })).error, /not ready/);
 });
 
+test('CLI new honors unexpired project reservations on the same machine', async () => {
+  const state = fixture(); state.files.clear(); state.spaces = [];
+  state.machines.push({ name: 'ws', layout: 'ready' });
+  createProject('Reserved project');
+  assert.match((await sendRequest(state, { kind: 'new', name: 'Reserved project' })).error, /already exists/);
+  assert.equal(state.commands.filter(command => command.name === 'space.new').length, 1);
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'Reserved project', machine: 'ws' })).ok, true);
+  state.shared['workstreams.pendingProjects']['Expired project'] = { expires: Date.now() - 1, previous: [] };
+  assert.equal((await sendRequest(state, { kind: 'new', name: 'Expired project' })).ok, true);
+});
+
 test('withdrawn rename requests do not change notes or spaces', async () => {
   const state = fixture(); state.files.clear();
   state.spaces = [{ id: 'p', name: 'P', machine: null }, { id: 'a', name: 'P: old', machine: null }];

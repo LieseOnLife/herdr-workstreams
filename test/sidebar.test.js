@@ -4,7 +4,7 @@ import { registerHooks } from "node:module";
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { main as cliMain } from '../bin/herdr-workstreams.mjs';
+import { main as cliMain, tidy } from '../bin/herdr-workstreams.mjs';
 
 const modules = {
   "gpui-kit": `
@@ -3404,6 +3404,74 @@ test('snapshot carries notifications, closed workstreams and note-only empty pro
   assert.ok(snapshot.projects.some(project => project.name === 'Empty'));
 });
 
+test('tidy excludes a closed parent with live remote or archived descendants', () => {
+  const { state, view } = fixture([
+    { id: 'p', name: 'P', machine: null, tabs: [] },
+    { id: 'a', name: 'P: parent', machine: null, tabs: [] },
+    { id: 'b', name: 'P: parent: archived', machine: null, tabs: [] },
+    { id: 'ws/c', name: 'P: parent: remote', machine: 'ws', tabs: [] },
+    { id: 'safe', name: 'P: safe', machine: null, tabs: [] },
+  ]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  renderFixture(view, state);
+  state.spaces = state.spaces.filter(space => !['a', 'b', 'safe'].includes(space.id));
+  renderFixture(view, state);
+  for (const name of ['P: parent', 'P: parent: archived', 'P: safe']) state.shared['workstreams.known'][JSON.stringify([null, name])].closedAt = 1;
+  state.shared['workstreams.archived'] = { [JSON.stringify([null, 'P: parent: archived'])]: true };
+  renderFixture(view, state);
+  let names = tidy(JSON.parse(view.snapshot)).map(item => item.name);
+  assert.ok(!names.includes('P: parent'));
+  assert.ok(names.includes('P: safe'));
+  state.spaces = state.spaces.filter(space => space.id !== 'ws/c');
+  renderFixture(view, state);
+  names = tidy(JSON.parse(view.snapshot)).map(item => item.name);
+  assert.ok(!names.includes('P: parent'), 'archived descendant remains protected after the remote closes');
+});
+
+test('tidy accounts for closing descendants that deletion can still select', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: parent', machine: null, tabs: [] }, { id: 'b', name: 'P: parent: child', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  renderFixture(view, state);
+  state.spaces = state.spaces.filter(space => space.id !== 'a');
+  renderFixture(view, state);
+  state.shared['workstreams.known'][JSON.stringify([null, 'P: parent'])].closedAt = 1;
+  state.shared['workstreams.deleting'] = ['b'];
+  renderFixture(view, state);
+  const snapshot = JSON.parse(view.snapshot);
+  assert.ok(!snapshot.workstreams.some(item => item.space === 'b'));
+  assert.ok(!tidy(snapshot).some(item => item.name === 'P: parent'));
+});
+
+test('tidy excludes colliding closed rows that delete a live renamed space', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'a', name: 'P: old', machine: null, tabs: [] }, { id: 'b', name: 'P: used', machine: null, tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  renderFixture(view, state);
+  state.spaces.pop();
+  renderFixture(view, state);
+  state.shared['workstreams.known'][JSON.stringify([null, 'P: used'])].closedAt = 1;
+  state.spaces[1] = { ...state.spaces[1], name: 'P: used' };
+  renderFixture(view, state);
+  const snapshot = JSON.parse(view.snapshot);
+  assert.ok(snapshot.workstreams.some(row => row.name === 'P: used' && row.space === null));
+  assert.ok(snapshot.workstreams.some(row => row.name === 'P: used' && row.space === 'a'));
+  assert.ok(!tidy(snapshot).some(item => item.name === 'P: used'));
+});
+
+test('tidy protects an archived hidden identity included in deletion', () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null, tabs: [] }, { id: 'ws/other', name: 'P: other', machine: 'ws', tabs: [] }]);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }];
+  const local = JSON.stringify([null, 'P: closed']), remote = JSON.stringify(['ws', 'P: closed']);
+  state.shared['workstreams.known'] = {
+    [local]: { name: 'P: closed', machine: null, project: 'P', hadSpace: true, closedAt: 1 },
+    [remote]: { name: 'P: closed', machine: 'ws', project: 'P' },
+  };
+  state.shared['workstreams.archived'] = { [remote]: true };
+  renderFixture(view, state);
+  const snapshot = JSON.parse(view.snapshot);
+  assert.ok(snapshot.workstreams.some(item => item.name === 'P: closed' && item.machine === null));
+  assert.ok(!tidy(snapshot).some(item => item.name === 'P: closed'));
+});
+
 test('snapshot marks changes requested even when a draft has a different icon', () => {
   const pr = { number: 1, title: 'Draft', state: 'OPEN', isDraft: true, reviewDecision: 'CHANGES_REQUESTED', headRefName: 'b1', baseRefName: 'main', url: 'https://github.com/a/b/pull/1' };
   const { view, render } = pullFixture([pr]);
@@ -3413,15 +3481,25 @@ test('snapshot marks changes requested even when a draft has a different icon', 
   assert.equal(pull.needsYou, true);
 });
 
-test('snapshot keeps archived unfiled PRs waiting on you for CLI needs', t => {
+test('stale unfiled PRs do not appear in CLI needs, while recent ones do', t => {
   t.mock.method(Date, 'now', () => new Date(2026, 11, 20, 12).getTime());
   const { state, view, render } = inboxFixture();
-  view.searchPulls.set('first', searchRecord([searchPull(9, { reviewDecision: 'CHANGES_REQUESTED' })]));
+  view.searchPulls.set('first', searchRecord([
+    searchPull(9, { reviewDecision: 'CHANGES_REQUESTED' }),
+    searchPull(10, { reviewDecision: 'CHANGES_REQUESTED', updatedAt: new Date(2026, 11, 19, 12).toISOString() }),
+  ]));
   render();
-  const pull = JSON.parse(view.snapshot).unfiledPulls[0];
-  assert.equal(pull.number, 9);
-  assert.equal(pull.needsYou, true);
-  assert.equal(state.badge, '');
+  const snapshot = JSON.parse(view.snapshot);
+  assert.equal(snapshot.unfiledPulls.find(pull => pull.number === 9).needsYou, false);
+  assert.equal(snapshot.unfiledPulls.find(pull => pull.number === 10).needsYou, true);
+  assert.equal(state.badge, '1');
+  const path = join(mkdtempSync(join(tmpdir(), 'herdr-needs-')), 'snapshot.json');
+  try {
+    writeFileSync(path, JSON.stringify(snapshot));
+    let output;
+    assert.equal(cliMain(['needs', '--file', path, '--json'], {}, line => output = line), 0);
+    assert.deepEqual(JSON.parse(output).pulls.map(pull => pull.number), [10]);
+  } finally { rmSync(path, { force: true }); }
 });
 
 test('archive follows a loose task by space ID across external rename and name reuse', () => {

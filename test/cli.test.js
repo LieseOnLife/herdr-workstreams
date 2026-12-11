@@ -220,7 +220,7 @@ test('help and read commands expose useful JSON and reject bad arguments', () =>
 
 test('needs, notifications and tidy use snapshot data without changing it', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'workstreams-queries-')), 'state.json'), now = Date.now();
-  const base = { project: 'P', parent: null, machine: null, offline: false, status: null, agents: [], shells: [], pulls: [], tickets: [], tabs: 0 };
+  const base = { project: 'P', parent: null, machine: null, offline: false, deleteSafe: true, status: null, agents: [], shells: [], pulls: [], tickets: [], tabs: 0 };
   const data = { workstreams: [
     { ...base, name: 'P: active', space: 'a', tabs: 1, agents: [{ address: 't1', label: 'Lead', status: 'checked', glance: 'question' }], pulls: [{ repo: 'a/b', number: 1, url: 'https://github.com/a/b/pull/1', state: '✏️', needsYou: true }] },
     { ...base, name: "P: ghost's", space: null, hadSpace: false },
@@ -258,6 +258,7 @@ test('mutation commands dispatch options and propagate sidebar errors', () => {
     [['move', 'P: a', '--project', 'Q'], { kind: 'move', project: 'Q', machine: null }],
     [['new', 'P: a', '--folder', '/tmp/work', '--focus'], { kind: 'new', folder: '/tmp/work', focus: true }],
     [['mark-done', 'P: a'], { kind: 'mark-done' }], [['open', 'P: a'], { kind: 'open' }], [['delete', 'P: a', '--json'], { kind: 'delete' }],
+    [['move', 'P: a', '--project=Q', '--machine=ws', '--json'], { kind: 'move', project: 'Q', machine: 'ws' }],
   ]) {
     const result = run(args); assert.equal(result.status, 0, result.stderr);
     const request = JSON.parse(result.stdout).request;
@@ -266,6 +267,22 @@ test('mutation commands dispatch options and propagate sidebar errors', () => {
   for (const args of [['rename', 'missing', 'new'], ['move', 'missing', '--project', 'Q'], ['new', 'missing'], ['mark-done', 'missing'], ['open', 'missing']]) {
     const result = run(args); assert.equal(result.status, 1); assert.match(result.stderr, /Unknown workstream/);
   }
+});
+
+test('equals-form options work for reads and reject empty, duplicate, and boolean values', () => {
+  let output;
+  assert.equal(main(['ls', `--file=${file}`, '--machine=ws', '--json'], {}, line => output = line), 0);
+  assert.ok(JSON.parse(output).workstreams.every(item => item.machine === 'ws'));
+  for (const args of [['ls', '--file='], ['ls', '--file=a', '--file', 'b'], ['ls', '--json=true'], ['move', 'P: a', '--project=']])
+    assert.equal(main(args, {}, () => {}, () => {}), 2, args.join(' '));
+});
+
+test('tidy refuses old snapshots without a verified deletion selection', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'workstreams-old-state-')), 'state.json');
+  writeFileSync(path, JSON.stringify({ workstreams: [{ name: 'P: old', project: 'P', space: null, machine: null, hadSpace: true, closedAt: 1, tabs: 0, pulls: [] }], projects: [] }));
+  let output;
+  assert.equal(main(['tidy', '--file', path, '--json'], {}, line => output = line), 0);
+  assert.deepEqual(JSON.parse(output), []);
 });
 
 test('zsh completion offers commands and preserves names with spaces', t => {
