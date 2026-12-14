@@ -1,11 +1,11 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, home, layout, layoutOptions, machines, nextCommand, notify, panes, props, readTextFile, run, setAgentOrder, setBadge, setShared, settings, shared, spaces, terminals, theme, watchFolder, window, writeTextFile } from "herdr";
-import { EMOJI, STATUS_RANK, adjacentSpace, blockMoves, foldChange, foldKeys, groupSpaces, knownKey, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, workstreamKey, workstreamName } from "./registry.js";
+import { EMOJI, STATUS_RANK, adjacentSpace, agentLink, blockMoves, foldChange, foldKeys, groupSpaces, knownKey, mainItem, parseNote, projectLabel, promotions, registryEventMatches, reparentName, sortGroups, spaceTree, stripTitleTag, treeOrder, workstreamKey, workstreamName } from "./registry.js";
 import { ackToken, agentStatus, effectiveStatus, markable, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, setArchived, showWorkstreamOverlay, taskRoots, WorkstreamDialog } from "./interactions.js";
+import { archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, setArchived, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
@@ -899,7 +899,7 @@ export default class Workstreams extends View {
   openDialog(menu, details = {}) {
     this.cancelDrag();
     const popup = ["add", "project", "space", "pull", "terminal"].includes(menu);
-    const menuRows = popup ? WorkstreamDialog.prototype.menuItems.call({ menu, p: details, project: details.project }).length : 0;
+    const menuSize = popup ? menuHeight(WorkstreamDialog.prototype.menuItems.call({ menu, p: details, project: details.project })) : 0;
     const groups = groupSpaces(spaces(), this.notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
     const projects = groups.filter(group => !group.tasks).map(group => ({ name: group.name, note: group.projectNote }));
     for (const note of this.notes) if (note.type === "project-index" && !projects.some(project => projectLabel(project.name) === projectLabel(note.file)))
@@ -917,7 +917,7 @@ export default class Workstreams extends View {
     });
     const currentProject = groups.find(group => (!details.space?.withoutSpace || !details.space.group || projectLabel(group.name) === projectLabel(details.space.group))
       && treeOrder(group, new Set()).some(entry => details.space?.withoutSpace ? !entry.item.space && entry.item.name === details.space.name : details.space?.id && entry.item.space?.id === details.space.id));
-    showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 280, height: Math.min(400, menuRows * 31 + 10) } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
+    showWorkstreamOverlay({ mod: "workstreams", kind: popup ? "popup" : "dialog", ...(popup ? { at: "pointer", width: 280, height: menuSize + 10 } : { width: 440, height: ["new", "rename"].includes(menu) ? 180 : 500 }),
       props: { dialog: true, menu, notes: this.notes, projects, workstreams, currentProject: currentProject && !currentProject.tasks ? currentProject.name : null, dirs: this.dirs, vaultRoot: this.vaultRoot, vaultName: this.vaultName, ...details } });
   }
 
@@ -963,7 +963,7 @@ export default class Workstreams extends View {
       }).on_mouse_down("right", (_event, cx) => {
         cx.stop_propagation();
         const agent = this.agentsByAddress?.get(address);
-        this.openDialog("terminal", { terminal: address, doneTargets: agent && markable(agent.status) ? [address] : [] });
+        this.openDialog("terminal", { terminal: address, doneTargets: agent && markable(agent.status) ? [address] : [], link: agent ? agentLink(label, address) : null });
       });
   }
 

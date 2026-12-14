@@ -1,3 +1,7 @@
+// Keep these two in sync with stripTitleTag and agentLink in mods/workstreams/registry.js.
+const stripTitleTag = title => title.replace(/^((?:π|[^\p{L}\p{N}])*)\p{Lu}[\p{Lu}\p{N}_-]{1,15}:\s+(?=\S)/u, "$1");
+const agentLink = (label, address) => `[${label.replace(/[\\[\]]/g, "\\$&")} (${address})](herdr://agent/${address})`;
+
 // Herdr's shipped menu items, with workstreams terminal actions.
 export function menuItems(p, git, all, allPanes, allAgents = [], acks = {}) {
   p = p ?? {};
@@ -27,6 +31,8 @@ export function menuItems(p, git, all, allPanes, allAgents = [], acks = {}) {
           : ["Send right-clicks to pane", "terminal.right_click", { terminal: term.address, to: "program" }]] : []),
         ...(parent ? [[`Send back to ${parent.name || parent.address}`, "terminal.park", { terminal: term.address }]] : []),
         ...(canMarkDone ? [["Mark done", "workstreams.mark-done", { terminal: tg.terminal, token: JSON.stringify([agent.since ?? null, glance]) }]] : []),
+        ...(agent ? [["Copy Herdr link", "workstreams.copy-link", {
+          text: agentLink(stripTitleTag(term?.name || agent.pane_name || agent.title || agent.program?.name || agent.address), agent.address) }]] : []),
         ...(term?.state === "live" ? [["Move to workstream…", "workstreams.move-terminal", { terminal: term.address }]] : []),
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
