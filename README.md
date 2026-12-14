@@ -60,6 +60,12 @@ In Projects, click the status chips under the tabs to show matching workstreams;
 
 The search box below the chips filters workstreams by name as you type. It combines with the selected statuses and shows matching rows' ancestors dimmed. Click **×** or press Escape to clear it. Search is not remembered between sessions and doesn't take keyboard focus until clicked.
 
+## Machines
+
+Remote workstreams, tasks, agents and shells show their machine in a muted pill; laptop rows have no pill. Offline workstreams keep their machine tag. On the narrow rail, hover a row to see its machine instead.
+
+When workstreams span more than one machine, the chips below the status filters show workstream counts for **Laptop** and each remote machine. Counts include offline workstreams but exclude archived ones. An inferred folder doesn't count toward a machine until it has had its own space. Select one or more, or **All** to clear the selection. The selection is remembered and combines with status and search; matching rows keep their ancestors dimmed. The PRs tab and `herdr-workstreams ls` remain unfiltered, and `ls` text marks remote workstreams with their machine in brackets.
+
 ## Knowing when an agent needs you
 
 Herdr only marks an agent as waiting while a question form is open. Agents that ask in the text of a reply look done. So the sidebar also shows **needs you** when an agent's glance:

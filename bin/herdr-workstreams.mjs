@@ -86,7 +86,7 @@ export function formatList(snapshot) {
   for (const [name, items] of [...projects].sort(([a], [b]) => (a === "") - (b === "") || a.localeCompare(b))) {
     lines.push(name || "Tasks");
     for (const item of items) {
-      lines.push(`  ${item.name} · ${statusWord(item.status)}`);
+      lines.push(`  ${item.name} · ${statusWord(item.status)}${item.machine && !(item.space === null && item.hadSpace === false) ? ` [${item.machine}]` : ""}`);
       for (const agent of item.agents) lines.push(`    ${agentLine(agent)}`);
       for (const pr of item.pulls) lines.push(`    ${pullLine(pr)}`);
     }

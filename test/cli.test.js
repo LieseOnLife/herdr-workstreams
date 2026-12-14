@@ -53,6 +53,19 @@ test("ls groups every workstream by project, tasks last", () => {
   assert.match(out, /  Dentist forms · no agents/);
 });
 
+test("ls text appends the machine to remote workstreams without changing JSON", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "workstreams-remote-")), "state.json");
+  writeFileSync(path, JSON.stringify({ ...snapshot, workstreams: [snapshot.workstreams[0], { ...snapshot.workstreams[1], name: 'Remote', machine: 'ws' },
+    { ...snapshot.workstreams[2], name: 'Inferred folder', space: null, machine: 'ws', hadSpace: false }] }));
+  let out = '';
+  assert.equal(main(['ls', '--file', path], {}, line => { out = line; }), 0);
+  assert.match(out, /Remote · needs you now \[ws\]/);
+  assert.match(out, /Pooling: fallback · working\n/);
+  assert.match(out, /Inferred folder · no agents\n?$/);
+  assert.equal(main(['ls', '--json', '--file', path], {}, line => { out = line; }), 0);
+  assert.equal(JSON.parse(out).workstreams[1].machine, 'ws');
+});
+
 test("checked workstreams and agents are preserved in JSON and text", () => {
   const path = join(mkdtempSync(join(tmpdir(), "workstreams-checked-")), "state.json");
   const checked = { ...snapshot.workstreams[0], status: "checked", agents: [{ ...snapshot.workstreams[0].agents[0], status: "checked" }] };

@@ -24,51 +24,59 @@
   <text x="226" y="95" font-size="9.5" fill="#6a4757" text-anchor="middle">Working 1</text>
   <rect x="255" y="82" width="34" height="18" rx="9" fill="#fbe8f0" fill-opacity="0.6"/>
   <text x="272" y="95" font-size="9.5" fill="#8a6474" text-anchor="middle">Idle 0</text>
-  <g>
+  <rect x="9" y="104" width="35" height="18" rx="9" fill="#e0a9c2"/>
+  <text x="26.5" y="117" font-size="9.5" fill="#3b2130" text-anchor="middle">All 5</text>
+  <rect x="48" y="104" width="55" height="18" rx="9" fill="#fbe8f0"/>
+  <text x="75.5" y="117" font-size="9.5" fill="#6a4757" text-anchor="middle">Laptop 4</text>
+  <rect x="107" y="104" width="37" height="18" rx="9" fill="#fbe8f0"/>
+  <text x="125.5" y="117" font-size="9.5" fill="#6a4757" text-anchor="middle">ws 1</text>
+  <g transform="translate(0 22)">
   <polyline points="19,124 23.5,129 28,124" fill="none" stroke="#d6337a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="37" y="133" font-size="20" fill="#d6337a" font-weight="900">🚀 Website</text>
   <text x="284" y="130" font-size="11" fill="#d6337a" text-anchor="end">● needs you</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <polyline points="31,158 35.5,163 40,158" fill="none" stroke="#b0306f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="49" y="167" font-size="15" fill="#b0306f" font-weight="700">Launch</text>
   <text x="284" y="166" font-size="11" fill="#d6337a" text-anchor="end">● needs you</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <rect x="8" y="177" width="284" height="30" rx="8" fill="#e0a9c2"/>
   <polyline points="43,188 47.5,193 52,188" fill="none" stroke="#b0306f" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="61" y="197" font-size="15" fill="#b0306f" font-weight="700">Checkout redesign</text>
   <text x="284" y="196" font-size="11" fill="#d6337a" text-anchor="end">● needs you</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <text x="60" y="226" font-size="13" fill="#3b2130">π Wire the cart API</text>
   <text x="284" y="226" font-size="11" fill="#1c7880" text-anchor="end">● checked</text>
   <text x="62" y="243" font-size="11" fill="#755062">❓ Keep the old guest checkout flow?</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <text x="60" y="272" font-size="13" fill="#3b2130">π Review #415</text>
   <text x="284" y="272" font-size="11" fill="#d6337a" text-anchor="end">● needs you</text>
   <text x="62" y="289" font-size="11" fill="#755062">❓ Should the coupon field be required?</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <text x="60" y="318" font-size="13" fill="#3b2130">π Review #412</text>
   <text x="284" y="318" font-size="11" fill="#3b6fd6" text-anchor="end">● working</text>
   <text x="62" y="335" font-size="11" fill="#755062">Checking the cart total.</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <text x="60" y="364" font-size="13" fill="#3b2130">zsh</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <rect x="60" y="377" width="114" height="18" rx="5" fill="#fbe8f0"/>
   <text x="65" y="390" font-size="10.5" fill="#6a4757">CHK-12 · In Progress</text>
   <rect x="177" y="377" width="44" height="18" rx="5" fill="#fbe8f0"/>
   <text x="182" y="390" font-size="10.5" fill="#6a4757">📋 5/12</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <text x="49" y="431" font-size="15" fill="#b0306f" font-weight="700">Remote build</text>
+  <rect x="145" y="416" width="25" height="18" rx="5" fill="#fbe8f0"/>
+  <text x="157.5" y="429" font-size="10" fill="#6a4757" text-anchor="middle">ws</text>
   <text x="284" y="430" font-size="11" fill="#6a4757" text-anchor="end">offline</text>
   </g>
-  <g>
+  <g transform="translate(0 22)">
   <text x="37" y="480" font-size="20" fill="#d6337a" font-weight="900">Dentist forms</text>
   </g>
   <text x="16" y="678" font-size="12" fill="#755062">⚙  Settings</text>

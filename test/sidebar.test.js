@@ -35,7 +35,7 @@ const modules = {
     export const agents = () => state().agents ?? [], appHome = () => '/home/.config/herdr-app', checking = () => false, focused = () => state().focus ?? null, home = () => '/home', layout = () => state().layout ?? null;
     export const machines = () => state().machines ?? [{ name: null, layout: 'ready' }], panes = () => state().panes ?? [], props = () => ({}), spaces = () => state().spaces, terminals = () => state().terminals ?? [];
     export const settings = () => state().settings ?? { zoom: 1 };
-    export const theme = () => ({ selected: 'selected', hover: 'hover', accent: 'accent', foreground: 'foreground', muted: 'muted', dim: 'dim' }), window = () => Object.hasOwn(state(), 'window') ? state().window : ({ active: true });
+    export const theme = () => ({ selected: 'selected', hover: 'hover', raised: 'raised', accent: 'accent', foreground: 'foreground', muted: 'muted', dim: 'dim' }), window = () => Object.hasOwn(state(), 'window') ? state().window : ({ active: true });
     export const shared = key => state().shared[key], setShared = (key, value) => { state().shared[key] = value; };
     export const run = (name, args) => state().commands.push({ name, args });
     export const exec = async (...args) => state().exec ? state().exec(...args) : ({ code: 1, stdout: '', stderr: '' }), readTextFile = async path => state().read ? state().read(path) : null, writeTextFile = async (...args) => state().write ? state().write(...args) : null;
@@ -667,7 +667,7 @@ test('space rows show the leading emoji from their displayed segment and keep fu
     assert.deepEqual(mark.styles.w, [15]);
     assert.deepEqual(mark.children[0].styles.text_size, [13]);
     assert.equal(mark.children[0].children[0], emoji);
-    assert.equal(row.children[2].children[0], text);
+    assert.equal(textContent(row.children[2]), text);
     assert.deepEqual(row.styles.tooltip, [tooltip]);
     row.handlers.left(press);
     assert.equal(view.drag.label, dragLabel);
@@ -695,7 +695,7 @@ test('letter mode uses Herdr strong colors and the displayed name for the letter
     assert.ok('font_bold' in mark.styles);
     assert.deepEqual(mark.styles.text_color, ['#ffffff']);
     assert.equal(mark.children[0], letter);
-    assert.equal(row.children[2].children[0], text);
+    assert.equal(textContent(row.children[2]), text);
   }
 });
 
@@ -714,7 +714,7 @@ test('color mode and a missing layout option leave non-emoji rows unmarked', () 
     const { state, view } = fixture([{ id: 'task', name: 'Task', machine: null, tabs: [] }]);
     state.layoutOptions = options;
     const row = findElement(renderFixture(view, state), 'space-task');
-    assert.equal(row.children[1].children[0], 'Task');
+    assert.equal(textContent(row.children[1]), 'Task');
     assert.equal(row.children.length, 3);
   }
 });
@@ -3710,4 +3710,183 @@ test('a spaceless workstream PR notification does not target its project space',
   pr.reviewDecision = 'APPROVED';
   render(); view.flushPrEvents();
   assert.deepEqual(state.notifications[0].action, { name: 'workstreams.open-pr-target', args: { id: null, name: 'P: alpha', machine: null } });
+});
+
+function machineFixture() {
+  const spaces = [
+    { id: 'lead', name: 'P: lead', machine: null, tabs: [{ id: 'lead-tab' }] },
+    { id: 'ws/child', name: 'P: lead: remote', machine: 'ws', tabs: [{ id: 'ws/tab' }] },
+    { id: 'ws2/other', name: 'P: other', machine: 'ws2', tabs: [{ id: 'ws2/tab' }] },
+    { id: 'task', name: 'Local task', machine: null, tabs: [] },
+  ];
+  const { state, view } = fixture(spaces);
+  state.machines = [{ name: null, layout: 'ready' }, { name: 'ws', layout: 'ready' }, { name: 'ws2', layout: 'ready' }];
+  state.agents = [
+    { address: 'lead-agent', space: 'lead', tab: 'lead-tab', pane: 'lead-pane', status: 'working', title: 'Lead' },
+    { address: 'ws/blocked', space: 'ws/child', tab: 'ws/tab', pane: 'ws/p1', status: 'blocked', title: 'Remote agent' },
+    { address: 'ws/idle', space: 'ws/child', tab: 'ws/tab', pane: 'ws/p2', status: 'idle', title: 'Other agent' },
+    { address: 'ws2/done', space: 'ws2/other', tab: 'ws2/tab', pane: 'ws2/p', status: 'done', title: 'Other machine' },
+  ];
+  state.terminals = state.agents.map(agent => ({ address: agent.address }));
+  state.panes = [{ terminal: 'ws/shell', tab: 'ws/tab', pane: 'ws/ps', name: 'remote shell' }];
+  state.shared['workstreams.expanded'] = ['space:ws/child', 'space:ws2/other'];
+  return { state, view, render: width => renderFixture(view, state, width) };
+}
+
+function hasMachineTag(node, machine) {
+  if (!node || typeof node !== 'object') return false;
+  return (node.children?.length === 1 && node.children[0] === machine && node.styles?.bg?.[0] === 'raised')
+    || [...(node.children ?? [])].some(child => hasMachineTag(child, machine));
+}
+
+test('remote workstream, task, agent and shell rows have machine pills, unlike laptop rows', () => {
+  const { state, render } = machineFixture();
+  state.spaces.push({ id: 'ws/task', name: 'Remote task', machine: 'ws', tabs: [] });
+  const root = render();
+  for (const id of ['space-ws/child', 'space-ws/task', 'agent-ws/blocked', 'agent-ws/idle', 'terminal-ws/shell']) {
+    assert.ok(hasMachineTag(findElement(root, id), 'ws'), id);
+  }
+  assert.ok(hasMachineTag(findElement(root, 'agent-ws2/done'), 'ws2'));
+  assert.equal(hasMachineTag(findElement(root, 'space-lead'), 'ws'), false);
+  assert.equal(hasMachineTag(findElement(root, 'agent-lead-agent'), 'ws'), false);
+});
+
+test('only a real remote folder gets a pill, including while offline', () => {
+  const { state, view, render } = machineFixture();
+  state.spaces.push({ id: 'ws/folder', name: 'P: folder', machine: 'ws', tabs: [] });
+  state.spaces.push({ id: 'ws/leaf', name: 'P: implied: leaf', machine: 'ws', tabs: [] });
+  render();
+  state.spaces = state.spaces.filter(space => space.id !== 'ws/folder');
+  let root = render();
+  const folder = `space-${workstreamKey({ space: null, group: 'P', name: 'P: folder', machine: 'ws' })}`;
+  const implied = `space-${workstreamKey({ space: null, group: 'P', name: 'P: implied', machine: 'ws' })}`;
+  assert.ok(hasMachineTag(findElement(root, folder), 'ws'));
+  assert.equal(hasMachineTag(findElement(root, implied), 'ws'), false);
+  state.spaces = state.spaces.filter(space => space.machine !== 'ws');
+  state.machines.find(machine => machine.name === 'ws').layout = 'unavailable';
+  root = render();
+  assert.ok(hasMachineTag(findElement(root, folder), 'ws'));
+  assert.match(textContent(findElement(root, folder)), /offline/);
+  assert.equal(hasMachineTag(findElement(root, implied), 'ws'), false);
+  assert.ok(JSON.parse(view.snapshot).workstreams.find(item => item.name === 'P: folder').offline);
+});
+
+test('rail tooltips name remote machines without rendering pills', () => {
+  const { render } = machineFixture(), root = render(100);
+  for (const id of ['space-ws/child', 'agent-ws/blocked', 'terminal-ws/shell']) {
+    const row = findElement(root, id);
+    assert.match(row.styles.tooltip[0], /ws/);
+    assert.equal(hasMachineTag(row, 'ws'), false);
+  }
+  assert.doesNotMatch(findElement(root, 'space-lead').styles.tooltip[0], / · ws/);
+  assert.equal(findElement(root, 'machine-filters'), null);
+});
+
+test('machine chips count live and offline workstreams, persist multi-selection and hide for one machine', () => {
+  const { state, view, render } = machineFixture();
+  render();
+  state.spaces = state.spaces.filter(space => space.machine !== 'ws2');
+  state.machines.find(machine => machine.name === 'ws2').layout = 'unavailable';
+  let root = render();
+  for (const [id, text] of [['all', 'All 4'], ['laptop', 'Laptop 2'], ['remote-ws', 'ws 1'], ['remote-ws2', 'ws2 1']]) {
+    assert.equal(textContent(findElement(root, `machine-filter-${id}`)), text);
+  }
+  findElement(root, 'machine-filter-remote-ws').handlers.on_click({}, cx);
+  root = render();
+  findElement(root, 'machine-filter-laptop').handlers.on_click({}, cx);
+  root = render();
+  assert.deepEqual(state.shared['workstreams.machineFilter'], ['ws', null]);
+  assert.deepEqual(JSON.parse(view.snapshot).machineFilter, ['ws', null]);
+  const saved = JSON.parse(JSON.stringify(state.shared)), restarted = fixture(state.spaces);
+  restarted.state.shared = saved; restarted.state.machines = state.machines;
+  restarted.state.agents = state.agents; restarted.state.panes = state.panes; restarted.state.terminals = state.terminals;
+  root = renderFixture(restarted.view, restarted.state);
+  assert.deepEqual(JSON.parse(restarted.view.snapshot).machineFilter, ['ws', null]);
+  assert.deepEqual(findElement(root, 'machine-filter-remote-ws').styles.bg, ['selected']);
+  findElement(root, 'machine-filter-all').handlers.on_click({}, cx);
+  assert.deepEqual(restarted.state.shared['workstreams.machineFilter'], []);
+  const single = fixture([{ id: 'only', name: 'Only', machine: null, tabs: [] }]);
+  assert.equal(findElement(renderFixture(single.view, single.state), 'machine-filters'), null);
+});
+
+test('machine, status and search intersect while ancestors remain dim and agents follow their machine', () => {
+  const { state, view, render } = machineFixture();
+  state.shared['workstreams.machineFilter'] = ['ws'];
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  view.searchInput = searchState('remote');
+  let root = render();
+  assert.deepEqual(findElement(root, 'space-lead').styles.opacity, [0.5]);
+  assert.ok(findElement(root, 'space-ws/child'));
+  assert.ok(findElement(root, 'agent-ws/blocked'));
+  assert.equal(findElement(root, 'agent-lead-agent'), null);
+  assert.equal(findElement(root, 'agent-ws/idle'), null);
+  assert.equal(findElement(root, 'space-ws2/other'), null);
+  findElement(root, 'status-more-ws/child').handlers.on_click({}, cx);
+  root = render();
+  assert.ok(findElement(root, 'agent-ws/idle'));
+  assert.equal(findElement(root, 'agent-lead-agent'), null);
+  view.searchInput.set_value('other');
+  root = render();
+  assert.ok(findElement(root, 'status-empty'));
+  findElement(root, 'status-show-all').handlers.on_click({}, cx);
+  assert.deepEqual(state.shared['workstreams.machineFilter'], []);
+  assert.deepEqual(state.shared['workstreams.statusFilter'], []);
+  assert.equal(view.searchInput.value(), '');
+});
+
+test('machine filtering keeps navigation and drag targets in visible order', () => {
+  const { state, view, render } = machineFixture();
+  state.shared['workstreams.machineFilter'] = ['ws'];
+  let root = render();
+  assert.equal(findElement(root, 'space-ws2/other'), null);
+  state.focus = { space: 'lead' };
+  view.stepSpace(1);
+  assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 'ws/child' } });
+  state.focus = { space: 'ws/child' };
+  view.stepSpace(-1);
+  assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 'lead' } });
+  findElement(root, 'space-ws/child').handlers.left(press);
+  root.handlers.on_window_mouse_move(dragTo, cx);
+  state.shared['workstreams.machineFilter'] = ['ws2'];
+  root = render();
+  assert.equal(findElement(root, 'space-ws/child'), null);
+  assert.equal(view.hoveredDrop, null);
+});
+
+test('folded status rollups do not borrow a different machine’s agent', () => {
+  const { state, render } = machineFixture();
+  state.shared['workstreams.collapsed'] = ['space:lead'];
+  state.shared['workstreams.machineFilter'] = [null];
+  state.shared['workstreams.statusFilter'] = ['blocked'];
+  let root = render();
+  assert.equal(findElement(root, 'space-lead'), null);
+  assert.ok(findElement(root, 'status-empty'));
+  state.shared['workstreams.machineFilter'] = ['ws'];
+  root = render();
+  assert.deepEqual(findElement(root, 'space-lead').styles.opacity, [0.5]);
+  assert.equal(findElement(root, 'space-ws/child'), null);
+});
+
+test('archived workstreams do not count by machine but retain their tag and rail tooltip', () => {
+  const { state, view, render } = machineFixture();
+  state.shared['workstreams.archived'] = { 'space:ws2/other': true };
+  view.archiveOpen = true;
+  let root = render();
+  assert.equal(textContent(findElement(root, 'machine-filter-all')), 'All 3');
+  assert.equal(findElement(root, 'machine-filter-remote-ws2'), null);
+  assert.equal(textContent(findElement(root, 'machine-filter-remote-ws')), 'ws 1');
+  assert.ok(hasMachineTag(findElement(root, 'space-ws2/other'), 'ws2'));
+  root = render(100);
+  const row = findElement(root, 'space-ws2/other');
+  assert.match(row.styles.tooltip[0], /ws2/);
+  assert.equal(hasMachineTag(row, 'ws2'), false);
+});
+
+test('machine filtering does not alter the PRs tab', () => {
+  const { state, render } = filterFixture();
+  const unfiltered = render(), ids = listIds(unfiltered);
+  state.shared['workstreams.machineFilter'] = ['ws'];
+  const root = render();
+  assert.equal(findElement(root, 'machine-filters'), null);
+  assert.deepEqual(listIds(root), ids);
 });
