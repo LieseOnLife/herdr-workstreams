@@ -206,6 +206,10 @@ export const projectLabel = name => name.replace(EMOJI, "").trim() || name.trim(
 // repeats the space it sits in. Keep in sync with stripTag in mods/workstreams-tabs/main.js.
 export const stripTitleTag = title => title.replace(/^((?:π|[^\p{L}\p{N}])*)\p{Lu}[\p{Lu}\p{N}_-]{1,15}:\s+(?=\S)/u, "$1");
 
+// A Markdown link the agent-link mod opens: "[Review #415 (ws/t19)](herdr://agent/ws/t19)".
+// Keep in sync with agentLink in mods/workstreams-menu/items.js.
+export const agentLink = (label, address) => `[${label.replace(/[\\[\]]/g, "\\$&")} (${address})](herdr://agent/${address})`;
+
 export function suggestedSpaceName(name, note, notes) {
   const target = projectTarget(note?.project);
   const project = note?.type === "project-index" ? note : target && notes.find(item => item.type === "project-index" && projectLabel(item.file) === projectLabel(target));

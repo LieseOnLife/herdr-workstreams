@@ -19,7 +19,7 @@ async function checkout(folder, on) {
 function items(p, git) { return menuItems(p, git, terminals(), panes(), agents(), shared("workstreams.acks") ?? {}); }
 
 function menuIcon(command, args) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
+  const name = command === "workstreams.copy-link" ? "files" : command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
 
@@ -54,7 +54,8 @@ export default class Menu extends View {
     else if (it[1] === "workstreams.move-terminal") {
       setShared("workstreams.moveTerminal", it[2].terminal);
       run("workstreams.move-terminal");
-    } else if (it[1] === "workstreams.mark-done") {
+    } else if (it[1] === "workstreams.copy-link") cx.write_to_clipboard(it[2].text);
+    else if (it[1] === "workstreams.mark-done") {
       const pending = shared("workstreams.markDone");
       setShared("workstreams.markDone", [...(Array.isArray(pending) ? pending : []), { address: it[2].terminal, token: it[2].token }]);
       run("workstreams.mark-done");

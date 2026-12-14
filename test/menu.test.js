@@ -64,6 +64,20 @@ test('terminal Mark done is offered for an ask and enqueues its address', () => 
   assert.equal(items().some(item => item[1] === 'workstreams.mark-done'), false);
 });
 
+test('terminal Copy Herdr link copies the agent link, and a plain shell has none', () => {
+  const agent = { address: 'ws/t19', status: 'working', title: 'agent' }, terminal = { address: 'ws/t19', state: 'live', name: 'π HERDR: Review #415', labels: {} };
+  const state = globalThis.__menuTest = { agents: [agent], terminals: [terminal], panes: [{ pane: 'p' }], props: { tab: 'pane', target: { pane: 'p', terminal: 'ws/t19' }, overlay: 'overlay' }, shared: {}, commands: [] };
+  const menu = new Menu(); menu.init({}, cx);
+  const index = menu.list.findIndex(item => item[1] === 'workstreams.copy-link');
+  assert.ok(index >= 0);
+  let copied;
+  find(menu.render(cx), `mi-${index}`).handlers.on_click({}, { ...cx, write_to_clipboard(text) { copied = text; } });
+  assert.equal(copied, '[π Review #415 (ws/t19)](herdr://agent/ws/t19)');
+  assert.deepEqual(state.commands, []);
+  state.agents = [];
+  assert.equal(menuItems(state.props, null, state.terminals, state.panes, state.agents).some(item => item[1] === 'workstreams.copy-link'), false);
+});
+
 test('a rendered terminal action keeps its original target and ask when the agent changes', () => {
   for (const change of ['new ask', 'working']) {
     const agent = { address: 't', status: 'blocked', since: 1 }, terminal = { address: 't', state: 'live', labels: { 'workstreams.glance': '❓ First?' } };

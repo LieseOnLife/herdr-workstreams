@@ -272,7 +272,8 @@ test("project header menu and centered confirmation have ids and count both mach
   const menuRoot = menu.render(), list = findElement(menuRoot, 'workstreams-choices');
   const index = menu.menuItems().findIndex(item => item.action === 'delete-project');
   assert.ok(index >= 0);
-  assert.equal(list.renderRange({ start: index, end: index + 1 })[0].id, `workstreams-choice-${index}`);
+  const rendered = list.renderRange({ start: 0, end: list.keys.length });
+  assert.ok(rendered.some(entry => entry.id === `workstreams-choice-${index}`));
   menu.choose('delete-project', {});
   const overlay = state.overlays.at(-1);
   assert.equal(overlay.kind, 'dialog');
@@ -1393,7 +1394,17 @@ test("combined space menus size the popup to their actual actions", () => {
   const details = { space: state.spaces[0], inheritedNote: { path: '/vault/note.md' }, project: { name: 'P', note: null } };
   const actions = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: details, project: details.project });
   view.openDialog('space', details);
-  assert.equal(state.overlays[0].height, Math.min(400, actions.length * 31 + 10));
+  assert.equal(state.overlays[0].height, actions.length * 31 + actions.filter(item => item.divider).length * 9 + 10);
+});
+
+test("the longest workstream menu fits its popup without scrolling", () => {
+  const { state, view } = fixture([{ id: 'p', name: 'P', machine: null }]);
+  const details = { space: state.spaces[0], note: { path: '/vault/a.md', file: 'a' }, project: { name: 'P', note: { path: '/vault/p.md', file: 'p' } },
+    projectHeader: true, doneTargets: ['t'], goTo: { label: 'Go to project', id: 'p' } };
+  const actions = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: details, project: details.project });
+  assert.equal(actions.length, 15);
+  view.openDialog('space', details);
+  assert.equal(state.overlays[0].height, 15 * 31 + 4 * 9 + 10);
 });
 
 test("destination pickers list project mains first and omit them as separate parents", () => {
@@ -2675,6 +2686,23 @@ test('focusing an ask checks it, excludes it from the badge, and a new turn rest
   state.terminals[0].labels['workstreams.glance'] = '❓ A different question?';
   renderFixture(view, state);
   assert.equal(JSON.parse(view.snapshot).workstreams[0].status, 'blocked');
+});
+
+test('Copy Herdr link on an agent row copies a Markdown agent link; a shell row has none', () => {
+  const { state, view } = fixture([{ id: 'a', name: 'P: alpha', machine: null, tabs: [{ id: 'tab' }] }]);
+  state.agents = [{ address: 't19', space: 'a', pane: 'pane', tab: 'tab', status: 'working', title: 'HERDR: Fix [cart]' }];
+  state.terminals = [{ address: 't19', labels: {} }];
+  state.shared['workstreams.expanded'] = ['space:a'];
+  findElement(renderFixture(view, state), 'agent-t19').handlers.right({}, { stop_propagation() {} });
+  const props = state.overlays.at(-1).props;
+  assert.ok(WorkstreamDialog.prototype.menuItems.call({ menu: 'terminal', p: props }).some(item => item.action === 'copy-link'));
+  let copied;
+  const dialog = { p: props, close() { this.closed = true; } };
+  WorkstreamDialog.prototype.choose.call(dialog, 'copy-link', { write_to_clipboard(text) { copied = text; } });
+  assert.equal(copied, '[Fix \\[cart\\] (t19)](herdr://agent/t19)');
+  assert.equal(dialog.closed, true);
+  view.terminalControls(div(), 'ws/t2', 'zsh').handlers.right({}, { stop_propagation() {} });
+  assert.equal(WorkstreamDialog.prototype.menuItems.call({ menu: 'terminal', p: state.overlays.at(-1).props }).some(item => item.action === 'copy-link'), false);
 });
 
 test('Mark done on an agent clears its current ask and not its next turn', () => {

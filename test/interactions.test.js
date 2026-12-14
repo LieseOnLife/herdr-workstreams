@@ -1728,6 +1728,20 @@ test("a project rename stays guarded until every renamed space propagates", asyn
   assert.deepEqual(pendingRenames(state.spaces), {});
 });
 
+test("a workstream menu runs look, act, edit, put away, delete, with a line between groups", () => {
+  const menu = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: { note: { path: '/a.md', file: 'a' }, doneTargets: ['t'], space: { id: 's' } }, project: null });
+  assert.deepEqual(menu.map(item => `${item.divider ? '| ' : ''}${item.action}`), [
+    'see-prs', 'open-space',
+    '| mark-done', 'new-tab', 'new',
+    '| rename', 'move', 'link', 'unlink',
+    '| archive', 'close',
+    '| delete',
+  ]);
+  const task = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: { isTask: true, space: { withoutSpace: true } } });
+  assert.equal(task.at(-1).action, 'archive', 'an empty group adds no line');
+  assert.equal(task.filter(item => item.divider).length, 3);
+});
+
 test("a main space keeps both workstream and project menu actions", () => {
   const menu = WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: {}, project: { name: 'P', note: null } });
   assert.ok(menu.some(item => item.action === 'new'));

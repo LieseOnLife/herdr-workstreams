@@ -1118,6 +1118,15 @@ export async function startPrAgent(pr, repo, space, locations, name, alive = act
   }
 }
 
+// MENU_MAX fits the longest workstream menu (15 items, 4 lines) without scrolling.
+const MENU_ROW = 31, MENU_DIVIDER = 9, MENU_MAX = 600;
+
+// Joins the non-empty groups; the first item of each later group draws a line above it.
+const sections = (...groups) => groups.filter(group => group.length)
+  .flatMap((group, i) => group.map((item, j) => i > 0 && j === 0 ? { ...item, divider: true } : item));
+
+export const menuHeight = items => Math.min(MENU_MAX, items.reduce((sum, item) => sum + MENU_ROW + (item.divider ? MENU_DIVIDER : 0), 0));
+
 export class WorkstreamDialog {
   constructor(p, cx) {
     this.p = p;
@@ -1174,6 +1183,7 @@ export class WorkstreamDialog {
   menuItems() {
     if (this.menu === "terminal") return [
       ...(this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : []),
+      ...(this.p.link ? [{ label: "Copy Herdr link", action: "copy-link" }] : []),
       { label: "Move to workstream…", action: "terminal-pick" },
     ];
     if (this.menu === "add") return [
@@ -1181,44 +1191,52 @@ export class WorkstreamDialog {
       { label: "New workstream…", action: "new-workstream" },
       { label: "New task…", action: "new-task" },
     ];
-    if (this.menu === "pull") return [
-      ...((this.p.matches ?? []).length ? this.p.matches.map(match => ({ label: `Go to ${match.label} (${match.space})`, action: `focus:${match.address}` }))
-        : [{ label: "Start agent on this PR…", action: "start-pr" }]),
-      { label: "Move to workstream…", action: "pr-space" },
-      { label: "Move to project…", action: "pr-project" },
-      ...(this.p.placement ? [{ label: "Reset placement", action: "pr-reset" }] : []),
-      { label: "Open on GitHub", action: "open-pr" },
-    ];
-    if (this.menu === "project") return [
-      ...(this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : []),
-      { label: "See PRs", action: "see-prs" },
-      ...(this.project.note
-        ? [{ label: "Open note", action: "open-project" }, { label: "New workstream…", action: "new" }]
-        : [{ label: "New workstream…", action: "new" }, { label: "Link to Obsidian note…", action: "link-project" }]),
-      { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" },
-      { label: "Delete project…", action: "delete-project" },
-    ];
+    if (this.menu === "pull") return sections(
+      [
+        ...((this.p.matches ?? []).length ? this.p.matches.map(match => ({ label: `Go to ${match.label} (${match.space})`, action: `focus:${match.address}` }))
+          : [{ label: "Start agent on this PR…", action: "start-pr" }]),
+        { label: "Open on GitHub", action: "open-pr" },
+      ],
+      [
+        { label: "Move to workstream…", action: "pr-space" },
+        { label: "Move to project…", action: "pr-project" },
+        ...(this.p.placement ? [{ label: "Reset placement", action: "pr-reset" }] : []),
+      ],
+    );
+    const markDone = this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : [];
+    const archive = { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" };
+    // Both menus run the same way down: look, act, edit, put away, delete.
+    if (this.menu === "project") return sections(
+      [{ label: "See PRs", action: "see-prs" }, ...(this.project.note ? [{ label: "Open note", action: "open-project" }] : [])],
+      [...markDone, { label: "New workstream…", action: "new" }],
+      this.project.note ? [] : [{ label: "Link to Obsidian note…", action: "link-project" }],
+      [archive],
+      [{ label: "Delete project…", action: "delete-project" }],
+    );
     // Every space row gets the same menu; only a main row adds its project's note actions.
-    return [
-      ...(this.p.doneTargets?.length ? [{ label: "Mark done", action: "mark-done" }] : []),
-      ...(this.p.goTo ? [{ label: this.p.goTo.label, action: `select:${this.p.goTo.id}` }] : []),
-      { label: "See PRs", action: "see-prs" },
-      ...(this.p.note || this.p.inheritedNote ? [{ label: "Open note", action: "open-space" }] : []),
-      ...(this.project?.note && this.project.note.path !== (this.p.note ?? this.p.inheritedNote)?.path ? [{ label: "Open project note", action: "open-project" }] : []),
-      { label: "New workstream…", action: "new" },
-      ...(this.project && !this.project.note ? [{ label: "Link project to Obsidian note…", action: "link-project" }] : []),
-      { label: "Rename…", action: "rename" },
-      { label: "Move to project…", action: "move" },
-      ...(this.p.note ? [
-        { label: "Change linked note…", action: "link" },
-        { label: "Unlink note", action: "unlink" },
-      ] : [{ label: "Link to Obsidian note…", action: "link" }]),
-      { label: "New tab", action: "new-tab" },
-      { label: this.p.archived ? "Unarchive" : "Archive", action: "archive" },
-      ...(!this.p.space?.withoutSpace ? [{ label: "Close…", action: "close" }] : []),
-      ...(!this.p.isTask ? [{ label: "Delete workstream…", action: "delete" }] : []),
-      ...(this.project && this.p.projectHeader ? [{ label: "Delete project…", action: "delete-project" }] : []),
-    ];
+    return sections(
+      [
+        ...(this.p.goTo ? [{ label: this.p.goTo.label, action: `select:${this.p.goTo.id}` }] : []),
+        { label: "See PRs", action: "see-prs" },
+        ...(this.p.note || this.p.inheritedNote ? [{ label: "Open note", action: "open-space" }] : []),
+        ...(this.project?.note && this.project.note.path !== (this.p.note ?? this.p.inheritedNote)?.path ? [{ label: "Open project note", action: "open-project" }] : []),
+      ],
+      [...markDone, { label: "New tab", action: "new-tab" }, { label: "New workstream…", action: "new" }],
+      [
+        { label: "Rename…", action: "rename" },
+        { label: "Move to project…", action: "move" },
+        ...(this.p.note ? [
+          { label: "Change linked note…", action: "link" },
+          { label: "Unlink note", action: "unlink" },
+        ] : [{ label: "Link to Obsidian note…", action: "link" }]),
+        ...(this.project && !this.project.note ? [{ label: "Link project to Obsidian note…", action: "link-project" }] : []),
+      ],
+      [archive, ...(!this.p.space?.withoutSpace ? [{ label: "Close…", action: "close" }] : [])],
+      [
+        ...(!this.p.isTask ? [{ label: "Delete workstream…", action: "delete" }] : []),
+        ...(this.project && this.p.projectHeader ? [{ label: "Delete project…", action: "delete-project" }] : []),
+      ],
+    );
   }
 
   inputFor(value, placeholder, cx, select = false) {
@@ -1353,6 +1371,7 @@ export class WorkstreamDialog {
 
   choose(action, cx) {
     if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
+    if (action === "copy-link") { cx.write_to_clipboard(this.p.link); this.close(); return; }
     if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined); this.close(); return; }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
@@ -1650,7 +1669,7 @@ export class WorkstreamDialog {
     const title = this.view === "prompt" ? (this.promptKind === "rename" ? "Rename workstream" : this.promptKind === "project" || this.promptKind === "new-project" ? "New project" : this.promptKind === "new-task" ? "New task" : "New workstream") : this.pickKind === "parent" ? "New workstream in…" : this.pickKind === "pr-space" || this.pickKind === "terminal" ? "Move to workstream" : this.pickKind === "move" || this.pickKind === "pr-project" ? "Move to project" : this.pickKind === "note" && this.p.note ? "Change linked note" : "Link to Obsidian note";
     const button = (id, label, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
       .bg(t.raised).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover)).on_click(action).child(label);
-    const row = (item, i) => h_flex().id(`workstreams-choice-${i}`).h(31).px(8).gap(8).items_center().rounded(7).cursor_pointer()
+    const row = (item, i) => h_flex().id(`workstreams-choice-${i}`).h(MENU_ROW).px(8).gap(8).items_center().rounded(7).cursor_pointer()
       .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
       .child(div().flex_1().min_w(0).truncate().tooltip(item.relative ?? item.label).child(item.label))
       .when(Boolean(item.detail) && this.pickKind !== "pr-space" && this.pickKind !== "terminal", el => el.child(div().max_w(170).truncate().text_size(11).text_color(t.dim).tooltip(item.detail).child(item.detail)));
@@ -1659,8 +1678,9 @@ export class WorkstreamDialog {
     list.forEach((item, i) => {
       if (this.view === "picker" && (this.pickKind === "pr-space" || this.pickKind === "terminal") && item.group && item.group !== list[i - 1]?.group)
         entries.push({ key: `group:${item.group}`, height: 25, group: item.group });
+      if (this.view === "menu" && item.divider) entries.push({ key: `divider:${i}`, height: MENU_DIVIDER, divider: true });
       rowIndices[i] = entries.length;
-      entries.push({ key: key(item), height: 31, item, index: i });
+      entries.push({ key: key(item), height: MENU_ROW, item, index: i });
     });
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
@@ -1678,10 +1698,11 @@ export class WorkstreamDialog {
       .when(this.view === "picker" && this.choices === null, el => el.child(div().pt(10).text_color(t.dim).child("Loading notes…")))
       .when(Boolean(this.error) && this.view !== "delete-confirm" && this.view !== "delete-project-confirm", el => el.child(div().pt(10).text_color(t.blocked).child(this.error)))
       .when((this.view === "menu" || this.view === "picker") && entries.length > 0, el => el.child(div().relative().min_h(0)
-        .when(this.view === "menu", box => box.h(Math.min(390, entries.reduce((sum, entry) => sum + entry.height, 0))))
+        .when(this.view === "menu", box => box.h(menuHeight(list)))
         .when(this.view === "picker", box => box.flex_1().max_h(380))
         .child(v_virtual_list("workstreams-choices", entries.length, entries.map(entry => entry.height), i => entries[i].key,
           range => entries.slice(range.start, range.end).map(entry => entry.item ? row(entry.item, entry.index)
+            : entry.divider ? div().h(entry.height).py(4).px(7).child(div().h(1).bg(t.border))
             : div().h(entry.height).pt(8).px(8).text_size(11).text_color(t.dim).child(entry.group)))
           .track_scroll(this.scroll).size_full().on_item_click((id, cx) => {
             const entry = entries.find(item => item.key === id);
