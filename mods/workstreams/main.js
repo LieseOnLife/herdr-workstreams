@@ -1753,7 +1753,7 @@ export default class Workstreams extends View {
     const paneSpaces = new Map(ps.map(pane => [pane.terminal, tabSpaces.get(pane.tab)?.id]));
     const violinAddresses = new Set(), violinSpaces = new Set();
     for (const terminal of all) {
-      if (terminal.labels?.["workstreams.role"] !== "orchestrator" || (terminal.state && terminal.state !== "live")) continue;
+      if (terminal.parent || terminal.labels?.["workstreams.role"] !== "orchestrator" || (terminal.state && terminal.state !== "live")) continue;
       const space = agentByAddress.get(terminal.address)?.space ?? paneSpaces.get(terminal.address);
       if (!onlineSpaceIds.has(space) || archivedSpaces.has(space)) continue;
       violinAddresses.add(terminal.address);
@@ -1879,7 +1879,7 @@ export default class Workstreams extends View {
         const showGroup = !archiveProjects.has(group) && (!filterActive || statusGroups.has(group));
         if (!prsTab && showGroup && (!rail || entries.length)) {
           const header = this.projectRow(group, closed, t, rail, groupStatuses.get(group));
-          if (filterActive && !(statusActive && !machineActive && !violinActive && !query && closed && selectedStatuses.has(filterStatus(groupStatuses.get(group))))) header.opacity(0.5);
+          if (filterActive && !(violinActive && statusGroups.has(group)) && !(statusActive && !machineActive && !query && closed && selectedStatuses.has(filterStatus(groupStatuses.get(group))))) header.opacity(0.5);
           rows.push(header);
           visibleDropTargets.add(`group:${group.name}`);
         }
@@ -1936,7 +1936,7 @@ export default class Workstreams extends View {
           shells: shells.map(pane => ({ address: pane.terminal, label: pane.name || terminalByAddress.get(pane.terminal)?.name || pane.title || pane.terminal })),
           pulls, tickets,
         });
-        if (item.space) order.push({ id: item.space.id, hidden: (hidden && (prsTab || !query)) || (!prsTab && !rowShown) });
+        if (item.space) order.push({ id: item.space.id, hidden: (hidden && (prsTab || (!query && !violinActive))) || (!prsTab && !rowShown) });
         if (prsTab) {
           // Herdr's agent order is the Projects order, whichever tab is showing.
           if (!hidden) displayed.push(...members.map(agent => agent.address));
@@ -1949,7 +1949,7 @@ export default class Workstreams extends View {
           else nested.push({ entry, found, own: tally(pulls) });
           continue;
         }
-        if ((hidden && !query) || !rowShown) continue;
+        if ((hidden && !query && !violinActive) || !rowShown) continue;
         visibleDropTargets.add(workstreamKey(item));
         const rowKey = workstreamKey(item), revealed = statusActive && this.statusRevealed.has(rowKey);
         const ownMachineShown = (!machineActive || selectedMachines.has(itemMachines.get(item))) && (!violinActive || statusMatches.get(item));

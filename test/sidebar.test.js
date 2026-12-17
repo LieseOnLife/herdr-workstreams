@@ -3040,6 +3040,54 @@ test('orchestrator count includes labelled shells but excludes exited, archived 
   assert.equal(findElement(root, 'space-other'), null);
 });
 
+test('orchestrator filter reveals matches under a folded folder without changing the fold', () => {
+  for (const statuses of [[], ['blocked']]) {
+    const { state, view, render } = orchestratorFilterFixture();
+    state.shared['workstreams.orchestratorFilter'] = true;
+    state.shared['workstreams.statusFilter'] = statuses;
+    state.shared['workstreams.collapsed'] = ['space:parent'];
+    for (const width of [300, 100]) {
+      const root = render(width);
+      assert.ok(findElement(root, 'space-parent'));
+      assert.ok(findElement(root, 'space-child'));
+      assert.equal(findElement(root, 'space-sibling'), null);
+      assert.deepEqual(findElement(root, 'space-parent').styles.opacity, [0.5]);
+      state.focus = { space: 'parent' };
+      view.stepSpace(1);
+      assert.deepEqual(state.commands.at(-1), { name: 'space.select', args: { id: 'child' } });
+    }
+    assert.deepEqual(state.shared['workstreams.collapsed'], ['space:parent']);
+  }
+});
+
+test('orchestrator filter reveals matches under a folded project without dimming its header', () => {
+  for (const statuses of [[], ['blocked']]) {
+    const { state, render } = orchestratorFilterFixture();
+    state.shared['workstreams.orchestratorFilter'] = true;
+    state.shared['workstreams.statusFilter'] = statuses;
+    state.shared['workstreams.collapsed'] = ['P'];
+    const root = render();
+    assert.ok(findElement(root, 'project-name-P'));
+    assert.equal(findElement(root, 'project-name-P').styles.opacity, undefined);
+    assert.ok(findElement(root, 'space-parent'));
+    assert.ok(findElement(root, 'space-child'));
+    assert.equal(findElement(root, 'space-sibling'), null);
+    assert.deepEqual(state.shared['workstreams.collapsed'], ['P']);
+  }
+});
+
+test('a labelled sub-agent does not count as an orchestrator or match its space', () => {
+  const { state, render } = statusFilterFixture();
+  state.agents.push({ address: 'sub-agent', space: 'child', tab: 'tc', pane: 'sub-pane', status: 'blocked' });
+  state.terminals.push({ address: 'sub-agent', parent: 'blocked', state: 'live', labels: { 'workstreams.role': 'orchestrator' } });
+  let root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 0');
+  findElement(root, 'orchestrator-filter').handlers.on_click({}, cx);
+  root = render();
+  assert.equal(findElement(root, 'space-child'), null);
+  assert.ok(findElement(root, 'status-empty'));
+});
+
 test('orchestrator filter works on the rail without affecting the PRs tab', () => {
   const { state, render } = orchestratorFilterFixture();
   state.shared['workstreams.orchestratorFilter'] = true;
