@@ -1746,9 +1746,19 @@ export default class Workstreams extends View {
     const selection = statusSelection(shared("workstreams.statusFilter")), selectedStatuses = new Set(selection);
     const machineFilter = machineSelection(shared("workstreams.machineFilter")), selectedMachines = new Set(machineFilter);
     const machineActive = machineFilter.length > 0, statusActive = selection.length > 0;
-    const selectionKey = JSON.stringify([selection, machineFilter]);
+    const violinActive = shared("workstreams.orchestratorFilter") === true;
+    const selectionKey = JSON.stringify([selection, machineFilter, violinActive]);
     if (this.statusSelectionKey !== selectionKey) { this.statusSelectionKey = selectionKey; this.statusRevealed = new Set(); }
-    const query = (this.searchInput?.value() ?? "").trim().toLowerCase(), filterActive = statusActive || machineActive || Boolean(query);
+    const query = (this.searchInput?.value() ?? "").trim().toLowerCase(), filterActive = statusActive || machineActive || violinActive || Boolean(query);
+    const paneSpaces = new Map(ps.map(pane => [pane.terminal, tabSpaces.get(pane.tab)?.id]));
+    const violinAddresses = new Set(), violinSpaces = new Set();
+    for (const terminal of all) {
+      if (terminal.labels?.["workstreams.role"] !== "orchestrator" || (terminal.state && terminal.state !== "live")) continue;
+      const space = agentByAddress.get(terminal.address)?.space ?? paneSpaces.get(terminal.address);
+      if (!onlineSpaceIds.has(space) || archivedSpaces.has(space)) continue;
+      violinAddresses.add(terminal.address);
+      violinSpaces.add(space);
+    }
     const machineCounts = new Map(), itemMachines = new Map();
     for (const group of orderedGroups) for (const { item } of orders.get(group)) {
       const machine = item.space?.machine ?? item.machine ?? null;
@@ -1765,7 +1775,7 @@ export default class Workstreams extends View {
       for (const agent of bySpace.get(space.id) ?? []) {
         const status = filterStatus(agent.status);
         if (Object.hasOwn(counts, status) && status !== "all") { counts[status]++; counts.all++; }
-        if (selectedStatuses.has(status)) matching.push(agent);
+        if (selectedStatuses.has(status) && (!violinActive || violinAddresses.has(agent.address))) matching.push(agent);
       }
       filteredAgents.set(space.id, matching);
     }
@@ -1779,9 +1789,9 @@ export default class Workstreams extends View {
         const subtree = stronger(machineMatch ? rollups.get(item)?.own ?? null : null, machineRollups.get(item) ?? null);
         if (entry.parent) machineRollups.set(entry.parent.item, stronger(machineRollups.get(entry.parent.item) ?? null, subtree));
         const match = !archiveItems.has(item) && (!query || workstreamName(item).toLowerCase().includes(query))
-          && (!machineActive || machineMatch)
+          && (!machineActive || machineMatch) && (!violinActive || violinSpaces.has(item.space?.id))
           && (!statusActive || (!item.offline && ((filteredAgents.get(item.space?.id)?.length ?? 0) > 0
-            || (entry.closed && selectedStatuses.has(filterStatus(machineActive ? subtree : rollups.get(item)?.subtree))))));
+            || (!violinActive && entry.closed && selectedStatuses.has(filterStatus(machineActive ? subtree : rollups.get(item)?.subtree))))));
         statusMatches.set(item, match);
         if (!archiveItems.has(item) && (match || statusBranches.has(item))) {
           statusBranches.add(item);
@@ -1869,7 +1879,7 @@ export default class Workstreams extends View {
         const showGroup = !archiveProjects.has(group) && (!filterActive || statusGroups.has(group));
         if (!prsTab && showGroup && (!rail || entries.length)) {
           const header = this.projectRow(group, closed, t, rail, groupStatuses.get(group));
-          if (filterActive && !(statusActive && !machineActive && !query && closed && selectedStatuses.has(filterStatus(groupStatuses.get(group))))) header.opacity(0.5);
+          if (filterActive && !(statusActive && !machineActive && !violinActive && !query && closed && selectedStatuses.has(filterStatus(groupStatuses.get(group))))) header.opacity(0.5);
           rows.push(header);
           visibleDropTargets.add(`group:${group.name}`);
         }
@@ -1942,7 +1952,7 @@ export default class Workstreams extends View {
         if ((hidden && !query) || !rowShown) continue;
         visibleDropTargets.add(workstreamKey(item));
         const rowKey = workstreamKey(item), revealed = statusActive && this.statusRevealed.has(rowKey);
-        const ownMachineShown = !machineActive || selectedMachines.has(itemMachines.get(item));
+        const ownMachineShown = (!machineActive || selectedMachines.has(itemMachines.get(item))) && (!violinActive || statusMatches.get(item));
         const shownMembers = !ownMachineShown ? [] : statusActive && !revealed ? filteredAgents.get(item.space?.id) ?? [] : members;
         const shownShells = !ownMachineShown ? [] : statusActive && !revealed ? [] : shells;
         const more = ownMachineShown && statusActive && !revealed ? members.length - shownMembers.length + shells.length : 0;
@@ -2015,12 +2025,12 @@ export default class Workstreams extends View {
           || (paneOrder.get(a.pane) ?? Infinity) - (paneOrder.get(b.pane) ?? Infinity));
         const tabPanes = new Map();
         for (const terminalEntry of terminalsInOrder) {
-          if (!ownMachineShown || (terminalEntry.agent && statusActive && !revealed && !selectedStatuses.has(filterStatus(terminalEntry.agent.status))) || (terminalEntry.shell && statusActive && !revealed)) continue;
+          if (!ownMachineShown || (terminalEntry.agent && statusActive && !revealed && (!selectedStatuses.has(filterStatus(terminalEntry.agent.status)) || (violinActive && !violinAddresses.has(terminalEntry.agent.address)))) || (terminalEntry.shell && statusActive && !revealed)) continue;
           if (!tabPanes.has(terminalEntry.tab)) tabPanes.set(terminalEntry.tab, []);
           tabPanes.get(terminalEntry.tab).push(terminalEntry.pane);
         }
         for (const terminalEntry of terminalsInOrder) {
-          if (!ownMachineShown || (terminalEntry.agent && statusActive && !revealed && !selectedStatuses.has(filterStatus(terminalEntry.agent.status))) || (terminalEntry.shell && statusActive && !revealed)) continue;
+          if (!ownMachineShown || (terminalEntry.agent && statusActive && !revealed && (!selectedStatuses.has(filterStatus(terminalEntry.agent.status)) || (violinActive && !violinAddresses.has(terminalEntry.agent.address)))) || (terminalEntry.shell && statusActive && !revealed)) continue;
           const visiblePanes = tabPanes.get(terminalEntry.tab);
           if (terminalEntry.agent) {
             const agent = terminalEntry.agent;
@@ -2102,10 +2112,10 @@ export default class Workstreams extends View {
       empty.child(rail ? "No" : "No workstreams match")
         .when(rail, el => el.child(div().child("matches")))
         .child(div().id("status-show-all").cursor_pointer().text_color(t.accent).hover(s => s.text_color(t.foreground))
-          .on_click((_event, cx) => { if (statusActive) setShared("workstreams.statusFilter", []); if (machineActive) setShared("workstreams.machineFilter", []); this.searchInput?.set_value(""); cx?.notify(); }).child("Show all"));
+          .on_click((_event, cx) => { if (statusActive) setShared("workstreams.statusFilter", []); if (machineActive) setShared("workstreams.machineFilter", []); if (violinActive) setShared("workstreams.orchestratorFilter", false); this.searchInput?.set_value(""); cx?.notify(); }).child("Show all"));
       rows.push(empty);
     }
-    if (!prsTab && archiveRoots.length) {
+    if (!prsTab && !violinActive && archiveRoots.length) {
       const closed = !this.archiveOpen;
       rows.push(h_flex().id("archive-group").h(36).px(8).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
         .text_color(t.muted).hover(s => s.bg(t.hover)).on_click((_event, cx) => { this.archiveOpen = !this.archiveOpen; cx.notify(); })
@@ -2157,6 +2167,11 @@ export default class Workstreams extends View {
           cx?.notify();
         }).child(`${label} ${count}`);
     };
+    const violinChip = () => div().id("orchestrator-filter").h(22).px(2).flex_none().flex().items_center().rounded(5).text_size(9.5)
+      .text_color(violinAddresses.size ? (violinActive ? t.foreground : t.muted) : t.dim).when(violinActive, el => el.bg(t.selected))
+      .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Filter spaces with orchestrators")
+      .on_click((_event, cx) => { setShared("workstreams.orchestratorFilter", shared("workstreams.orchestratorFilter") !== true); cx?.notify(); })
+      .child(`🎻 ${violinAddresses.size}`);
     const machineChip = (machine, label, count, all = false) => {
       const active = all ? !machineActive : selectedMachines.has(machine);
       return div().id(`machine-filter-${all ? "all" : machine === null ? "laptop" : `remote-${machine}`}`).h(22).px(2).flex_none().flex().items_center().rounded(5).text_size(9.5)
@@ -2184,7 +2199,7 @@ export default class Workstreams extends View {
         .child(button("github", rail ? "G" : "GitHub", "Open the GitHub popup (⌘G)", () => run("mod.open", { name: "github" })))
         .child(button("new-space", rail ? "+" : "+ New", "New project, workstream or task", () => this.openDialog("add"))))
       .when(!rail && !prsTab, el => el.child(h_flex().id("status-filters").h(24).mx(8).mb(3).gap(1).flex_none().items_center().overflow_x_scroll()
-        .child(statusChip("all", "All", counts.all)).children(STATUS_FILTERS.map(([key, label]) => statusChip(key, label, counts[key])))))
+        .child(statusChip("all", "All", counts.all)).children(STATUS_FILTERS.map(([key, label]) => statusChip(key, label, counts[key]))).child(violinChip())))
       .when(!rail && !prsTab && machineCounts.size > 1, el => el.child(h_flex().id("machine-filters").h(24).mx(8).mb(3).gap(1).flex_none().items_center().overflow_x_scroll()
         .child(machineChip(null, "All", [...machineCounts.values()].reduce((sum, count) => sum + count, 0), true))
         .children(machineKeys.map(machine => machineChip(machine, machine ?? "Laptop", machineCounts.get(machine))))))

@@ -1899,7 +1899,7 @@ function inboxFixture(spaces = []) {
 
 const searchPull = (number, fields = {}) => graphPull(number, {
   repository: { nameWithOwner: 'A/B' }, headRefName: `branch-${number}`, baseRefName: 'main',
-  updatedAt: new Date(2026, 11, 2, 12).toISOString(), ...fields,
+  updatedAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), ...fields,
 });
 const searchResponse = pulls => JSON.stringify({ data: { viewer: { login: 'Me' }, search: { nodes: pulls } } });
 const searchRecord = (pulls, threads = {}) => ({ at: Date.now(), error: null, pulls: pulls.map(pr => {
@@ -2930,6 +2930,152 @@ function statusFilterFixture() {
   return { state, view, render: width => renderFixture(view, state, width) };
 }
 
+function orchestratorFilterFixture() {
+  const result = statusFilterFixture();
+  for (const terminal of result.state.terminals) {
+    if (terminal.address === 'blocked' || terminal.address === 'other-idle') terminal.labels['workstreams.role'] = 'orchestrator';
+  }
+  return result;
+}
+
+test('orchestrator chip counts two labelled terminals and shows their spaces and ancestors', () => {
+  const { state, render } = orchestratorFilterFixture();
+  let root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 2');
+  findElement(root, 'orchestrator-filter').handlers.on_click({}, cx);
+  root = render();
+  assert.equal(state.shared['workstreams.orchestratorFilter'], true);
+  assert.deepEqual(findElement(root, 'orchestrator-filter').styles.bg, ['selected']);
+  for (const id of ['project-name-P', 'space-parent', 'space-child', 'space-q', 'space-other']) assert.ok(findElement(root, id), id);
+  for (const id of ['space-sibling', 'space-task']) assert.equal(findElement(root, id), null, id);
+  assert.deepEqual(findElement(root, 'space-parent').styles.opacity, [0.5]);
+  assert.deepEqual(findElement(root, 'space-q').styles.opacity, [0.5]);
+  assert.equal(findElement(root, 'agent-working'), null);
+  assert.equal(findElement(root, 'agent-checked'), null);
+  findElement(root, 'orchestrator-filter').handlers.on_click({}, cx);
+  assert.equal(state.shared['workstreams.orchestratorFilter'], false);
+  assert.ok(findElement(render(), 'space-sibling'));
+});
+
+test('no orchestrators leaves a dim zero chip and an empty, clearable filter', () => {
+  const { state, render } = statusFilterFixture();
+  let root = render(), chip = findElement(root, 'orchestrator-filter');
+  assert.equal(textContent(chip), '🎻 0');
+  assert.deepEqual(chip.styles.text_color, ['dim']);
+  chip.handlers.on_click({}, cx);
+  root = render();
+  assert.ok(findElement(root, 'status-empty'));
+  assert.equal(findElement(root, 'space-parent'), null);
+  findElement(root, 'status-show-all').handlers.on_click({}, cx);
+  assert.equal(state.shared['workstreams.orchestratorFilter'], false);
+  assert.ok(findElement(render(), 'space-parent'));
+});
+
+test('orchestrator and Needs you filters require the labelled agent to need you', () => {
+  const { state, render } = orchestratorFilterFixture();
+  // A different agent in the second orchestrator's space needs you.
+  state.agents.push({ address: 'other-blocked', space: 'other', tab: 'to', pane: 'pob', status: 'blocked' });
+  state.terminals.push({ address: 'other-blocked', state: 'live', labels: {} });
+  let root = render();
+  findElement(root, 'orchestrator-filter').handlers.on_click({}, cx);
+  findElement(root, 'status-filter-blocked').handlers.on_click({}, cx);
+  root = render();
+  assert.ok(findElement(root, 'space-child'));
+  assert.ok(findElement(root, 'agent-blocked'));
+  assert.equal(findElement(root, 'space-other'), null);
+  assert.equal(findElement(root, 'space-task'), null);
+  state.terminals.find(terminal => terminal.address === 'blocked').labels = {};
+  state.terminals.find(terminal => terminal.address === 'idle').labels = { 'workstreams.role': 'orchestrator' };
+  root = render();
+  assert.ok(findElement(root, 'status-empty'), 'a different blocked agent in the same space does not match');
+});
+
+test('orchestrator selection persists across a sidebar reload', () => {
+  const { state, render } = orchestratorFilterFixture();
+  findElement(render(), 'orchestrator-filter').handlers.on_click({}, cx);
+  const restarted = fixture(state.spaces);
+  restarted.state.shared = JSON.parse(JSON.stringify(state.shared));
+  restarted.state.agents = state.agents;
+  restarted.state.terminals = state.terminals;
+  restarted.state.panes = state.panes;
+  restarted.state.machines = state.machines;
+  const root = renderFixture(restarted.view, restarted.state);
+  assert.deepEqual(findElement(root, 'orchestrator-filter').styles.bg, ['selected']);
+  assert.ok(findElement(root, 'space-child'));
+  assert.ok(findElement(root, 'space-other'));
+  assert.equal(findElement(root, 'space-sibling'), null);
+});
+
+test('a violin in a shell tab name without the label does not count or match', () => {
+  const { state, render } = statusFilterFixture();
+  state.terminals.find(terminal => terminal.address === 'shell').name = '🎻 scratch';
+  state.panes.find(pane => pane.terminal === 'shell').name = '🎻 scratch';
+  let root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 0');
+  findElement(root, 'orchestrator-filter').handlers.on_click({}, cx);
+  root = render();
+  assert.equal(findElement(root, 'space-child'), null);
+  assert.ok(findElement(root, 'status-empty'));
+});
+
+test('orchestrator count includes labelled shells but excludes exited, archived and offline terminals', () => {
+  const { state, render } = orchestratorFilterFixture();
+  state.terminals.find(terminal => terminal.address === 'shell').labels['workstreams.role'] = 'orchestrator';
+  state.terminals.find(terminal => terminal.address === 'other-idle').state = 'exited';
+  state.terminals.find(terminal => terminal.address === 'ws/offline').labels['workstreams.role'] = 'orchestrator';
+  state.shared['workstreams.archived'] = { 'space:child': true };
+  let root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 0');
+  state.shared['workstreams.archived'] = {};
+  root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 2');
+  state.terminals.find(terminal => terminal.address === 'blocked').labels = {};
+  state.shared['workstreams.expanded'] = ['space:child'];
+  root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 1');
+  findElement(root, 'orchestrator-filter').handlers.on_click({}, cx);
+  root = render();
+  assert.ok(findElement(root, 'space-child'));
+  assert.ok(findElement(root, 'terminal-shell'));
+  assert.equal(findElement(root, 'space-other'), null);
+});
+
+test('orchestrator filter works on the rail without affecting the PRs tab', () => {
+  const { state, render } = orchestratorFilterFixture();
+  state.shared['workstreams.orchestratorFilter'] = true;
+  let root = render(100);
+  assert.equal(findElement(root, 'orchestrator-filter'), null);
+  assert.ok(findElement(root, 'space-child'));
+  assert.equal(findElement(root, 'space-sibling'), null);
+  state.shared['workstreams.tab'] = 'prs';
+  root = render();
+  const filtered = listIds(root);
+  state.shared['workstreams.orchestratorFilter'] = false;
+  assert.deepEqual(listIds(render()), filtered);
+});
+
+test('orchestrator, machine and search filters intersect and retain folded ancestors', () => {
+  const { state, view, render } = machineFixture();
+  state.terminals.find(terminal => terminal.address === 'ws/blocked').labels = { 'workstreams.role': 'orchestrator' };
+  state.terminals.find(terminal => terminal.address === 'ws2/done').labels = { 'workstreams.role': 'orchestrator' };
+  state.shared['workstreams.orchestratorFilter'] = true;
+  state.shared['workstreams.machineFilter'] = ['ws'];
+  state.shared['workstreams.collapsed'] = ['space:lead'];
+  view.searchInput = searchState('remote');
+  let root = render();
+  assert.equal(textContent(findElement(root, 'orchestrator-filter')), '🎻 2');
+  assert.ok(findElement(root, 'space-ws/child'));
+  assert.deepEqual(findElement(root, 'space-lead').styles.opacity, [0.5]);
+  assert.equal(findElement(root, 'space-ws2/other'), null);
+  view.searchInput.set_value('other');
+  root = render();
+  assert.ok(findElement(root, 'status-empty'));
+  findElement(root, 'status-show-all').handlers.on_click({}, cx);
+  assert.equal(state.shared['workstreams.orchestratorFilter'], false);
+  assert.deepEqual(state.shared['workstreams.machineFilter'], []);
+  assert.equal(view.searchInput.value(), '');
+});
+
 test('status chips count online orchestrators, toggle together, and survive a restart', () => {
   const { state, view, render } = statusFilterFixture();
   let root = render();
@@ -3514,7 +3660,7 @@ test('stale unfiled PRs do not appear in CLI needs, while recent ones do', t => 
   t.mock.method(Date, 'now', () => new Date(2026, 11, 20, 12).getTime());
   const { state, view, render } = inboxFixture();
   view.searchPulls.set('first', searchRecord([
-    searchPull(9, { reviewDecision: 'CHANGES_REQUESTED' }),
+    searchPull(9, { reviewDecision: 'CHANGES_REQUESTED', updatedAt: new Date(2026, 11, 2, 12).toISOString() }),
     searchPull(10, { reviewDecision: 'CHANGES_REQUESTED', updatedAt: new Date(2026, 11, 19, 12).toISOString() }),
   ]));
   render();
