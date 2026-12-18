@@ -3346,6 +3346,31 @@ test('Archive closes a workstream nested under the row after its menu opened', (
   assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['late', 'sibling']);
 });
 
+test('the archive question asks again when a tab joined after it was shown', () => {
+  const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} }, handle = { focus_handle: () => ({ focus() {} }) };
+  findElement(render(), 'space-child').handlers.right({}, eventCx);
+  new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, handle).choose('archive', cx);
+  const shown = new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, handle);
+  shown.render();
+  state.spaces.push({ id: 'late', name: 'P: folder: child: late', machine: null, tabs: [{ id: 'tl' }] });
+  const before = state.overlays.length;
+  shown.submit(cx);
+  assert.equal(state.overlays.length, before + 1, 'asked again');
+  assert.deepEqual(state.commands, []);
+  const again = new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, handle);
+  assert.match(textContent(again.render()), /This closes 2 tabs/);
+  again.submit(cx);
+  assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'late']);
+});
+
+test('Archive from a spaceless row still closes the row once it has gained a space', () => {
+  const { state } = statusFilterFixture();
+  state.agents = [];
+  const props = { menu: 'space', space: { name: 'P: folder', group: 'P', machine: null, withoutSpace: true }, archiveKey: JSON.stringify([null, 'P: folder']), archived: false, notes: [], overlay: 'overlay' };
+  new WorkstreamDialog(props, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
+  assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'parent']);
+});
+
 test("a closed space's archive stays with its own project's row", () => {
   const known = { [JSON.stringify(['ws', 'P: a'])]: { name: 'P: a', machine: 'ws', project: 'Other', spaceId: 'ws/a' } }, archived = { 'space:ws/a': true };
   assert.equal(archivedItemKey({ space: null, name: 'P: a', machine: 'ws', group: 'Other' }, known, archived), 'space:ws/a');
@@ -3463,6 +3488,12 @@ test('merged PR hint archives only after a click and disappears for active agent
   state.agents[0].status = 'blocked';
   root = render();
   assert.equal(findElement(root, 'archive-done-c'), null);
+  state.agents[0].status = 'idle';
+  root = render(); hint = findElement(root, 'archive-done-c');
+  state.agents[0].status = 'working';
+  hint.handlers.on_click({}, { notify() {}, stop_propagation() {} });
+  assert.deepEqual(state.commands, [], 'an agent that got busy after the hint rendered stops it');
+  assert.equal(state.shared['workstreams.archived'], undefined);
   state.agents[0].status = 'idle';
   root = render(); hint = findElement(root, 'archive-done-c');
   hint.handlers.on_click({}, { notify() {}, stop_propagation() {} });

@@ -125,7 +125,16 @@ export function archiveScope(key, space, project, notes = []) {
     const group = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots()).find(item => !item.tasks && projectLabel(item.name) === projectLabel(project.name));
     nodes = group ? spaceTree(group) : [];
   } else {
-    const { node } = workstreamNode(space, notes);
+    // By space id, else by name and machine: the row may have gained or lost its space since its menu opened.
+    const machine = space.machine ?? null;
+    const trees = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots()).map(group => spaceTree(group));
+    const find = (list, test) => {
+      for (const node of list) { if (test(node)) return node; const found = find(node.children, test); if (found) return found; }
+      return null;
+    };
+    const search = test => { for (const tree of trees) { const found = find(tree, test); if (found) return found; } return null; };
+    const node = (space.id && search(node => node.item.space?.id === space.id))
+      || search(node => workstreamName(node.item) === space.name && (node.item.space?.machine ?? node.item.machine ?? null) === machine);
     nodes = node ? [node] : [];
   }
   const layouts = new Map(machines().map(item => [item.name ?? null, item.layout]));
@@ -134,7 +143,7 @@ export function archiveScope(key, space, project, notes = []) {
 }
 
 // Agents in these spaces Archive asks about first: any that isn't done or idle. Read live, not from the menu's snapshot.
-function unsettledAgents(closing) {
+export function unsettledAgents(closing) {
   const ids = new Set(closing.map(space => space.id)), byAddress = new Map(terminals().map(terminal => [terminal.address, terminal])), acks = shared("workstreams.acks");
   return agents().filter(agent => ids.has(agent.space) && !byAddress.get(agent.address)?.parent)
     .filter(agent => !["done", "idle"].includes(effectiveStatus(agent, byAddress.get(agent.address), acks))).length;
@@ -1460,10 +1469,11 @@ export class WorkstreamDialog {
     }
   }
 
-  // Asks again when more agents got busy than the question showed.
+  // Asks again when more agents got busy, or more tabs joined, than the question showed.
   archive() {
     const closing = this.p.archived ? [] : archiveScope(this.p.archiveKey, this.space, this.project, this.p.notes ?? []), busy = unsettledAgents(closing);
-    if (busy > (this.view === "archive-confirm" ? this.shownBusy ?? this.p.archiveBusy : 0)) { this.open("archive-confirm", { archiveBusy: busy }); return; }
+    const asked = this.view === "archive-confirm", tabs = closing.reduce((sum, space) => sum + (space.tabs?.length ?? 0), 0);
+    if (busy > (asked ? this.shownBusy ?? this.p.archiveBusy : 0) || (asked && this.shownTabs !== undefined && tabs > this.shownTabs)) { this.open("archive-confirm", { archiveBusy: busy }); return; }
     archiveRows(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined, closing, this.p.notes ?? []);
     this.close();
   }
@@ -1779,7 +1789,7 @@ export class WorkstreamDialog {
       .when(this.view === "archive-confirm", el => {
         const name = this.project && this.p.archiveKey === archivedProjectKey(this.project.name) ? this.project.name : this.space.name;
         const closing = archiveScope(this.p.archiveKey, this.space, this.project, this.p.notes ?? []);
-        const tabs = closing.reduce((sum, space) => sum + (space.tabs?.length ?? 0), 0), busy = this.shownBusy = unsettledAgents(closing);
+        const tabs = this.shownTabs = closing.reduce((sum, space) => sum + (space.tabs?.length ?? 0), 0), busy = this.shownBusy = unsettledAgents(closing);
         return el.child(div().text_size(15).font_semibold().child(`Archive “${name}”?`))
           .child(div().pt(10).child(`This closes ${tabs} tab${tabs === 1 ? "" : "s"}; ${busy} agent${busy === 1 ? " is" : "s are"} still working or need${busy === 1 ? "s" : ""} you.`))
           .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-archive", "Cancel", () => this.close()))

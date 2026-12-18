@@ -5,7 +5,7 @@ import { EMOJI, STATUS_RANK, adjacentSpace, agentLink, blockMoves, foldChange, f
 import { ackToken, agentStatus, effectiveStatus, markable, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { archiveRows, archiveScope, archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
+import { archiveRows, archiveScope, unsettledAgents, archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
@@ -2045,7 +2045,13 @@ export default class Workstreams extends View {
         const row = hintRows.get(item);
         if (row && summary.pulls && summary.merged && !summary.busy) row.child(div().id(`archive-done-${rowId(item)}`).flex_none().text_size(12).cursor_pointer()
           .tooltip("All PRs merged — archive?").on_mouse_down("left", (_event, cx) => cx.stop_propagation())
-          .on_click((_event, cx) => { cx.stop_propagation(); const key = archivedItemKey(item); archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, archiveScope(key, workstreamTarget(item), null, this.notes), this.notes); cx.notify(); }).child("✅"));
+          .on_click((_event, cx) => {
+            cx.stop_propagation();
+            // The row may have gained a busy agent since it rendered; then the hint just goes away.
+            const key = archivedItemKey(item), closing = archiveScope(key, workstreamTarget(item), null, this.notes);
+            if (!unsettledAgents(closing)) archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, closing, this.notes);
+            cx.notify();
+          }).child("✅"));
         if (entry.parent) {
           const previous = hintChildren.get(entry.parent.item);
           hintChildren.set(entry.parent.item, { pulls: (previous?.pulls ?? 0) + summary.pulls, merged: (previous?.merged ?? true) && summary.merged, busy: Boolean(previous?.busy || summary.busy) });
