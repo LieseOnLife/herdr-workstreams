@@ -1225,7 +1225,7 @@ export default class Workstreams extends View {
   spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry], projectHeader = false) {
     const space = workstreamTarget(entry.item);
     const itemKey = archivedItemKey(entry.item), archiveKey = entry.archiveKey ?? this.archiveItems?.get(entry.item) ?? (archivedWorkstreams()[itemKey] ? itemKey : projectHeader ? archivedProjectKey(project.name) : itemKey);
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, archiveKey, archived: Boolean(archivedWorkstreams()[archiveKey]), parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, archiveKey, archived: Boolean(archivedWorkstreams()[archiveKey]), parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, archiveGroup: this.itemGroups?.get(entry.item) ?? entry.item.group ?? null, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
@@ -1681,7 +1681,7 @@ export default class Workstreams extends View {
     const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
     this.projectSpaces = new Map(orderedGroups.filter(group => !group.tasks).map(group => [projectLabel(group.name), mainItem(group)?.space ?? null]));
     const archived = archivedWorkstreams(), archiveItems = new Map(), archiveRoots = [], archiveProjects = new Set();
-    const archiveOwners = new Map();
+    const archiveOwners = new Map(), itemGroups = new Map();
     if (Object.keys(archived).length) for (const record of Object.values(remembered)) {
       if (record?.spaceId && typeof record.name === "string") archiveOwners.set(knownKey(record.machine, record.spaceId), record);
     }
@@ -1692,6 +1692,7 @@ export default class Workstreams extends View {
         if (!mainItem(group)) archiveRoots.push({ group, entry: null });
       }
       for (const entry of orders.get(group)) {
+        itemGroups.set(entry.item, group.name);
         const inherited = entry.parent && archiveItems.get(entry.parent.item);
         const itemKey = archivedItemKey(entry.item, remembered, archived, archiveOwners);
         const key = projectArchived ? projectKey : inherited || (archived[itemKey] ? itemKey : null);
@@ -1701,6 +1702,7 @@ export default class Workstreams extends View {
       }
     }
     this.archiveItems = archiveItems;
+    this.itemGroups = itemGroups;
     // Deletion sees closing spaces and freshly reconciled records, even if the sidebar does not.
     const deletionGroups = deleting.size || remembered !== priorKnown
       ? groupSpaces(allSpaces.filter(space => !unavailable.has(space.machine ?? null)), this.notes, overrides, promotedProjects(), remembered, taskRoots()) : groups;
@@ -2048,8 +2050,8 @@ export default class Workstreams extends View {
           .on_click((_event, cx) => {
             cx.stop_propagation();
             // The row may have gained a busy agent since it rendered; then the hint just goes away.
-            const key = archivedItemKey(item), closing = archiveScope(key, workstreamTarget(item), null, this.notes);
-            if (!unsettledAgents(closing)) archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, closing, this.notes);
+            const key = archivedItemKey(item), closing = archiveScope(key, workstreamTarget(item), null, group.name, this.notes);
+            if (!unsettledAgents(closing).length) archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, closing, this.notes);
             cx.notify();
           }).child("✅"));
         if (entry.parent) {
