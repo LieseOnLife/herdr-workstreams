@@ -126,15 +126,16 @@ export function archiveScope(key, space, project, notes = []) {
     nodes = group ? spaceTree(group) : [];
   } else {
     // By space id, else by name and machine: the row may have gained or lost its space since its menu opened.
-    const machine = space.machine ?? null;
-    const trees = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots()).map(group => spaceTree(group));
+    const machine = space.machine ?? null, groupName = space.group ?? project?.name;
+    const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
     const find = (list, test) => {
       for (const node of list) { if (test(node)) return node; const found = find(node.children, test); if (found) return found; }
       return null;
     };
-    const search = test => { for (const tree of trees) { const found = find(tree, test); if (found) return found; } return null; };
+    const search = (test, inGroup = () => true) => { for (const group of groups) if (inGroup(group)) { const found = find(spaceTree(group), test); if (found) return found; } return null; };
     const node = (space.id && search(node => node.item.space?.id === space.id))
-      || search(node => workstreamName(node.item) === space.name && (node.item.space?.machine ?? node.item.machine ?? null) === machine);
+      || search(node => workstreamName(node.item) === space.name && (node.item.space?.machine ?? node.item.machine ?? null) === machine,
+        group => !groupName || projectLabel(group.name) === projectLabel(groupName));
     nodes = node ? [node] : [];
   }
   const layouts = new Map(machines().map(item => [item.name ?? null, item.layout]));

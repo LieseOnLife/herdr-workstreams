@@ -3371,6 +3371,16 @@ test('Archive from a spaceless row still closes the row once it has gained a spa
   assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'parent']);
 });
 
+test('Archive from a spaceless row closes only its own project\'s tabs when another project has a same-named row', () => {
+  const { state, view } = fixture([{ id: 'x', name: 'P: a: x', machine: null, tabs: [{ id: 'tx' }] }, { id: 'y', name: 'P: a: y', machine: null, tabs: [{ id: 'ty' }] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  state.shared['workstreams.projects'] = { y: 'Q' };
+  renderFixture(view, state);
+  const props = { menu: 'space', space: { name: 'P: a', group: 'Q', machine: null, withoutSpace: true }, archiveKey: JSON.stringify([null, 'P: a']), archived: false, notes: [], overlay: 'overlay' };
+  new WorkstreamDialog(props, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
+  assert.deepEqual(state.commands.map(({ args }) => args.id), ['y']);
+});
+
 test("a closed space's archive stays with its own project's row", () => {
   const known = { [JSON.stringify(['ws', 'P: a'])]: { name: 'P: a', machine: 'ws', project: 'Other', spaceId: 'ws/a' } }, archived = { 'space:ws/a': true };
   assert.equal(archivedItemKey({ space: null, name: 'P: a', machine: 'ws', group: 'Other' }, known, archived), 'space:ws/a');
