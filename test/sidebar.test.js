@@ -3363,22 +3363,24 @@ test('the archive question asks again when a tab joined after it was shown', () 
   assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'late']);
 });
 
-test('Archive from a spaceless row still closes the row once it has gained a space', () => {
+test('Archive from a spaceless row that gained a space since its menu opened archives and closes nothing', () => {
   const { state } = statusFilterFixture();
   state.agents = [];
   const props = { menu: 'space', space: { name: 'P: folder', group: 'P', machine: null, withoutSpace: true }, archiveKey: JSON.stringify([null, 'P: folder']), archiveGroup: 'P', archived: false, notes: [], overlay: 'overlay' };
   new WorkstreamDialog(props, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
-  assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'parent']);
+  assert.deepEqual(state.commands, []);
+  assert.equal(state.shared['workstreams.archived'], undefined);
+  assert.match(state.notifications.at(-1).body, /changed since its menu opened/);
 });
 
-test('Archive from a spaceless row closes only its own project\'s tabs when another project has a same-named row', () => {
-  const { state, view } = fixture([{ id: 'x', name: 'P: a: x', machine: null, tabs: [{ id: 'tx' }] }, { id: 'y', name: 'P: a: y', machine: null, tabs: [{ id: 'ty' }] }]);
-  state.machines = [{ name: null, layout: 'ready' }];
-  state.shared['workstreams.projects'] = { y: 'Q' };
-  renderFixture(view, state);
-  const props = { menu: 'space', space: { name: 'P: a', group: 'Q', machine: null, withoutSpace: true }, archiveKey: JSON.stringify([null, 'P: a']), archiveGroup: 'Q', archived: false, notes: [], overlay: 'overlay' };
+test('Archive from a row that moved to another project since its menu opened archives and closes nothing', () => {
+  const { state } = statusFilterFixture();
+  state.agents = [];
+  const props = { menu: 'space', space: state.spaces.find(space => space.id === 'sibling'), archiveKey: 'space:sibling', archiveGroup: 'P', archived: false, notes: [], overlay: 'overlay' };
+  state.shared['workstreams.projects'] = { sibling: 'Q' };
   new WorkstreamDialog(props, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
-  assert.deepEqual(state.commands.map(({ args }) => args.id), ['y']);
+  assert.deepEqual(state.commands, []);
+  assert.equal(state.shared['workstreams.archived'], undefined);
 });
 
 test('Archive from a row that lost its space after its menu opened stays inside its project', () => {
@@ -3390,7 +3392,8 @@ test('Archive from a row that lost its space after its menu opened stays inside 
   const props = { menu: 'space', space: spaces[0], archiveKey: 'space:qa', archiveGroup: 'Q', archived: false, notes: [], overlay: 'overlay' };
   state.spaces = spaces.slice(1);
   new WorkstreamDialog(props, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
-  assert.equal(state.commands.some(({ args }) => args.id === 'x'), false, "another project's tab stays open");
+  assert.deepEqual(state.commands, [], "neither project's tabs close");
+  assert.equal(state.shared['workstreams.archived'], undefined);
 });
 
 test('the archive question asks again when a different agent is unsettled than it showed', () => {
@@ -3401,10 +3404,30 @@ test('the archive question asks again when a different agent is unsettled than i
   assert.match(textContent(shown.render()), /1 agent is still working/);
   state.agents.find(agent => agent.address === 'blocked').status = 'done';
   state.agents.find(agent => agent.address === 'idle').status = 'working';
+  shown.render();
+  assert.match(textContent(shown.render()), /1 agent is still working/, 'a redraw keeps what it asked about');
   const before = state.overlays.length;
   shown.submit(cx);
   assert.equal(state.overlays.length, before + 1, 'asked again about the agent that started working');
   assert.deepEqual(state.commands, []);
+});
+
+test('Archive refuses a row whose name is shared by a row in another project', () => {
+  const { state, view } = fixture([{ id: 'x', name: 'P: a: x', machine: null, tabs: [{ id: 'tx' }] }, { id: 'y', name: 'P: a: y', machine: null, tabs: [{ id: 'ty' }] }]);
+  state.machines = [{ name: null, layout: 'ready' }];
+  state.shared['workstreams.projects'] = { y: 'Q' };
+  renderFixture(view, state);
+  const props = { menu: 'space', space: { name: 'P: a', group: 'Q', machine: null, withoutSpace: true }, archiveKey: JSON.stringify([null, 'P: a']), archiveGroup: 'Q', archived: false, notes: [], overlay: 'overlay' };
+  new WorkstreamDialog(props, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
+  assert.deepEqual(state.commands, []);
+  assert.equal(state.shared['workstreams.archived'], undefined, "P's running row isn't hidden");
+  assert.match(state.notifications.at(-1).body, /same name/);
+});
+
+test("a new space doesn't inherit a closed same-named space's archive", () => {
+  const known = { [JSON.stringify([null, 'P: a'])]: { name: 'P: a', machine: null, project: 'P', archiveId: 'old' } }, archived = { 'space:old': true };
+  assert.equal(archivedItemKey({ space: { id: 'new', name: 'P: a', machine: null } }, known, archived), 'space:new');
+  assert.equal(archivedItemKey({ space: null, name: 'P: a', machine: null, group: 'P' }, known, archived), 'space:old');
 });
 
 test('an archived workstream comes back with Unarchive after its tabs are gone', () => {

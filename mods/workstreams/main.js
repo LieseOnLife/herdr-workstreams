@@ -5,7 +5,7 @@ import { EMOJI, STATUS_RANK, adjacentSpace, agentLink, blockMoves, foldChange, f
 import { ackToken, agentStatus, effectiveStatus, markable, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { archiveRows, archiveScope, unsettledAgents, archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
+import { archiveRows, archiveScope, sharedArchiveName, unsettledAgents, archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
@@ -2049,9 +2049,9 @@ export default class Workstreams extends View {
           .tooltip("All PRs merged — archive?").on_mouse_down("left", (_event, cx) => cx.stop_propagation())
           .on_click((_event, cx) => {
             cx.stop_propagation();
-            // The row may have gained a busy agent since it rendered; then the hint just goes away.
+            // The row may have changed or gained a busy agent since it rendered; then the hint just goes away.
             const key = archivedItemKey(item), closing = archiveScope(key, workstreamTarget(item), null, group.name, this.notes);
-            if (!unsettledAgents(closing).length) archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, closing, this.notes);
+            if (closing && !unsettledAgents(closing).length && !sharedArchiveName(key, group.name, this.notes)) archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, closing, this.notes);
             cx.notify();
           }).child("✅"));
         if (entry.parent) {
