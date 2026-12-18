@@ -106,7 +106,8 @@ export const archivedItemKey = (item, known = knownWorkstreams(), archived = arc
   const owner = id && (byId ? byId.get(knownKey(machine, id)) : Object.values(known).find(record => record?.spaceId === id && (record.machine ?? null) === machine));
   const identity = owner ? knownKey(machine, owner.name) : name, record = owner ?? known[name];
   // A spaceless row whose record still holds its closed space (its machine lists no spaces yet) keeps that space's archive.
-  const live = id && `space:${id}`, remembered = record?.archiveId && `space:${record.archiveId}`, stale = !id && record?.spaceId && `space:${record.spaceId}`;
+  const sameProject = !record?.project || projectLabel(record.project) === projectLabel(item.group ?? "");
+  const live = id && `space:${id}`, remembered = record?.archiveId && `space:${record.archiveId}`, stale = !id && sameProject && record?.spaceId && `space:${record.spaceId}`;
   return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (stale && archived[stale] && stale) || (archived[identity] && identity) || live || identity;
 };
 
@@ -116,13 +117,20 @@ export function setArchived(key, archive, taskMachine = undefined) {
   setShared("workstreams.archived", next);
 }
 
-// The menu's spaces that are still open on a ready machine.
-function openSpaces(closing) {
-  const layouts = new Map(machines().map(item => [item.name ?? null, item.layout])), open = new Set(spaces().filter(space => {
-    const machine = space.machine ?? null, layout = layouts.get(machine);
-    return layout === "ready" || (machine === null && layout === undefined);
-  }).map(space => space.id));
-  return closing.filter(space => open.has(space.id));
+// What archiving would close, read now: the row's subtree, or the whole project when the archive is the project's.
+// Only spaces open on a ready machine; the rest stay open.
+export function archiveScope(key, space, project, notes = []) {
+  let nodes;
+  if (project && key === archivedProjectKey(project.name)) {
+    const group = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots()).find(item => !item.tasks && projectLabel(item.name) === projectLabel(project.name));
+    nodes = group ? spaceTree(group) : [];
+  } else {
+    const { node } = workstreamNode(space, notes);
+    nodes = node ? [node] : [];
+  }
+  const layouts = new Map(machines().map(item => [item.name ?? null, item.layout]));
+  const ready = machine => layouts.get(machine) === "ready" || (machine === null && !layouts.has(null));
+  return nodes.flatMap(subtreeSpaces).filter(item => ready(item.machine ?? null));
 }
 
 // Agents in these spaces Archive asks about first: any that isn't done or idle. Read live, not from the menu's snapshot.
@@ -1452,10 +1460,10 @@ export class WorkstreamDialog {
     }
   }
 
-  // Asks again when more agents got busy than the question named.
+  // Asks again when more agents got busy than the question showed.
   archive() {
-    const closing = this.p.archived ? [] : openSpaces(this.p.archiveSpaces ?? []), busy = unsettledAgents(closing);
-    if (busy > (this.view === "archive-confirm" ? this.p.archiveBusy : 0)) { this.open("archive-confirm", { archiveBusy: busy }); return; }
+    const closing = this.p.archived ? [] : archiveScope(this.p.archiveKey, this.space, this.project, this.p.notes ?? []), busy = unsettledAgents(closing);
+    if (busy > (this.view === "archive-confirm" ? this.shownBusy ?? this.p.archiveBusy : 0)) { this.open("archive-confirm", { archiveBusy: busy }); return; }
     archiveRows(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined, closing, this.p.notes ?? []);
     this.close();
   }
@@ -1770,7 +1778,8 @@ export class WorkstreamDialog {
           .child(button("workstreams-confirm-close", "Close tabs", (_e, cx) => this.submit(cx)))))
       .when(this.view === "archive-confirm", el => {
         const name = this.project && this.p.archiveKey === archivedProjectKey(this.project.name) ? this.project.name : this.space.name;
-        const tabs = (this.p.archiveSpaces ?? []).reduce((sum, space) => sum + space.tabs, 0), busy = this.p.archiveBusy;
+        const closing = archiveScope(this.p.archiveKey, this.space, this.project, this.p.notes ?? []);
+        const tabs = closing.reduce((sum, space) => sum + (space.tabs?.length ?? 0), 0), busy = this.shownBusy = unsettledAgents(closing);
         return el.child(div().text_size(15).font_semibold().child(`Archive “${name}”?`))
           .child(div().pt(10).child(`This closes ${tabs} tab${tabs === 1 ? "" : "s"}; ${busy} agent${busy === 1 ? " is" : "s are"} still working or need${busy === 1 ? "s" : ""} you.`))
           .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-archive", "Cancel", () => this.close()))

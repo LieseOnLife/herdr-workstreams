@@ -51,7 +51,7 @@ registerHooks({ resolve(specifier, context, next) {
 
 const { default: Workstreams } = await import("../mods/workstreams/main.js");
 const { groupSpaces, parseNote, treeOrder, workstreamKey } = await import("../mods/workstreams/registry.js");
-const { deleteWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
+const { archivedItemKey, deleteWorkstream, WorkstreamDialog } = await import("../mods/workstreams/interactions.js");
 const { ackToken } = await import("../mods/workstreams/glance.js");
 const { div } = await import("gpui-kit");
 const theme = { selected: "selected", hover: "hover", accent: "accent", foreground: "foreground", dim: "dim", raised: "raised" };
@@ -3338,6 +3338,20 @@ test('an archived remote workstream stays archived once its machine lists no spa
   assert.equal(JSON.parse(view.snapshot).workstreams.find(item => item.name === 'P: a').archived, true);
 });
 
+test('Archive closes a workstream nested under the row after its menu opened', () => {
+  const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} };
+  findElement(render(), 'space-sibling').handlers.right({}, eventCx);
+  state.spaces.push({ id: 'late', name: 'P: sibling: late', machine: null, tabs: [{ id: 'tl' }] });
+  new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
+  assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['late', 'sibling']);
+});
+
+test("a closed space's archive stays with its own project's row", () => {
+  const known = { [JSON.stringify(['ws', 'P: a'])]: { name: 'P: a', machine: 'ws', project: 'Other', spaceId: 'ws/a' } }, archived = { 'space:ws/a': true };
+  assert.equal(archivedItemKey({ space: null, name: 'P: a', machine: 'ws', group: 'Other' }, known, archived), 'space:ws/a');
+  assert.notEqual(archivedItemKey({ space: null, name: 'P: a', machine: 'ws', group: 'P' }, known, archived), 'space:ws/a');
+});
+
 test('the PRs tab menu of a workstream archived with its project offers Unarchive', () => {
   const { state, render } = eventFixture(), projectKey = JSON.stringify(['\u0000project', 'P']);
   state.shared['workstreams.archived'] = { [projectKey]: true };
@@ -3355,7 +3369,6 @@ test('archiving a project counts its busy agents and leaves spaces on a machine 
   state.machines[1].layout = 'loading';
   findElement(render(), 'project-name-P').handlers.right({}, eventCx);
   const props = state.overlays.at(-1).props;
-  assert.deepEqual(props.archiveSpaces.map(space => space.id).sort(), ['child', 'parent', 'sibling']);
   new WorkstreamDialog({ ...props, overlay: 'overlay' }, { focus_handle: () => focus }).choose('archive', cx);
   const confirm = new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, { focus_handle: () => focus });
   assert.match(textContent(confirm.render()), /Archive “P”\?.*This closes 3 tabs; 2 agents are still working or need you\./);
