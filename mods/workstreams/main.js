@@ -35,7 +35,7 @@ const statusWord = state => state === "urgent" ? "needs you now" : state === "bl
 // Urgent has no theme color of its own: it borrows the theme's red.
 const stateColor = (t, state) => state === "urgent" ? t.ansi1 ?? t.blocked ?? t.dim : state === "checked" ? t.ansi6 ?? t.muted ?? t.dim : t[state] ?? t.dim;
 const stronger = (a, b) => (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
-const BUSY = ["working", "blocked", "urgent"];
+const settled = status => status === "done" || status === "idle";
 const STATUS_FILTERS = [["blocked", "Needs you"], ["checked", "Checked"], ["done", "Done"], ["working", "Working"], ["idle", "Idle"]];
 const filterStatus = status => status === "urgent" ? "blocked" : status;
 const statusSelection = value => Array.isArray(value) ? STATUS_FILTERS.map(([key]) => key).filter(key => value.includes(key)) : [];
@@ -961,20 +961,16 @@ export default class Workstreams extends View {
     return result;
   }
 
-  // The online spaces archiving these nodes would close, and the agents in them still at work or waiting on you.
+  // The online spaces archiving these nodes would close.
   archiveTargets(nodes) {
     const closing = [];
-    let busy = 0;
     const visit = node => {
       const space = node.item.space;
-      if (space && this.onlineSpaceIds?.has(space.id)) {
-        closing.push({ id: space.id, machine: space.machine ?? null, tabs: space.tabs?.length ?? 0 });
-        for (const agent of this.agentsBySpace?.get(space.id) ?? []) if (BUSY.includes(agent.status)) busy++;
-      }
+      if (space && this.onlineSpaceIds?.has(space.id)) closing.push({ id: space.id, machine: space.machine ?? null, tabs: space.tabs?.length ?? 0 });
       for (const child of node.children) visit(child);
     };
     for (const node of nodes) visit(node);
-    return { archiveSpaces: closing, archiveBusy: busy };
+    return { archiveSpaces: closing };
   }
 
   terminalControls(element, address, label) {
@@ -1240,7 +1236,7 @@ export default class Workstreams extends View {
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
   spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry], projectHeader = false) {
     const space = workstreamTarget(entry.item);
-    const itemKey = archivedItemKey(entry.item), archiveKey = entry.archiveKey ?? (archivedWorkstreams()[itemKey] ? itemKey : projectHeader ? archivedProjectKey(project.name) : itemKey);
+    const itemKey = archivedItemKey(entry.item), archiveKey = entry.archiveKey ?? this.archiveItems?.get(entry.item) ?? (archivedWorkstreams()[itemKey] ? itemKey : projectHeader ? archivedProjectKey(project.name) : itemKey);
     // A project header's doneNodes is its whole project, which is what its archive covers.
     const archiveNodes = projectHeader && archiveKey === archivedProjectKey(project.name) ? doneNodes : [entry];
     this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, archiveKey, archived: Boolean(archivedWorkstreams()[archiveKey]), parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...this.archiveTargets(archiveNodes), ...(goTo ? { goTo } : {}) });
@@ -1719,6 +1715,7 @@ export default class Workstreams extends View {
         if (!inherited && (!projectArchived || entry.depth === 0)) archiveRoots.push({ group, entry });
       }
     }
+    this.archiveItems = archiveItems;
     // Deletion sees closing spaces and freshly reconciled records, even if the sidebar does not.
     const deletionGroups = deleting.size || remembered !== priorKnown
       ? groupSpaces(allSpaces.filter(space => !unavailable.has(space.machine ?? null)), this.notes, overrides, promotedProjects(), remembered, taskRoots()) : groups;
@@ -1929,7 +1926,7 @@ export default class Workstreams extends View {
         if (after === workstreamKey(item) && !hidden && rowShown) pending = depth;
         const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed && rowShown, !prsTab && !rail && !hidden && !closed && rowShown, depth, tickets);
         const members = bySpace.get(item.space?.id) ?? [], shells = shellsBySpace.get(item.space?.id) ?? [];
-        if (!prsTab && !rail) hintData.set(item, { pulls: pulls.length + projectPulls.length, merged: pulls.every(pr => pr.state === "✅") && projectPulls.every(pr => pr.state === "✅"), busy: item.offline || members.some(agent => BUSY.includes(agent.status)) });
+        if (!prsTab && !rail) hintData.set(item, { pulls: pulls.length + projectPulls.length, merged: pulls.every(pr => pr.state === "✅") && projectPulls.every(pr => pr.state === "✅"), busy: item.offline || members.some(agent => !settled(agent.status)) });
         const rowStatus = project && depth === 0 ? groupStatuses.get(group)
           : !item.space || !item.space.tabs?.length || (closed && entry.children.length) ? rollups.get(item)?.subtree ?? null : rollups.get(item)?.own ?? null;
         snapshot.workstreams.push({
