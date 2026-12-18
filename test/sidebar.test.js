@@ -2898,6 +2898,13 @@ test('checked and marked-done urgent asks do not toast again on sidebar restart'
   }
 });
 
+// Archive or unarchive from a row's menu, answering yes when Archive asks first.
+function toggleArchive(state, props = state.overlays.at(-1).props) {
+  const handle = { focus_handle: () => ({ focus() {} }) }, before = state.overlays.length;
+  new WorkstreamDialog({ ...props, overlay: 'overlay' }, handle).choose('archive', cx);
+  if (state.overlays.length > before) new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, handle).submit(cx);
+}
+
 function statusFilterFixture() {
   const spaces = [
     { id: 'parent', name: 'P: folder', machine: null, tabs: [{ id: 'tp' }] },
@@ -3246,15 +3253,25 @@ test('search combines with status chips and reveals dimmed ancestors without per
   assert.deepEqual(state.shared['workstreams.statusFilter'], ['blocked']);
 });
 
-test('archiving and unarchiving a workstream leaves tabs open and excludes its agents from counts', () => {
+test('archiving a workstream with an agent that needs you asks, then closes its tabs; unarchiving reopens nothing', () => {
   const { state, view, render } = statusFilterFixture();
-  const eventCx = { notify() {}, stop_propagation() {} };
+  const eventCx = { notify() {}, stop_propagation() {} }, focus = { focus() {} };
   let root = render();
   findElement(root, 'space-child').handlers.right({}, eventCx);
   let props = state.overlays.at(-1).props;
   assert.equal(WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: props, project: props.project }).find(item => item.action === 'archive').label, 'Archive');
-  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  new WorkstreamDialog({ ...props, overlay: 'overlay' }, { focus_handle: () => focus }).choose('archive', cx);
+  assert.equal(state.overlays.at(-1).props.menu, 'archive-confirm');
+  assert.equal(state.shared['workstreams.archived'], undefined, 'nothing is archived before the answer');
+  const cancelled = new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, { focus_handle: () => focus });
+  findElement(cancelled.render(), 'workstreams-cancel-archive').handlers.on_click({}, cx);
+  assert.equal(state.shared['workstreams.archived'], undefined);
   assert.deepEqual(state.commands, []);
+  const confirm = new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, { focus_handle: () => focus });
+  assert.match(textContent(confirm.render()), /Archive “P: folder: child”\?.*This closes 1 tab; 1 agent is still working or needs you\./);
+  confirm.submit(cx);
+  assert.deepEqual(state.commands, [{ name: 'space.close', args: { id: 'child', confirmed: true } }]);
+  state.commands = [];
   root = render();
   assert.ok(findElement(root, 'archive-group'));
   assert.equal(findElement(root, 'space-child'), null);
@@ -3264,12 +3281,36 @@ test('archiving and unarchiving a workstream leaves tabs open and excludes its a
   findElement(root, 'space-child').handlers.right({}, eventCx);
   props = state.overlays.at(-1).props;
   assert.equal(WorkstreamDialog.prototype.menuItems.call({ menu: 'space', p: props, project: props.project }).find(item => item.action === 'archive').label, 'Unarchive');
-  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  toggleArchive(state, props);
   root = render();
   assert.ok(findElement(root, 'space-child'));
   assert.equal(findElement(root, 'archive-group'), null);
   assert.equal(textContent(findElement(root, 'status-filter-all')), 'All 7');
   assert.deepEqual(state.commands, []);
+});
+
+test('archiving a project from its main row with no busy agents closes every space in it at once', () => {
+  const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} };
+  findElement(render(), 'space-q').handlers.right({}, eventCx);
+  const props = state.overlays.at(-1).props;
+  assert.equal(props.archiveBusy, 0, 'a checked ask and an idle agent are not busy');
+  new WorkstreamDialog({ ...props, overlay: 'overlay' }, { focus_handle: () => ({ focus() {} }) }).choose('archive', cx);
+  assert.equal(state.shared['workstreams.archived'][JSON.stringify(['\u0000project', 'Q'])], true);
+  assert.deepEqual(state.commands.map(({ name, args }) => [name, args.id, args.confirmed]).sort(), [['space.close', 'other', true], ['space.close', 'q', true]]);
+});
+
+test('archiving a project counts its busy agents and leaves spaces on a machine that is not ready', () => {
+  const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} }, focus = { focus() {} };
+  state.spaces.push({ id: 'ws/remote', name: 'P: remote', machine: 'ws', tabs: [{ id: 'tr' }] });
+  state.machines[1].layout = 'loading';
+  findElement(render(), 'project-name-P').handlers.right({}, eventCx);
+  const props = state.overlays.at(-1).props;
+  assert.deepEqual(props.archiveSpaces.map(space => space.id).sort(), ['child', 'parent', 'sibling']);
+  new WorkstreamDialog({ ...props, overlay: 'overlay' }, { focus_handle: () => focus }).choose('archive', cx);
+  const confirm = new WorkstreamDialog({ ...state.overlays.at(-1).props, overlay: 'overlay' }, { focus_handle: () => focus });
+  assert.match(textContent(confirm.render()), /Archive “P”\?.*This closes 3 tabs; 2 agents are still working or need you\./);
+  confirm.submit(cx);
+  assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'parent', 'sibling']);
 });
 
 test('snapshot marks archived rows, descendants and projects for tidy', () => {
@@ -3292,7 +3333,9 @@ test('a project archive can be restored from its header', () => {
   let root = render();
   findElement(root, 'project-name-P').handlers.right({}, eventCx);
   let props = state.overlays.at(-1).props;
-  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  toggleArchive(state, props);
+  assert.deepEqual(state.commands.map(({ args }) => args.id).sort(), ['child', 'parent', 'sibling']);
+  state.commands = [];
   root = render();
   assert.equal(findElement(root, 'project-name-P'), null);
   findElement(root, 'archive-group').handlers.on_click({}, cx);
@@ -3300,7 +3343,7 @@ test('a project archive can be restored from its header', () => {
   findElement(root, 'project-name-P').handlers.right({}, eventCx);
   props = state.overlays.at(-1).props;
   assert.equal(props.archived, true);
-  WorkstreamDialog.prototype.choose.call({ p: props, close() {} }, 'archive', cx);
+  toggleArchive(state, props);
   root = render();
   assert.ok(findElement(root, 'project-name-P'));
   assert.deepEqual(state.commands, []);
@@ -3363,7 +3406,7 @@ test('merged PR hint archives only after a click and disappears for active agent
   root = render();
   assert.equal(findElement(root, 'space-c'), null);
   assert.ok(findElement(root, 'archive-group'));
-  assert.deepEqual(state.commands, []);
+  assert.deepEqual(state.commands, [{ name: 'space.close', args: { id: 'c', confirmed: true } }]);
 });
 
 test('failed PR fetches do not erase the baseline or announce stale data', () => {
@@ -3388,15 +3431,15 @@ test('unarchiving a project does not discard a separately archived workstream', 
   const { state, render } = statusFilterFixture(), eventCx = { notify() {}, stop_propagation() {} };
   let root = render();
   findElement(root, 'space-child').handlers.right({}, eventCx);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   root = render();
   findElement(root, 'project-name-P').handlers.right({}, eventCx);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   root = render();
   findElement(root, 'archive-group').handlers.on_click({}, cx);
   root = render();
   findElement(root, 'project-name-P').handlers.right({}, eventCx);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   root = render();
   assert.ok(findElement(root, 'project-name-P'));
   assert.ok(findElement(root, 'space-child'), 'the child remains available in the expanded Archive group');
@@ -3535,7 +3578,7 @@ test('archive follows a loose task by space ID across external rename and name r
   const { state, view, render } = statusFilterFixture(), context = { notify() {}, stop_propagation() {} };
   let root = render();
   findElement(root, 'space-task').handlers.right({}, context);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   state.spaces.find(space => space.id === 'task').name = 'Renamed task';
   state.spaces.push({ id: 'replacement', name: 'Task', machine: null, tabs: [] });
   root = render();
@@ -3554,7 +3597,7 @@ test('archived workstream remains archived after external rename, closure and re
   state.machines = [{ name: null, layout: 'ready' }];
   let root = render();
   findElement(root, 'space-c').handlers.right({}, context);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   state.spaces.find(space => space.id === 'c').name = 'P: renamed';
   state.spaces.push({ id: 'replacement', name: 'P: alpha', machine: null, tabs: [] });
   render();
@@ -3571,10 +3614,10 @@ test('archived workstream remains archived after external rename, closure and re
   findElement(root, 'archive-group').handlers.on_click({}, cx);
   root = render();
   findElement(root, 'space-reopened').handlers.right({}, context);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   root = render();
   findElement(root, 'space-reopened').handlers.right({}, context);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   state.spaces = state.spaces.filter(space => space.id !== 'reopened');
   render();
   assert.equal(JSON.parse(view.snapshot).workstreams.find(row => row.name === 'P: renamed').archived, true, 'a second archive survives closure too');
@@ -3586,7 +3629,7 @@ test('an external rename into an archived closed name preserves both archive ide
   const context = { notify() {}, stop_propagation() {} }, render = () => renderFixture(view, state);
   let root = render();
   findElement(root, 'space-b').handlers.right({}, context);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   render();
   state.spaces = state.spaces.filter(space => space.id !== 'b');
   render();
@@ -3597,13 +3640,13 @@ test('an external rename into an archived closed name preserves both archive ide
   assert.equal(rows.find(row => row.space === null).archived, true);
   findElement(root, 'space-a').handlers.right({}, context);
   assert.equal(state.overlays.at(-1).props.archived, false);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   root = render();
   findElement(root, 'archive-group').handlers.on_click({}, cx);
   root = render();
   findElement(root, 'space-a').handlers.right({}, context);
   assert.equal(state.overlays.at(-1).props.archived, true);
-  WorkstreamDialog.prototype.choose.call({ p: state.overlays.at(-1).props, close() {} }, 'archive', cx);
+  toggleArchive(state);
   render();
   rows = JSON.parse(view.snapshot).workstreams.filter(row => row.name === 'P: used');
   assert.equal(rows.find(row => row.space === 'a').archived, false);

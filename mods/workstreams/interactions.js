@@ -115,6 +115,17 @@ export function setArchived(key, archive, taskMachine = undefined) {
   setShared("workstreams.archived", next);
 }
 
+// Archived work stops running: archiving closes the tabs it puts away. Unarchiving reopens nothing.
+export function archiveRows(key, archive, taskMachine, closing, notes = []) {
+  setArchived(key, archive, taskMachine);
+  if (!archive) return;
+  for (const space of closing) {
+    const { group } = workstreamNode(space, notes);
+    if (group && mainItem(group)?.space?.id === space.id) rememberProject(group.name, space.id);
+    run("space.close", { id: space.id, confirmed: true });
+  }
+}
+
 export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
 
 // Called once per sidebar snapshot, including derived nodes. Tasks are deliberately ephemeral.
@@ -1150,7 +1161,7 @@ export class WorkstreamDialog {
     else if (p.menu === "move-new") this.prompt("project", cx);
     else if (p.menu === "pr-new") this.prompt("pr-new", cx);
     else if (p.menu === "unlink") this.confirm("unlink-confirm");
-    else if (p.menu === "close-confirm" || p.menu === "delete-confirm" || p.menu === "delete-project-confirm") this.confirm(p.menu);
+    else if (p.menu === "close-confirm" || p.menu === "archive-confirm" || p.menu === "delete-confirm" || p.menu === "delete-project-confirm") this.confirm(p.menu);
     else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
     else if (p.menu === "terminal-pick") this.pick("terminal", cx);
     else if (p.menu === "terminal-destination") this.requestTerminalMove(p.destination.withoutSpace ? { name: p.destination.name, workstream: p.destination } : { space: p.destination, ...p.position }, cx);
@@ -1365,14 +1376,17 @@ export class WorkstreamDialog {
 
   open(menu) {
     this.close();
-    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-project-confirm" ? 260 : menu === "delete-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-project-confirm" ? 260 : menu === "delete-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "archive-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
       props: { ...this.p, overlay: undefined, menu } });
   }
 
   choose(action, cx) {
     if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
     if (action === "copy-link") { cx.write_to_clipboard(this.p.link); this.close(); return; }
-    if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined); this.close(); return; }
+    if (action === "archive") {
+      if (!this.p.archived && this.p.archiveBusy) { this.open("archive-confirm"); return; }
+      this.archive(); return;
+    }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }
@@ -1422,6 +1436,11 @@ export class WorkstreamDialog {
         finally { if (!this.closed) this.close(); }
       });
     }
+  }
+
+  archive() {
+    archiveRows(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined, this.p.archiveSpaces ?? [], this.p.notes ?? []);
+    this.close();
   }
 
   placePr(placement) {
@@ -1552,6 +1571,7 @@ export class WorkstreamDialog {
       if (group && mainItem(group)?.space?.id === this.space.id) rememberProject(group.name, this.space.id);
       this.close(); run("space.close", { id: this.space.id, confirmed: true }); return;
     }
+    if (this.view === "archive-confirm") { this.archive(); return; }
     if (this.view === "delete-confirm") {
       try { deleteWorkstream(this.space.name, this.space.machine ?? null, this.p.notes ?? []); this.close(); }
       catch (error) { this.error = message(error); cx.notify(); }
@@ -1685,7 +1705,7 @@ export class WorkstreamDialog {
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.cancel(cx); cx.stop_propagation(); return; }
-        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "delete-confirm" || this.view === "delete-project-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
+        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "archive-confirm" || this.view === "delete-confirm" || this.view === "delete-project-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
         if (!list.length) return;
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
@@ -1729,6 +1749,14 @@ export class WorkstreamDialog {
         .child(div().pt(10).child("Workstreams under it will stay."))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-close", "Cancel", () => this.close()))
           .child(button("workstreams-confirm-close", "Close tabs", (_e, cx) => this.submit(cx)))))
+      .when(this.view === "archive-confirm", el => {
+        const name = this.project && this.p.archiveKey === archivedProjectKey(this.project.name) ? this.project.name : this.space.name;
+        const tabs = (this.p.archiveSpaces ?? []).reduce((sum, space) => sum + space.tabs, 0), busy = this.p.archiveBusy;
+        return el.child(div().text_size(15).font_semibold().child(`Archive “${name}”?`))
+          .child(div().pt(10).child(`This closes ${tabs} tab${tabs === 1 ? "" : "s"}; ${busy} agent${busy === 1 ? " is" : "s are"} still working or need${busy === 1 ? "s" : ""} you.`))
+          .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-archive", "Cancel", () => this.close()))
+            .child(button("workstreams-confirm-archive", "Archive & close tabs", (_e, cx) => this.submit(cx))));
+      })
       .when(this.view === "delete-confirm" || this.view === "delete-project-confirm", el => {
         const project = this.view === "delete-project-confirm";
         let members = [], problem = null;
