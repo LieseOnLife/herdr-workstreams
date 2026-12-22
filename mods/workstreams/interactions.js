@@ -105,14 +105,74 @@ export const archivedItemKey = (item, known = knownWorkstreams(), archived = arc
   const machine = item.space?.machine ?? item.machine ?? null, name = knownKey(machine, workstreamName(item)), id = item.space?.id;
   const owner = id && (byId ? byId.get(knownKey(machine, id)) : Object.values(known).find(record => record?.spaceId === id && (record.machine ?? null) === machine));
   const identity = owner ? knownKey(machine, owner.name) : name, record = owner ?? known[name];
-  const live = id && `space:${id}`, remembered = record?.archiveId && `space:${record.archiveId}`;
-  return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (archived[identity] && identity) || live || identity;
+  // A closed space's archive follows only its own record: a live space must own it, a spaceless row must share its project.
+  // A spaceless row whose record still holds its closed space (its machine lists no spaces yet) keeps that space's archive.
+  const sameProject = !record?.project || projectLabel(record.project) === projectLabel(item.group ?? "");
+  const ownRecord = id ? owner : sameProject ? record : null;
+  const live = id && `space:${id}`, remembered = ownRecord?.archiveId && `space:${ownRecord.archiveId}`, stale = !id && sameProject && record?.spaceId && `space:${record.spaceId}`;
+  return (live && archived[live] && live) || (remembered && archived[remembered] && remembered) || (stale && archived[stale] && stale) || (archived[identity] && identity) || live || identity;
 };
 
 export function setArchived(key, archive, taskMachine = undefined) {
   const saved = archivedWorkstreams(), next = { ...saved };
   if (archive) next[key] = taskMachine === undefined ? true : { task: true, machine: taskMachine }; else delete next[key];
   setShared("workstreams.archived", next);
+}
+
+// What archiving would close, read now: the row's subtree, or the whole project when the archive is the project's.
+// Only spaces open on a ready machine; the rest stay open. `groupName` is the row's group when its menu opened.
+// Null when the row is no longer what the menu showed (it moved, or gained or lost its space): then nothing is archived.
+export function archiveScope(key, space, project, groupName, notes = []) {
+  const groups = groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots());
+  let nodes;
+  if (project && key === archivedProjectKey(project.name)) {
+    const group = groups.find(item => !item.tasks && projectLabel(item.name) === projectLabel(project.name));
+    nodes = group ? spaceTree(group) : [];
+  } else {
+    const group = groupName && groups.find(item => projectLabel(item.name) === projectLabel(groupName));
+    const find = list => {
+      for (const node of list) {
+        if (space.withoutSpace ? !node.item.space && workstreamName(node.item) === space.name && (node.item.machine ?? null) === (space.machine ?? null) : node.item.space?.id === space.id) return node;
+        const found = find(node.children);
+        if (found) return found;
+      }
+      return null;
+    };
+    const node = group ? find(spaceTree(group)) : null;
+    if (!node) return null;
+    nodes = [node];
+  }
+  const layouts = new Map(machines().map(item => [item.name ?? null, item.layout]));
+  const ready = machine => layouts.get(machine) === "ready" || (machine === null && !layouts.has(null));
+  return nodes.flatMap(subtreeSpaces).filter(item => ready(item.machine ?? null));
+}
+
+// A by-name archive key is shared by every same-named row on that machine, so archiving one would hide the other project's row too.
+export function sharedArchiveName(key, groupName, notes = []) {
+  if (key.startsWith("space:") || key.startsWith(JSON.stringify(["\u0000project"]).slice(0, -1))) return false;
+  const [machine, name] = JSON.parse(key), visit = node => (workstreamName(node.item) === name && (node.item.space?.machine ?? node.item.machine ?? null) === machine) || node.children.some(visit);
+  return groupSpaces(spaces(), notes, projectOverrides(), promotedProjects(), knownWorkstreams(), taskRoots())
+    .some(group => projectLabel(group.name) !== projectLabel(groupName ?? "") && spaceTree(group).some(visit));
+}
+
+// Addresses of the agents in these spaces Archive asks about first: any that isn't done or idle. Read live.
+export function unsettledAgents(closing) {
+  const ids = new Set(closing.map(space => space.id)), byAddress = new Map(terminals().map(terminal => [terminal.address, terminal])), acks = shared("workstreams.acks");
+  return agents().filter(agent => ids.has(agent.space) && !byAddress.get(agent.address)?.parent)
+    .filter(agent => !["done", "idle"].includes(effectiveStatus(agent, byAddress.get(agent.address), acks))).map(agent => agent.address);
+}
+
+const tabIds = closing => closing.flatMap(space => (space.tabs ?? []).map(tab => tab.id));
+
+// Archived work stops running: archiving closes the tabs it puts away. Unarchiving reopens nothing.
+export function archiveRows(key, archive, taskMachine, closing, notes = []) {
+  setArchived(key, archive, taskMachine);
+  if (!archive) return;
+  for (const space of closing) {
+    const { group } = workstreamNode(space, notes);
+    if (group && mainItem(group)?.space?.id === space.id) rememberProject(group.name, space.id);
+    run("space.close", { id: space.id, confirmed: true });
+  }
 }
 
 export const taskRoots = () => shared("workstreams.taskRoots") ?? {};
@@ -1150,7 +1210,7 @@ export class WorkstreamDialog {
     else if (p.menu === "move-new") this.prompt("project", cx);
     else if (p.menu === "pr-new") this.prompt("pr-new", cx);
     else if (p.menu === "unlink") this.confirm("unlink-confirm");
-    else if (p.menu === "close-confirm" || p.menu === "delete-confirm" || p.menu === "delete-project-confirm") this.confirm(p.menu);
+    else if (p.menu === "close-confirm" || p.menu === "archive-confirm" || p.menu === "delete-confirm" || p.menu === "delete-project-confirm") this.confirm(p.menu);
     else if (p.menu === "pr-space" || p.menu === "pr-project") this.pick(p.menu, cx);
     else if (p.menu === "terminal-pick") this.pick("terminal", cx);
     else if (p.menu === "terminal-destination") this.requestTerminalMove(p.destination.withoutSpace ? { name: p.destination.name, workstream: p.destination } : { space: p.destination, ...p.position }, cx);
@@ -1363,16 +1423,16 @@ export class WorkstreamDialog {
     this.handle.focus();
   }
 
-  open(menu) {
+  open(menu, extra = {}) {
     this.close();
-    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-project-confirm" ? 260 : menu === "delete-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
-      props: { ...this.p, overlay: undefined, menu } });
+    showWorkstreamOverlay({ mod: "workstreams", kind: "dialog", width: 440, height: menu === "delete-project-confirm" ? 260 : menu === "delete-confirm" || menu === "archive-confirm" ? 220 : ["new", "rename", "move-new", "pr-new", "unlink", "close-confirm", "new-project", "new-task"].includes(menu) ? 180 : 500,
+      props: { ...this.p, ...extra, overlay: undefined, menu } });
   }
 
   choose(action, cx) {
     if (action === "mark-done") { markAgentsDone(this.p.doneTargets ?? []); this.close(); return; }
     if (action === "copy-link") { cx.write_to_clipboard(this.p.link); this.close(); return; }
-    if (action === "archive") { setArchived(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined); this.close(); return; }
+    if (action === "archive") { this.archive(); return; }
     if (action === "terminal-pick" || action === "new-project" || action === "new-workstream" || action === "new-task") { this.open(action); return; }
     if (action === "pr-space" || action === "pr-project") { this.open(action); return; }
     if (action === "pr-reset") { this.placePr(null); return; }
@@ -1422,6 +1482,21 @@ export class WorkstreamDialog {
         finally { if (!this.closed) this.close(); }
       });
     }
+  }
+
+  // Asks first when an agent isn't settled, and asks again when a tab or unsettled agent the question didn't show turns up.
+  archive() {
+    const closing = this.p.archived ? [] : archiveScope(this.p.archiveKey, this.space, this.project, this.p.archiveGroup, this.p.notes ?? []);
+    if (!closing) { notify({ title: "Couldn't archive", body: "The workstream changed since its menu opened; try again", level: "error" }); this.close(); return; }
+    if (!this.p.archived && sharedArchiveName(this.p.archiveKey, this.p.archiveGroup, this.p.notes ?? [])) {
+      notify({ title: "Couldn't archive", body: "Another project has a workstream with the same name; rename one, then archive", level: "error" }); this.close(); return;
+    }
+    const busy = unsettledAgents(closing), tabs = tabIds(closing);
+    const shown = this.view === "archive-confirm" ? this.p.archiveShown : { busy: [], tabs: null };
+    const unseen = (now, before) => now.some(id => !before.includes(id));
+    if (unseen(busy, shown.busy) || (shown.tabs && unseen(tabs, shown.tabs))) { this.open("archive-confirm", { archiveShown: { busy, tabs } }); return; }
+    archiveRows(this.p.archiveKey, !this.p.archived, this.p.isTask ? this.p.space?.machine ?? null : undefined, closing, this.p.notes ?? []);
+    this.close();
   }
 
   placePr(placement) {
@@ -1552,6 +1627,7 @@ export class WorkstreamDialog {
       if (group && mainItem(group)?.space?.id === this.space.id) rememberProject(group.name, this.space.id);
       this.close(); run("space.close", { id: this.space.id, confirmed: true }); return;
     }
+    if (this.view === "archive-confirm") { this.archive(); return; }
     if (this.view === "delete-confirm") {
       try { deleteWorkstream(this.space.name, this.space.machine ?? null, this.p.notes ?? []); this.close(); }
       catch (error) { this.error = message(error); cx.notify(); }
@@ -1685,7 +1761,9 @@ export class WorkstreamDialog {
     return v_flex().id("workstreams-dialog").track_focus(this.handle).w_full().when(this.view !== "menu", el => el.h_full()).min_h(0).p(this.view === "menu" ? 5 : 18).bg(t.popover).text_color(t.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape") { this.cancel(cx); cx.stop_propagation(); return; }
-        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "delete-confirm" || this.view === "delete-project-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
+        // The Enter that opened the question must not also answer it.
+        if (e.key === "enter" && e.is_held && this.view === "archive-confirm") { cx.stop_propagation(); return; }
+        if (e.key === "enter" && (this.view === "menu" || this.view === "confirm" || this.view === "link-confirm" || this.view === "move-confirm" || this.view === "close-confirm" || this.view === "archive-confirm" || this.view === "delete-confirm" || this.view === "delete-project-confirm")) { this.submit(cx); cx.stop_propagation(); return; }
         if (!list.length) return;
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
@@ -1729,6 +1807,15 @@ export class WorkstreamDialog {
         .child(div().pt(10).child("Workstreams under it will stay."))
         .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-close", "Cancel", () => this.close()))
           .child(button("workstreams-confirm-close", "Close tabs", (_e, cx) => this.submit(cx)))))
+      .when(this.view === "archive-confirm", el => {
+        const name = this.project && this.p.archiveKey === archivedProjectKey(this.project.name) ? this.project.name : this.space.name;
+        // The question shows what it asked about; Archive asks again if anything else turns up.
+        const tabs = this.p.archiveShown.tabs.length, busy = this.p.archiveShown.busy.length;
+        return el.child(div().text_size(15).font_semibold().child(`Archive “${name}”?`))
+          .child(div().pt(10).child(`This closes ${tabs} tab${tabs === 1 ? "" : "s"}; ${busy} agent${busy === 1 ? " is" : "s are"} still working or need${busy === 1 ? "s" : ""} you.`))
+          .child(h_flex().pt(20).gap(8).justify_end().child(button("workstreams-cancel-archive", "Cancel", () => this.close()))
+            .child(button("workstreams-confirm-archive", "Archive & close tabs", (_e, cx) => this.submit(cx))));
+      })
       .when(this.view === "delete-confirm" || this.view === "delete-project-confirm", el => {
         const project = this.view === "delete-project-confirm";
         let members = [], problem = null;

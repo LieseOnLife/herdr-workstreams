@@ -5,7 +5,7 @@ import { EMOJI, STATUS_RANK, adjacentSpace, agentLink, blockMoves, foldChange, f
 import { ackToken, agentStatus, effectiveStatus, markable, publishedGlance, screenGlance, sessionGlance, sessionPath } from "./glance.js";
 import { freshProblems, githubRepo, linkedPulls, nudgeText, pullIcon, pullLabel, pullProblems, pullStage, pullWaiting, sshHost, stackFor, unfiledStale } from "./pulls.js";
 import { matchingAgents, overridesFor, placedPulls, prunePullOverrides, pullKey } from "./pr-agent.js";
-import { archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, setArchived, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
+import { archiveRows, archiveScope, sharedArchiveName, unsettledAgents, archivedItemKey, archivedProjectKey, archivedWorkstreams, knownWorkstreams, markAgentsDone, pendingRenames, processDeleteRequests, projectOverrides, promotedProjects, reconcilePendingProjects, reconcilePrPlacements, reconcileTentative, registryPaths, rememberProject, rememberWorkstreams, renameWorkstream, showWorkstreamOverlay, taskRoots, menuHeight, WorkstreamDialog } from "./interactions.js";
 import { drainTerminalMoves, terminalSource } from "./movement.js";
 import { toggleSidebar } from "./sidebar.js";
 import { jiraStatus, openspecCandidates, openspecPath, specProgress, ticketsFor } from "./tickets.js";
@@ -35,6 +35,7 @@ const statusWord = state => state === "urgent" ? "needs you now" : state === "bl
 // Urgent has no theme color of its own: it borrows the theme's red.
 const stateColor = (t, state) => state === "urgent" ? t.ansi1 ?? t.blocked ?? t.dim : state === "checked" ? t.ansi6 ?? t.muted ?? t.dim : t[state] ?? t.dim;
 const stronger = (a, b) => (STATUS_RANK[a] ?? 0) >= (STATUS_RANK[b] ?? 0) ? a : b;
+const settled = status => status === "done" || status === "idle";
 const STATUS_FILTERS = [["blocked", "Needs you"], ["checked", "Checked"], ["done", "Done"], ["working", "Working"], ["idle", "Idle"]];
 const filterStatus = status => status === "urgent" ? "blocked" : status;
 const statusSelection = value => Array.isArray(value) ? STATUS_FILTERS.map(([key]) => key).filter(key => value.includes(key)) : [];
@@ -1223,8 +1224,8 @@ export default class Workstreams extends View {
   // A space's right-click menu; the PRs tab adds "Go to …" first, since its headers fold on click.
   spaceMenu(entry, project, goTo = null, isTask = false, doneNodes = [entry], projectHeader = false) {
     const space = workstreamTarget(entry.item);
-    const itemKey = archivedItemKey(entry.item), archiveKey = entry.archiveKey ?? (archivedWorkstreams()[itemKey] ? itemKey : projectHeader ? archivedProjectKey(project.name) : itemKey);
-    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, archiveKey, archived: Boolean(archivedWorkstreams()[archiveKey]), parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
+    const itemKey = archivedItemKey(entry.item), archiveKey = entry.archiveKey ?? this.archiveItems?.get(entry.item) ?? (archivedWorkstreams()[itemKey] ? itemKey : projectHeader ? archivedProjectKey(project.name) : itemKey);
+    this.openDialog("space", { space, note: entry.item.note, inheritedNote: entry.inheritedNote, hasChildren: entry.children.length > 0, project, projectHeader, isTask, archiveKey, archived: Boolean(archivedWorkstreams()[archiveKey]), parent: project ? null : space.name, parentGroup: project ? null : entry.item.group, archiveGroup: this.itemGroups?.get(entry.item) ?? entry.item.group ?? null, doneTargets: this.doneTargets(doneNodes), ...(goTo ? { goTo } : {}) });
   }
 
   // `foldable`: the row hides something when folded (child spaces, a second agent, shells, tickets).
@@ -1680,7 +1681,7 @@ export default class Workstreams extends View {
     const orders = new Map(orderedGroups.map(group => [group, treeOrder(group, folded, expanded)]));
     this.projectSpaces = new Map(orderedGroups.filter(group => !group.tasks).map(group => [projectLabel(group.name), mainItem(group)?.space ?? null]));
     const archived = archivedWorkstreams(), archiveItems = new Map(), archiveRoots = [], archiveProjects = new Set();
-    const archiveOwners = new Map();
+    const archiveOwners = new Map(), itemGroups = new Map();
     if (Object.keys(archived).length) for (const record of Object.values(remembered)) {
       if (record?.spaceId && typeof record.name === "string") archiveOwners.set(knownKey(record.machine, record.spaceId), record);
     }
@@ -1691,6 +1692,7 @@ export default class Workstreams extends View {
         if (!mainItem(group)) archiveRoots.push({ group, entry: null });
       }
       for (const entry of orders.get(group)) {
+        itemGroups.set(entry.item, group.name);
         const inherited = entry.parent && archiveItems.get(entry.parent.item);
         const itemKey = archivedItemKey(entry.item, remembered, archived, archiveOwners);
         const key = projectArchived ? projectKey : inherited || (archived[itemKey] ? itemKey : null);
@@ -1699,6 +1701,8 @@ export default class Workstreams extends View {
         if (!inherited && (!projectArchived || entry.depth === 0)) archiveRoots.push({ group, entry });
       }
     }
+    this.archiveItems = archiveItems;
+    this.itemGroups = itemGroups;
     // Deletion sees closing spaces and freshly reconciled records, even if the sidebar does not.
     const deletionGroups = deleting.size || remembered !== priorKnown
       ? groupSpaces(allSpaces.filter(space => !unavailable.has(space.machine ?? null)), this.notes, overrides, promotedProjects(), remembered, taskRoots()) : groups;
@@ -1919,7 +1923,7 @@ export default class Workstreams extends View {
         if (after === workstreamKey(item) && !hidden && rowShown) pending = depth;
         const ticketRows = this.ticketRows(main === item ? [item.note, group.projectNote] : [item.note], `space-${rowId(item)}`, t, visible && !prsTab && !rail && !hidden && !closed && rowShown, !prsTab && !rail && !hidden && !closed && rowShown, depth, tickets);
         const members = bySpace.get(item.space?.id) ?? [], shells = shellsBySpace.get(item.space?.id) ?? [];
-        if (!prsTab && !rail) hintData.set(item, { pulls: pulls.length + projectPulls.length, merged: pulls.every(pr => pr.state === "✅") && projectPulls.every(pr => pr.state === "✅"), busy: item.offline || members.some(agent => ["working", "blocked", "urgent"].includes(agent.status)) });
+        if (!prsTab && !rail) hintData.set(item, { pulls: pulls.length + projectPulls.length, merged: pulls.every(pr => pr.state === "✅") && projectPulls.every(pr => pr.state === "✅"), busy: item.offline || members.some(agent => !settled(agent.status)) });
         const rowStatus = project && depth === 0 ? groupStatuses.get(group)
           : !item.space || !item.space.tabs?.length || (closed && entry.children.length) ? rollups.get(item)?.subtree ?? null : rollups.get(item)?.own ?? null;
         snapshot.workstreams.push({
@@ -2053,7 +2057,13 @@ export default class Workstreams extends View {
         const row = hintRows.get(item);
         if (row && summary.pulls && summary.merged && !summary.busy) row.child(div().id(`archive-done-${rowId(item)}`).flex_none().text_size(12).cursor_pointer()
           .tooltip("All PRs merged — archive?").on_mouse_down("left", (_event, cx) => cx.stop_propagation())
-          .on_click((_event, cx) => { cx.stop_propagation(); setArchived(archivedItemKey(item), true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined); cx.notify(); }).child("✅"));
+          .on_click((_event, cx) => {
+            cx.stop_propagation();
+            // The row may have changed or gained a busy agent since it rendered; then the hint just goes away.
+            const key = archivedItemKey(item), closing = archiveScope(key, workstreamTarget(item), null, group.name, this.notes);
+            if (closing && !unsettledAgents(closing).length && !sharedArchiveName(key, group.name, this.notes)) archiveRows(key, true, group.tasks ? item.space?.machine ?? item.machine ?? null : undefined, closing, this.notes);
+            cx.notify();
+          }).child("✅"));
         if (entry.parent) {
           const previous = hintChildren.get(entry.parent.item);
           hintChildren.set(entry.parent.item, { pulls: (previous?.pulls ?? 0) + summary.pulls, merged: (previous?.merged ?? true) && summary.merged, busy: Boolean(previous?.busy || summary.busy) });
