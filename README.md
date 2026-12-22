@@ -58,6 +58,8 @@ The Dock badge counts the agents that need you (now or otherwise), but not check
 
 In Projects, click the status chips under the tabs to show matching workstreams; select several to combine them, or **All** to clear the filter. Scroll the chip row sideways if it doesn't fit. **Needs you** includes urgent asks. Counts are online agents, not workstreams. Ancestors stay visible but dim when they don't match; folded rows can match their rollup. In a matching workstream, other agents and shells hide; click **N more** to show them. Offline workstreams don't match. The selection is remembered, including in the rail, and doesn't affect the PRs tab or `herdr-workstreams ls`.
 
+Click **🎻** to show spaces with a live terminal labelled `workstreams.role=orchestrator`, plus their parent rows. The count is terminals in online, unarchived spaces, not tab names. This filter is remembered and combines with status, machine and search filters; with a status selected, the labelled orchestrator must have that status. Click **🎻** again to turn it off.
+
 The search box below the chips filters workstreams by name as you type. It combines with the selected statuses and shows matching rows' ancestors dimmed. Click **×** or press Escape to clear it. Search is not remembered between sessions and doesn't take keyboard focus until clicked.
 
 ## Machines
